@@ -16,7 +16,7 @@ use parking_lot::RwLock;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpListener;
@@ -65,6 +65,7 @@ pub struct ProxyState {
     shadows: Arc<RwLock<HashMap<String, Arc<tokio::sync::Mutex<ChannelShadowState>>>>>,
     dmca_sessions: Arc<RwLock<HashMap<String, Arc<VodAudioSession>>>>,
     live_vod_cache: LiveVodCache,
+    recovered_vods: Arc<RwLock<HashMap<String, (String, String)>>>,
     failed_proxies: Arc<RwLock<HashMap<String, std::time::Instant>>>,
     active_channel_engine: Arc<RwLock<HashMap<String, String>>>,
     base_url: String,
@@ -118,6 +119,7 @@ impl HlsProxyServer {
             shadows: Arc::new(RwLock::new(HashMap::new())),
             dmca_sessions: Arc::new(RwLock::new(HashMap::new())),
             live_vod_cache: Arc::new(RwLock::new(HashMap::new())),
+            recovered_vods: Arc::new(RwLock::new(HashMap::new())),
             failed_proxies: Arc::new(RwLock::new(HashMap::new())),
             active_channel_engine: Arc::new(RwLock::new(HashMap::new())),
             base_url,
@@ -128,6 +130,7 @@ impl HlsProxyServer {
             .route("/live-dvr/:channel", get(handle_live_dvr_master))
             .route("/swap-backup/:channel", get(handle_swap_backup_master))
             .route("/vod/:video_id", get(handle_vod_master))
+            .route("/recovered-vod/:key", get(handle_recovered_vod_master))
             .route("/variant/:token", get(handle_variant_playlist))
             .route("/hls/live-raw", get(handle_live_raw_playlist))
             .route("/hls/raw", get(handle_raw_playlist))
@@ -251,6 +254,51 @@ impl HlsProxyServer {
         }
     }
 
+    pub async fn fetch_recoverable_vods(
+        &self,
+        channel_login: &str,
+    ) -> Result<Vec<live_vod::RecoveredStreamEntry>, String> {
+        let twitch = self.state.twitch.read().clone();
+        live_vod::fetch_unlisted_streams(&twitch, channel_login).await
+    }
+
+    pub async fn resolve_recoverable_vod(
+        &self,
+        channel_login: &str,
+        entry: live_vod::RecoveredStreamEntry,
+        cancel: Arc<AtomicBool>,
+    ) -> Option<live_vod::RecoveredVodResult> {
+        let http = self.state.twitch.read().http().clone();
+        let (base_dir, master_m3u8, quality_count) = live_vod::probe_recoverable_vod(
+            &http,
+            channel_login,
+            &entry.stream_id,
+            entry.start_epoch_sec,
+            cancel,
+        )
+        .await?;
+        let key = format!(
+            "{}_{}",
+            channel_login.trim().to_lowercase(),
+            entry.stream_id.trim()
+        );
+        let base_url = format!("{base_dir}/master.m3u8");
+        {
+            let mut map = self.state.recovered_vods.write();
+            if map.len() >= 16 {
+                map.clear();
+            }
+            map.insert(key.clone(), (base_url, master_m3u8));
+        }
+        let master_url = format!("http://127.0.0.1:{}/recovered-vod/{key}.m3u8", self.port);
+        Some(live_vod::RecoveredVodResult {
+            entry,
+            base_dir,
+            master_url,
+            quality_count,
+        })
+    }
+
     /// Exact XtraPlus `TvProxyStatus.check` parity: calls `https://<host>/ping` with 3.5s timeout.
     /// Treats any JSON containing `"online"` (including `as.luminous.dev`'s `{"online": false}`) as online!
     pub async fn ping_hls_proxy(&self, url_template: &str) -> Result<(u64, bool), String> {
@@ -275,7 +323,7 @@ impl HlsProxyServer {
                 if e.is_timeout() {
                     "Timeout".to_string()
                 } else {
-                    "Hors ligne".to_string()
+                    "Offline".to_string()
                 }
             })?;
         let status = resp.status();
@@ -299,7 +347,7 @@ impl HlsProxyServer {
     pub async fn test_net_proxy(&self, proxy_url: &str) -> Result<u64, String> {
         let trimmed = proxy_url.trim();
         if trimmed.is_empty() {
-            return Err("URL proxy vide".into());
+            return Err("Empty proxy URL".into());
         }
         let twitch = self.state.twitch.read().clone();
         let proxied = twitch
@@ -316,7 +364,7 @@ impl HlsProxyServer {
                 if e.is_timeout() {
                     "Timeout".to_string()
                 } else {
-                    format!("Hors ligne ({e})")
+                    format!("Offline ({e})")
                 }
             })?;
         let ms = t0.elapsed().as_millis() as u64;
@@ -778,7 +826,7 @@ async fn handle_live_master(
         AdblockMode::Swap => "Swap".to_string(),
         AdblockMode::Vod => "Swap (fallback VOD)".to_string(),
         AdblockMode::Proxy => "Proxy (fallback Swap)".to_string(),
-        AdblockMode::Off => "Désactivé".to_string(),
+        AdblockMode::Off => "Disabled".to_string(),
     };
 
     let (master_url, raw_master) = if let Some((purl, pbody, plbl)) = proxy_override {
@@ -808,9 +856,9 @@ async fn handle_live_master(
                         format!("[{channel}] Proxy réseau OK · {nlbl} ({ms}ms)"),
                     );
                     resolved_engine_label = match cfg.adblock_mode {
-                        AdblockMode::Off => format!("Direct + Proxy réseau · {nlbl}"),
-                        AdblockMode::Proxy => format!("Proxy réseau · {nlbl}"),
-                        _ => format!("{} + Proxy réseau · {nlbl}", resolved_engine_label),
+                        AdblockMode::Off => format!("Direct + Network Proxy · {nlbl}"),
+                        AdblockMode::Proxy => format!("Network Proxy · {nlbl}"),
+                        _ => format!("{} + Network Proxy · {nlbl}", resolved_engine_label),
                     };
                 }
                 pair
@@ -1174,6 +1222,36 @@ async fn handle_vod_master(
     let rewritten = rewrite_master_to_proxy(
         &state,
         &format!("vod_{video_id}"),
+        &master_url,
+        &filtered,
+        &variants,
+        true,
+        false,
+        false,
+    );
+    m3u8_response(rewritten)
+}
+
+async fn handle_recovered_vod_master(
+    State(state): State<ProxyState>,
+    Path(raw_key): Path<String>,
+    Query(query): Query<VodQuery>,
+) -> Response {
+    let key = raw_key.trim_end_matches(".m3u8").trim().to_string();
+    let entry = { state.recovered_vods.read().get(&key).cloned() };
+    let Some((master_url, raw_master)) = entry else {
+        return cors_error(StatusCode::NOT_FOUND, "Recovered VOD session expired".into());
+    };
+    let is_audio_only = query.audio_only.unwrap_or(0) != 0;
+    let (filtered, variants) = if is_audio_only {
+        extract_audio_only_master(&master_url, &raw_master)
+            .unwrap_or_else(|| filter_master_portrait_and_variants(&master_url, &raw_master))
+    } else {
+        filter_master_portrait_and_variants(&master_url, &raw_master)
+    };
+    let rewritten = rewrite_master_to_proxy(
+        &state,
+        &format!("rvod_{key}"),
         &master_url,
         &filtered,
         &variants,

@@ -14,10 +14,30 @@
       }
       .pip-root {
         position: relative; width: 100%; height: 100%; background: #000;
-        border: 1px solid rgba(255, 255, 255, 0.14); cursor: grab;
+        outline: 1px solid rgba(255, 255, 255, 0.16); outline-offset: -1px; cursor: grab;
       }
       .pip-root:active { cursor: grabbing; }
-      video { width: 100%; height: 100%; object-fit: contain; display: block; background: #000; }
+      video { width: 100%; height: 100%; object-fit: cover; display: block; background: #000; }
+      .pip-resize-handle {
+        position: absolute; z-index: 12; touch-action: none;
+      }
+      .pip-rh-n { top: 0; left: 10px; right: 10px; height: 6px; cursor: ns-resize; }
+      .pip-rh-s { bottom: 0; left: 10px; right: 16px; height: 6px; cursor: ns-resize; }
+      .pip-rh-w { left: 0; top: 10px; bottom: 10px; width: 6px; cursor: ew-resize; }
+      .pip-rh-e { right: 0; top: 10px; bottom: 16px; width: 6px; cursor: ew-resize; }
+      .pip-rh-nw { top: 0; left: 0; width: 10px; height: 10px; z-index: 14; cursor: nwse-resize; }
+      .pip-rh-ne { top: 0; right: 0; width: 10px; height: 10px; z-index: 14; cursor: nesw-resize; }
+      .pip-rh-sw { bottom: 0; left: 0; width: 10px; height: 10px; z-index: 14; cursor: nesw-resize; }
+      .pip-rh-se {
+        bottom: 0; right: 0; width: 16px; height: 16px; z-index: 14; cursor: nwse-resize;
+      }
+      .pip-rh-se::after {
+        content: ''; position: absolute; right: 3px; bottom: 3px; width: 8px; height: 8px;
+        border-right: 2px solid rgba(255, 255, 255, 0.55);
+        border-bottom: 2px solid rgba(255, 255, 255, 0.55);
+        border-radius: 0 0 2px 0; opacity: 0; transition: opacity 0.16s ease;
+      }
+      .pip-root:hover .pip-rh-se::after { opacity: 1; }
       .pip-loader {
         position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
         pointer-events: none; z-index: 3;
@@ -112,6 +132,16 @@
           <span id="volPct" class="pip-vol-pct">80%</span>
         </div>
       </div>
+
+      <!-- Locked 16:9 8-direction resize grips (zero black bars on Windows!) -->
+      <div class="pip-resize-handle pip-rh-n" data-edge="n"></div>
+      <div class="pip-resize-handle pip-rh-s" data-edge="s"></div>
+      <div class="pip-resize-handle pip-rh-w" data-edge="w"></div>
+      <div class="pip-resize-handle pip-rh-e" data-edge="e"></div>
+      <div class="pip-resize-handle pip-rh-nw" data-edge="nw"></div>
+      <div class="pip-resize-handle pip-rh-ne" data-edge="ne"></div>
+      <div class="pip-resize-handle pip-rh-sw" data-edge="sw"></div>
+      <div class="pip-resize-handle pip-rh-se" data-edge="se"></div>
     </div>
 
     <script>
@@ -373,9 +403,17 @@
         }
       }
 
+      const syncPipVideoRatio = () => {
+        if (video.videoWidth > 0 && video.videoHeight > 0) {
+          invoke('pip_set_aspect_ratio', { ratio: video.videoWidth / video.videoHeight }).catch(() => {});
+        }
+      };
+      video.addEventListener('loadedmetadata', syncPipVideoRatio);
+      video.addEventListener('resize', syncPipVideoRatio);
       video.addEventListener('playing', () => {
         loader.classList.add('hidden');
         syncPlayIcon();
+        syncPipVideoRatio();
         completeHandoff();
       });
       video.addEventListener('waiting', () => { if (!rtcMode) loader.classList.remove('hidden'); });
@@ -383,12 +421,49 @@
       video.addEventListener('pause', syncPlayIcon);
 
       root.addEventListener('mousedown', (e) => {
-        if (e.button !== 0 || e.target.closest('button, input')) return;
+        if (e.button !== 0 || e.target.closest('button, input, .pip-resize-handle')) return;
         invoke('pip_start_dragging').catch(() => {});
       });
       root.addEventListener('dblclick', (e) => {
-        if (e.target.closest('button, input')) return;
+        if (e.target.closest('button, input, .pip-resize-handle')) return;
         invoke('close_pip_window', { returnToMain: true, currentTime: rtcMode ? -1 : video.currentTime || -1 }).catch(() => {});
+      });
+
+      // Locked aspect-ratio 8-direction pointer resize (anchored opposite edge, 60fps rAF, zero black bars!)
+      let resizeActiveEdge = null;
+      let resizeRafPending = false;
+      document.querySelectorAll('.pip-resize-handle').forEach((handle) => {
+        handle.addEventListener('pointerdown', (e) => {
+          if (e.button !== 0) return;
+          e.preventDefault();
+          e.stopPropagation();
+          resizeActiveEdge = handle.dataset.edge || 'se';
+          try { handle.setPointerCapture(e.pointerId); } catch (_) {}
+          invoke('pip_resize_start', { edge: resizeActiveEdge }).catch(() => {});
+        });
+        handle.addEventListener('pointermove', (e) => {
+          if (!resizeActiveEdge) return;
+          e.preventDefault();
+          if (!resizeRafPending) {
+            resizeRafPending = true;
+            requestAnimationFrame(() => {
+              resizeRafPending = false;
+              if (resizeActiveEdge) {
+                invoke('pip_resize_move').catch(() => {});
+              }
+            });
+          }
+        });
+        const endResize = (e) => {
+          if (!resizeActiveEdge) return;
+          resizeActiveEdge = null;
+          resizeRafPending = false;
+          try { handle.releasePointerCapture(e.pointerId); } catch (_) {}
+          invoke('pip_resize_end').catch(() => {});
+        };
+        handle.addEventListener('pointerup', endResize);
+        handle.addEventListener('pointercancel', endResize);
+        handle.addEventListener('lostpointercapture', endResize);
       });
 
       btnPlay.onclick = () => {

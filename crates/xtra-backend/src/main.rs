@@ -48,6 +48,7 @@ struct AppState {
     popout_chats: Mutex<HashMap<String, ChatHandle>>,
     sysmon: Mutex<sysmon::SysMonitor>,
     discord_rpc: discord_rpc::DiscordRpcManager,
+    vod_recovery_cancel: Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
     events_tx: broadcast::Sender<BackendEvent>,
 }
 
@@ -1325,6 +1326,50 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
             to_val(state.proxy.vod_url(&video_id, seek_preview.as_deref()))
         }
 
+        "fetch_recoverable_vods" => {
+            let login = req_str(&args, "login")?;
+            let list = state.proxy.fetch_recoverable_vods(&login).await?;
+            to_val(list)
+        }
+
+        "resolve_recoverable_vod" => {
+            let login = req_str(&args, "login")?;
+            let entry_val = args
+                .get("entry")
+                .cloned()
+                .ok_or_else(|| "Missing entry".to_string())?;
+            let entry: xtra_hls_proxy::live_vod::RecoveredStreamEntry =
+                serde_json::from_value(entry_val).map_err(|e| format!("Invalid entry: {e}"))?;
+            let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            {
+                let mut guard = state.vod_recovery_cancel.lock();
+                if let Some(prev) = guard.replace(cancel.clone()) {
+                    prev.store(true, std::sync::atomic::Ordering::Release);
+                }
+            }
+            let res = state
+                .proxy
+                .resolve_recoverable_vod(&login, entry, cancel.clone())
+                .await;
+            {
+                let mut guard = state.vod_recovery_cancel.lock();
+                if let Some(cur) = guard.as_ref() {
+                    if Arc::ptr_eq(cur, &cancel) {
+                        *guard = None;
+                    }
+                }
+            }
+            to_val(res)
+        }
+
+        "cancel_recoverable_vod" => {
+            let mut guard = state.vod_recovery_cancel.lock();
+            if let Some(prev) = guard.take() {
+                prev.store(true, std::sync::atomic::Ordering::Release);
+            }
+            Ok(Value::Null)
+        }
+
         "fetch_vod_comments" => {
             let video_id = req_str(&args, "video_id")?;
             let offset_secs = opt_u32(&args, "offset_secs");
@@ -1422,7 +1467,7 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
                 }
                 Ok(Value::Null)
             } else {
-                Err("Chat non connecté".into())
+                Err("Chat not connected".into())
             }
         }
 
@@ -1470,7 +1515,7 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
                 }
                 Ok(Value::Null)
             } else {
-                Err("Chat popout non connecté".into())
+                Err("Popout chat not connected".into())
             }
         }
 
@@ -1874,17 +1919,21 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
                 for grp in &full.multistream_groups {
                     let _ = state.storage.save_multistream_group(grp);
                 }
-                return to_val(format!(
-                    "Sauvegarde complète restaurée (paramètres, {merged} chaînes stats, {} suivis, {} groupes).",
-                    full.local_follows.len(),
-                    full.multistream_groups.len()
-                ));
+                return to_val(json!({
+                    "kind": "full",
+                    "merged": merged,
+                    "follows": full.local_follows.len(),
+                    "groups": full.multistream_groups.len(),
+                }));
             }
             let merged = state
                 .storage
                 .import_stats_json(&raw_json)
                 .map_err(|e| e.to_string())?;
-            to_val(format!("Statistiques restaurées ({merged} chaînes fusionnées)."))
+            to_val(json!({
+                "kind": "stats",
+                "merged": merged,
+            }))
         }
 
         "get_dashboard_snapshot" => {
@@ -2134,6 +2183,7 @@ async fn main() {
         popout_chats: Mutex::new(HashMap::new()),
         sysmon: Mutex::new(sysmon::SysMonitor::new(parent_pid)),
         discord_rpc: discord_rpc::DiscordRpcManager::start(),
+        vod_recovery_cancel: Mutex::new(None),
         events_tx,
     });
 

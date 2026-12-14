@@ -430,6 +430,7 @@ function flushVodProgressNow() {
       !state.isVod ||
       state.liveVodActive ||
       state.isInLiveDvrPlayback ||
+      state.activeStream?.is_recovered_vod ||
       !state.activeStream?.stream_id ||
       state.config?.player?.sync_vod_history === false
     ) {
@@ -762,9 +763,13 @@ async function init() {
   loadSidebarExtras();
   loadMultiGroups();
   if (getActiveAccount()) {
-    refreshGlobalDrops();
-    refreshWhisperThreads();
     loadContinueWatchingVods(true);
+    setTimeout(() => {
+      if (!state.inTray && getActiveAccount()) {
+        refreshGlobalDrops();
+        refreshWhisperThreads();
+      }
+    }, 2000);
   }
 
   setInterval(onSecondTick, 1000);
@@ -870,6 +875,17 @@ function mountStaticIcons() {
   if ($('btnRefreshDash')) $('btnRefreshDash').innerHTML = `${Icons.refresh(14)}<span>${t('refresh')}</span>`;
   if ($('homeCustHeadIco')) $('homeCustHeadIco').innerHTML = Icons.sliders(18);
   if ($('btnCloseHomeCustomize')) $('btnCloseHomeCustomize').innerHTML = Icons.x(15);
+  if ($('recoverVodHeadIco')) $('recoverVodHeadIco').innerHTML = Icons.film(18);
+  if ($('btnCloseRecoverVod')) $('btnCloseRecoverVod').innerHTML = Icons.x(15);
+  const recoverBtnHtml = `${Icons.film(13)}<span>${escapeHtml(t('recover_vod_btn'))}</span>`;
+  if ($('btnChProfRecoverVod')) {
+    $('btnChProfRecoverVod').innerHTML = recoverBtnHtml;
+    $('btnChProfRecoverVod').title = t('recover_vod_tip');
+  }
+  if ($('btnWatchRecoverVod')) {
+    $('btnWatchRecoverVod').innerHTML = recoverBtnHtml;
+    $('btnWatchRecoverVod').title = t('recover_vod_tip');
+  }
   $('btnRefreshGames').innerHTML = `${Icons.refresh(14)}<span>${t('refresh')}</span>`;
   $('btnBrowseBack').innerHTML = `${Icons.arrowLeft(14)}<span>${t('tab_categories')}</span>`;
   $('btnRefreshCatStreams').innerHTML = `${Icons.refresh(14)}<span>${t('refresh')}</span>`;
@@ -2019,9 +2035,22 @@ function attachCardHoverPreview(card, spec) {
   card.addEventListener('mouseleave', () => stopCardHoverPreview());
 }
 
+function setTheatreMode(enabled) {
+  const next = Boolean(enabled);
+  state.theatreMode = next;
+  $('sidebar')?.classList.toggle('hidden', next);
+  document.querySelector('.topbar')?.classList.toggle('hidden', next);
+  $('videoStage')?.classList.toggle('theatre-stage', next);
+  $('btnTheatre')?.classList.toggle('active', next);
+}
+
 function navigate(view) {
   stopCardHoverPreview();
+  hideChatEmoteTooltip();
   $('watchAdblockPopover')?.classList.add('hidden');
+  if (view !== 'watch' && state.theatreMode) {
+    setTheatreMode(false);
+  }
   if (view !== 'watch' && isAppFullscreen()) {
     exitAppFullscreen();
   }
@@ -2415,7 +2444,10 @@ async function loadTopStreams() {
   state.homeCursor = null;
   state.homeHasNext = false;
   state.homeLoadingMore = false;
-  $('homeGrid').innerHTML = renderSkeletonCardsHtml(12);
+  const homeGrid = $('homeGrid');
+  if (homeGrid && !homeGrid.querySelector('.stream-card')) {
+    homeGrid.innerHTML = renderSkeletonCardsHtml(12);
+  }
   updateScrollSentinel('homeScrollSentinel', false, false);
   try {
     const effLang = getEffectiveLang(state.langFilter);
@@ -2566,7 +2598,7 @@ async function openBrowseCategory(gameName, boxArtUrl = '') {
   $('browseCatHeader').classList.remove('hidden');
   $('browseCatGrid').classList.remove('hidden');
   $('browseCatTitle').textContent = gameName;
-  $('browseCatSubtitle').textContent = `Parcourir › ${gameName}`;
+  $('browseCatSubtitle').textContent = `${t('nav_browse')} › ${gameName}`;
   const artEl = $('browseCatArt');
   if (art) {
     artEl.src = art;
@@ -2596,7 +2628,12 @@ async function loadBrowseCategoryStreams() {
   state.browseCatCursor = null;
   state.browseCatHasNext = false;
   state.browseCatLoadingMore = false;
-  $('browseCatGrid').innerHTML = renderSkeletonCardsHtml(12);
+  const catGrid = $('browseCatGrid');
+  const sameCat = catGrid && catGrid.dataset.cat === state.browseCategory && Boolean(catGrid.querySelector('.stream-card'));
+  if (catGrid && !sameCat) {
+    catGrid.dataset.cat = state.browseCategory;
+    catGrid.innerHTML = renderSkeletonCardsHtml(12);
+  }
   updateScrollSentinel('browseCatScrollSentinel', false, false);
   try {
     const effLang = getEffectiveLang(state.langFilter);
@@ -2674,18 +2711,40 @@ function renderTopGamesGrid(appendGames = null) {
   const grid = $('gamesGrid');
   if (!grid) return;
   if (appendGames) {
+    const existing = new Set(Array.from(grid.querySelectorAll(':scope > .game-card[data-game]')).map((el) => el.dataset.game));
     const frag = document.createDocumentFragment();
     for (const g of appendGames) {
-      if (!isCategoryHidden(g.name)) frag.appendChild(buildGameCardEl(g));
+      if (!isCategoryHidden(g.name) && !existing.has(g.name)) frag.appendChild(buildGameCardEl(g));
     }
     grid.appendChild(frag);
     return;
   }
   const visible = (state.topGames || []).filter((g) => !isCategoryHidden(g.name));
-  grid.innerHTML = '';
-  const frag = document.createDocumentFragment();
-  for (const g of visible) frag.appendChild(buildGameCardEl(g));
-  grid.appendChild(frag);
+  const existingByName = new Map();
+  grid.querySelectorAll(':scope > .game-card[data-game]').forEach((el) => {
+    existingByName.set(el.dataset.game, el);
+  });
+  const ordered = [];
+  for (const g of visible) {
+    const prev = existingByName.get(g.name);
+    if (prev) {
+      const vEl = prev.querySelector('.game-viewers');
+      const vTxt = t('unit_viewers', { n: fmtCompact(g.viewers_count) });
+      if (vEl && vEl.textContent !== vTxt) vEl.textContent = vTxt;
+      ordered.push(prev);
+    } else {
+      ordered.push(buildGameCardEl(g));
+    }
+  }
+  const desired = new Set(ordered);
+  Array.from(grid.children).forEach((ch) => {
+    if (!desired.has(ch)) ch.remove();
+  });
+  ordered.forEach((node, idx) => {
+    if (grid.children[idx] !== node) {
+      grid.insertBefore(node, grid.children[idx] || null);
+    }
+  });
 }
 
 async function loadTopGames() {
@@ -2999,32 +3058,39 @@ function hideSidebarHoverPreview() {
 
 function bindSidebarHoverPreview(btn, stream) {
   if (!btn || !stream || !stream.channel_login) return;
+  btn._sbStream = stream;
+  if (btn._sbPreviewBound) return;
+  btn._sbPreviewBound = true;
   btn.addEventListener('contextmenu', (e) => {
+    const s = btn._sbStream;
+    if (!s) return;
     hideSidebarHoverPreview();
-    showStreamContextMenu(e, stream);
+    showStreamContextMenu(e, s);
   });
   btn.addEventListener('auxclick', (e) => {
-    if (e.button === 1) {
+    const s = btn._sbStream;
+    if (e.button === 1 && s) {
       e.preventDefault();
       hideSidebarHoverPreview();
-      openStreamInNewWindow(stream, { withChat: false });
+      openStreamInNewWindow(s, { withChat: false });
     }
   });
   btn.addEventListener('mouseenter', () => {
     if (state.config?.ui?.sidebar_hover_preview === false) return;
     clearTimeout(state.sidebarHoverTimer);
     state.sidebarHoverTimer = setTimeout(async () => {
+      const s = btn._sbStream;
       const box = $('sidebarHoverPreview');
       const sb = $('sidebar');
-      if (!box || !sb || !btn.matches(':hover')) return;
+      if (!s || !box || !sb || !btn.matches(':hover')) return;
       const sbRect = sb.getBoundingClientRect();
       const rowRect = btn.getBoundingClientRect();
       const top = Math.max(54, Math.min(window.innerHeight - 235, rowRect.top - 18));
       const left = Math.round(sbRect.right + 10);
       box.style.left = `${left}px`;
       box.style.top = `${top}px`;
-      const thumb = stream.thumbnail_url || `https://static-cdn.jtvnw.net/previews-ttv/live_user_${encodeURIComponent(stream.channel_login.toLowerCase())}-440x248.jpg`;
-      const co = stream.channel_id ? state.coStreamMap?.[String(stream.channel_id)] : null;
+      const thumb = s.thumbnail_url || `https://static-cdn.jtvnw.net/previews-ttv/live_user_${encodeURIComponent(s.channel_login.toLowerCase())}-440x248.jpg`;
+      const co = s.channel_id ? state.coStreamMap?.[String(s.channel_id)] : null;
       const coPartners = co?.partners || [];
       const collabHtml = coPartners.length
         ? `<div class="shp-collab-section">
@@ -3050,15 +3116,15 @@ function bindSidebarHoverPreview(btn, stream) {
         </div>
         <div class="shp-body">
           <div class="shp-name">
-            <span>${escapeHtml(stream.channel_name || stream.channel_login)}</span>
-            <span class="shp-viewers">${stream.viewer_count ? Number(stream.viewer_count).toLocaleString('fr-FR') : ''}</span>
+            <span>${escapeHtml(s.channel_name || s.channel_login)}</span>
+            <span class="shp-viewers">${s.viewer_count ? fmtLocaleNumber(s.viewer_count) : ''}</span>
           </div>
-          <div class="shp-title">${escapeHtml(stream.title || '')}</div>
-          <div class="shp-game">${escapeHtml(stream.game_name || '')}</div>
+          <div class="shp-title">${escapeHtml(s.title || '')}</div>
+          <div class="shp-game">${escapeHtml(s.game_name || '')}</div>
           ${collabHtml}
         </div>`;
       const shpImg = box.querySelector('.shp-media img');
-      if (shpImg) attachSmartThumbnail(shpImg, { ...stream, is_live: true, thumbnail_url: thumb });
+      if (shpImg) attachSmartThumbnail(shpImg, { ...s, is_live: true, thumbnail_url: thumb });
       box.classList.remove('hidden');
       // Force synchronous layout so scrollWidth > clientWidth is measured accurately immediately!
       void box.offsetWidth;
@@ -3073,7 +3139,7 @@ function bindSidebarHoverPreview(btn, stream) {
       const v = box.querySelector('#shpVideo');
       if (!v || !window.Hls || !window.Hls.isSupported()) return;
       try {
-        const url = await invoke('resolve_preview_url', { channel: stream.channel_login });
+        const url = await invoke('resolve_preview_url', { channel: s.channel_login });
         if (!url || !btn.matches(':hover') || box.classList.contains('hidden')) return;
         if (state.sidebarHoverHls) {
           try { state.sidebarHoverHls.destroy(); } catch (_) {}
@@ -3150,60 +3216,148 @@ function renderSidebarFollows() {
   const alwaysExpanded = Boolean(state.config?.ui?.sidebar_always_expanded);
   const limit = alwaysExpanded || state.sidebarFollowsExpanded ? combined.length : 7;
   const shown = combined.slice(0, limit);
-  el.innerHTML = shown
-    .map((item, idx) => {
-      if (item.kind === 'live') {
-        const s = item.s;
-        const fav = isFavoriteChannel(s.channel_login);
-        const showNativeTip = state.config?.ui?.sidebar_hover_preview === false;
-        const co = s.channel_id ? state.coStreamMap?.[String(s.channel_id)] : null;
-        const coPartners = co?.partners || [];
-        const coCount = coPartners.length;
-        const totalViewers = (s.viewer_count || 0) + (co?.partners_viewers || 0);
-        const miniAv = coPartners[0]?.avatar_url || '';
-        let extraHtml = '';
-        if (showStreaksHype && co) {
-          if (co.hype_train_level > 0) {
-            const isTreas = Boolean(co.hype_train_is_treasure || co.hype_train_is_golden);
-            const lbl = isTreas ? t('treasure_train_lbl') : t('hype_train_lbl');
-            extraHtml = `<div class="follow-extra ${isTreas ? 'follow-extra-treasure' : 'follow-extra-hype'}">${Icons.train(12)}<span>${escapeHtml(lbl)} · ${escapeHtml(t('level_short', { n: co.hype_train_level }))}</span></div>`;
-          } else if (co.watch_streak_count > 0) {
-            extraHtml = `<div class="follow-extra follow-extra-streak">${Icons.flame(11)}<span>${escapeHtml(t('watch_streak_lbl'))} · ${co.watch_streak_count}</span></div>`;
+  const existingByKey = new Map();
+  el.querySelectorAll(':scope > .follow-row[data-sb-key]').forEach((row) => {
+    existingByKey.set(row.dataset.sbKey, row);
+  });
+
+  const orderedRows = [];
+  for (const item of shown) {
+    if (item.kind === 'live') {
+      const s = item.s;
+      const low = (s.channel_login || '').toLowerCase();
+      const key = `live:${low}`;
+      const fav = isFavoriteChannel(s.channel_login);
+      const showNativeTip = state.config?.ui?.sidebar_hover_preview === false;
+      const co = s.channel_id ? state.coStreamMap?.[String(s.channel_id)] : null;
+      const coPartners = co?.partners || [];
+      const coCount = coPartners.length;
+      const totalViewers = (s.viewer_count || 0) + (co?.partners_viewers || 0);
+      const miniAv = coPartners[0]?.avatar_url || '';
+      const hasPop = Boolean(state.openPopoutChannels?.has(low));
+      let extraHtml = '';
+      if (showStreaksHype && co) {
+        if (co.hype_train_level > 0) {
+          const isTreas = Boolean(co.hype_train_is_treasure || co.hype_train_is_golden);
+          const lbl = isTreas ? t('treasure_train_lbl') : t('hype_train_lbl');
+          extraHtml = `<div class="follow-extra ${isTreas ? 'follow-extra-treasure' : 'follow-extra-hype'}">${Icons.train(12)}<span>${escapeHtml(lbl)} · ${escapeHtml(t('level_short', { n: co.hype_train_level }))}</span></div>`;
+        } else if (co.watch_streak_count > 0) {
+          extraHtml = `<div class="follow-extra follow-extra-streak">${Icons.flame(11)}<span>${escapeHtml(t('watch_streak_lbl'))} · ${co.watch_streak_count}</span></div>`;
+        }
+      }
+      const viewersTxt = fmtCompact(totalViewers);
+      const metaSig = `${s.channel_name}|${fav ? 1 : 0}|${coCount}|${hasPop ? 1 : 0}|${miniAv}|${extraHtml}`;
+
+      let btn = existingByKey.get(key);
+      if (btn) {
+        btn._sbItem = item;
+        if (showNativeTip) btn.title = s.title || '';
+        else btn.removeAttribute('title');
+        const gEl = btn.querySelector('.follow-game');
+        if (gEl && gEl.textContent !== (s.game_name || '')) gEl.textContent = s.game_name || '';
+        const vEl = btn.querySelector('.follow-viewers-txt');
+        if (vEl && vEl.textContent !== viewersTxt) vEl.textContent = viewersTxt;
+        if (btn.dataset.sbSig !== metaSig) {
+          btn.dataset.sbSig = metaSig;
+          const avWrap = btn.querySelector('.sb-avatar-wrap');
+          if (avWrap) {
+            const curMini = avWrap.querySelector('.sb-collab-mini');
+            if (miniAv) {
+              if (curMini) {
+                if (curMini.getAttribute('src') !== miniAv) curMini.src = miniAv;
+              } else {
+                avWrap.insertAdjacentHTML('beforeend', `<img class="sb-collab-mini" src="${escapeHtml(miniAv)}" loading="lazy" alt="" />`);
+              }
+            } else if (curMini) {
+              curMini.remove();
+            }
+          }
+          const nameEl = btn.querySelector('.follow-name');
+          if (nameEl) {
+            nameEl.innerHTML = `${fav ? `<span class="follow-fav-star">${Icons.starFilled(12)}</span>` : ''}<span class="follow-name-txt">${escapeHtml(s.channel_name)}</span>${coCount > 0 ? `<span class="sb-collab-plus">+${coCount}</span>` : ''}${hasPop ? `<span class="sb-popout-badge" title="${escapeHtml(t('popout_in_window_badge'))}">${Icons.externalLink(11)}</span>` : ''}`;
+          }
+          const infoEl = btn.querySelector('.follow-info');
+          if (infoEl) {
+            infoEl.querySelector('.follow-extra')?.remove();
+            if (extraHtml) infoEl.insertAdjacentHTML('beforeend', extraHtml);
           }
         }
-        return `<button class="follow-row" data-fkind="live" data-idx="${idx}" ${showNativeTip ? `title="${escapeHtml(s.title)}"` : ''}>
+        bindSidebarHoverPreview(btn, s);
+      } else {
+        btn = document.createElement('button');
+        btn.className = 'follow-row';
+        btn.dataset.fkind = 'live';
+        btn.dataset.sbKey = key;
+        btn.dataset.sbSig = metaSig;
+        if (showNativeTip) btn.title = s.title || '';
+        btn.innerHTML = `
           <div class="sb-avatar-wrap">
             <img class="follow-avatar" src="${escapeHtml(s.avatar_url)}" loading="lazy" alt="" />
             ${miniAv ? `<img class="sb-collab-mini" src="${escapeHtml(miniAv)}" loading="lazy" alt="" />` : ''}
           </div>
           <div class="follow-info">
-            <div class="follow-name">${fav ? `<span class="follow-fav-star">${Icons.starFilled(12)}</span>` : ''}<span class="follow-name-txt">${escapeHtml(s.channel_name)}</span>${coCount > 0 ? `<span class="sb-collab-plus">+${coCount}</span>` : ''}${state.openPopoutChannels?.has(s.channel_login.toLowerCase()) ? `<span class="sb-popout-badge" title="${escapeHtml(t('popout_in_window_badge'))}">${Icons.externalLink(11)}</span>` : ''}</div>
+            <div class="follow-name">${fav ? `<span class="follow-fav-star">${Icons.starFilled(12)}</span>` : ''}<span class="follow-name-txt">${escapeHtml(s.channel_name)}</span>${coCount > 0 ? `<span class="sb-collab-plus">+${coCount}</span>` : ''}${hasPop ? `<span class="sb-popout-badge" title="${escapeHtml(t('popout_in_window_badge'))}">${Icons.externalLink(11)}</span>` : ''}</div>
             <div class="follow-game">${escapeHtml(s.game_name)}</div>
             ${extraHtml}
           </div>
-          <div class="follow-viewers"><span class="live-dot"></span>${fmtCompact(totalViewers)}</div>
-        </button>`;
+          <div class="follow-viewers"><span class="live-dot"></span><span class="follow-viewers-txt">${viewersTxt}</span></div>`;
+        btn._sbItem = item;
+        bindSidebarHoverPreview(btn, s);
+        btn.onclick = () => {
+          hideSidebarHoverPreview();
+          const cur = btn._sbItem;
+          if (cur?.kind === 'live') openStream(cur.s);
+        };
       }
+      orderedRows.push(btn);
+    } else {
       const f = item.f;
+      const low = (f.login || '').toLowerCase();
+      const key = `off:${low}`;
       const fav = isFavoriteChannel(f.login);
-      return `<button class="follow-row follow-item offline" data-fkind="offline" data-idx="${idx}" title="${escapeHtml(t('sb_offline_tip', { name: f.display_name }))}">
-        ${f.avatar_url ? `<img class="follow-avatar" src="${escapeHtml(f.avatar_url)}" loading="lazy" alt="" />` : `<span class="avatar-dot" style="width:28px;height:28px">${escapeHtml((f.display_name || '?')[0].toUpperCase())}</span>`}
-        <div class="follow-info">
-          <div class="follow-name">${fav ? `<span class="follow-fav-star">${Icons.starFilled(12)}</span>` : ''}<span class="follow-name-txt">${escapeHtml(f.display_name)}</span></div>
-        </div>
-        <span class="follow-offline-lbl">${escapeHtml(t('sb_offline_lbl'))}</span>
-      </button>`;
-    })
-    .join('');
-
-  el.querySelectorAll('.follow-row').forEach((btn) => {
-    const item = shown[Number(btn.dataset.idx)];
-    if (item.kind === 'live') bindSidebarHoverPreview(btn, item.s);
-    btn.onclick = () => {
-      hideSidebarHoverPreview();
-      if (item.kind === 'live') openStream(item.s);
-      else openChannelProfile({ login: item.f.login, display_name: item.f.display_name, avatar_url: item.f.avatar_url });
-    };
+      const offSig = `${f.display_name}|${fav ? 1 : 0}|${t('sb_offline_lbl')}`;
+      let btn = existingByKey.get(key);
+      if (btn) {
+        btn._sbItem = item;
+        if (btn.dataset.sbSig !== offSig) {
+          btn.dataset.sbSig = offSig;
+          btn.title = t('sb_offline_tip', { name: f.display_name });
+          const nameEl = btn.querySelector('.follow-name');
+          if (nameEl) {
+            nameEl.innerHTML = `${fav ? `<span class="follow-fav-star">${Icons.starFilled(12)}</span>` : ''}<span class="follow-name-txt">${escapeHtml(f.display_name)}</span>`;
+          }
+          const lblEl = btn.querySelector('.follow-offline-lbl');
+          if (lblEl) lblEl.textContent = t('sb_offline_lbl');
+        }
+      } else {
+        btn = document.createElement('button');
+        btn.className = 'follow-row follow-item offline';
+        btn.dataset.fkind = 'offline';
+        btn.dataset.sbKey = key;
+        btn.dataset.sbSig = offSig;
+        btn.title = t('sb_offline_tip', { name: f.display_name });
+        btn.innerHTML = `
+          ${f.avatar_url ? `<img class="follow-avatar" src="${escapeHtml(f.avatar_url)}" loading="lazy" alt="" />` : `<span class="avatar-dot" style="width:28px;height:28px">${escapeHtml((f.display_name || '?')[0].toUpperCase())}</span>`}
+          <div class="follow-info">
+            <div class="follow-name">${fav ? `<span class="follow-fav-star">${Icons.starFilled(12)}</span>` : ''}<span class="follow-name-txt">${escapeHtml(f.display_name)}</span></div>
+          </div>
+          <span class="follow-offline-lbl">${escapeHtml(t('sb_offline_lbl'))}</span>`;
+        btn._sbItem = item;
+        btn.onclick = () => {
+          hideSidebarHoverPreview();
+          const cur = btn._sbItem?.f;
+          if (cur) openChannelProfile({ login: cur.login, display_name: cur.display_name, avatar_url: cur.avatar_url });
+        };
+      }
+      orderedRows.push(btn);
+    }
+  }
+  const desired = new Set(orderedRows);
+  Array.from(el.children).forEach((ch) => {
+    if (!desired.has(ch)) ch.remove();
+  });
+  orderedRows.forEach((node, idx) => {
+    if (el.children[idx] !== node) el.insertBefore(node, el.children[idx] || null);
   });
 
   if (moreBtn) {
@@ -3218,6 +3372,64 @@ function renderSidebarFollows() {
       moreBtn.classList.add('hidden');
     }
   }
+}
+
+function reconcileSidebarLiveList(el, shown, showNativeTip) {
+  const existingByKey = new Map();
+  el.querySelectorAll(':scope > .follow-row[data-sb-key]').forEach((row) => {
+    existingByKey.set(row.dataset.sbKey, row);
+  });
+  const ordered = [];
+  for (const s of shown) {
+    const low = (s.channel_login || '').toLowerCase();
+    const key = `live:${low}`;
+    const hasPop = Boolean(state.openPopoutChannels?.has(low));
+    const vTxt = fmtCompact(s.viewer_count);
+    const sig = `${s.channel_name}|${hasPop ? 1 : 0}`;
+    let btn = existingByKey.get(key);
+    if (btn) {
+      if (showNativeTip) btn.title = s.title || '';
+      else btn.removeAttribute('title');
+      const gEl = btn.querySelector('.follow-game');
+      if (gEl && gEl.textContent !== (s.game_name || '')) gEl.textContent = s.game_name || '';
+      const vEl = btn.querySelector('.follow-viewers-txt');
+      if (vEl && vEl.textContent !== vTxt) vEl.textContent = vTxt;
+      if (btn.dataset.sbSig !== sig) {
+        btn.dataset.sbSig = sig;
+        const nameEl = btn.querySelector('.follow-name');
+        if (nameEl) {
+          nameEl.innerHTML = `${escapeHtml(s.channel_name)}${hasPop ? `<span class="sb-popout-badge" title="${escapeHtml(t('popout_in_window_badge'))}">${Icons.externalLink(11)}</span>` : ''}`;
+        }
+      }
+      bindSidebarHoverPreview(btn, s);
+    } else {
+      btn = document.createElement('button');
+      btn.className = 'follow-row';
+      btn.dataset.sbKey = key;
+      btn.dataset.sbSig = sig;
+      if (showNativeTip) btn.title = s.title || '';
+      btn.innerHTML = `
+        <img class="follow-avatar" src="${escapeHtml(s.avatar_url)}" loading="lazy" alt="" />
+        <div class="follow-info">
+          <div class="follow-name">${escapeHtml(s.channel_name)}${hasPop ? `<span class="sb-popout-badge" title="${escapeHtml(t('popout_in_window_badge'))}">${Icons.externalLink(11)}</span>` : ''}</div>
+          <div class="follow-game">${escapeHtml(s.game_name)}</div>
+        </div>
+        <div class="follow-viewers"><span class="live-dot"></span><span class="follow-viewers-txt">${vTxt}</span></div>`;
+      bindSidebarHoverPreview(btn, s);
+      btn.onclick = () => {
+        hideSidebarHoverPreview();
+        if (btn._sbStream) openStream(btn._sbStream);
+      };
+    }
+    ordered.push(btn);
+  }
+  const desired = new Set(ordered);
+  Array.from(el.children).forEach((ch) => {
+    if (!desired.has(ch)) ch.remove();
+  });
+  ordered.forEach((node, idx) => {
+    if (el.children[idx] !== node) el.insertBefore(node, el.children[idx] || null);
+  });
 }
 
 function renderSidebarRecommended() {
@@ -3240,23 +3452,7 @@ function renderSidebarRecommended() {
   sec.classList.remove('hidden');
   const shown = state.sidebarRecExpanded ? list : list.slice(0, 6);
   const showRecNativeTip = state.config?.ui?.sidebar_hover_preview === false;
-  el.innerHTML = shown
-    .map(
-      (s, idx) => `<button class="follow-row" data-ridx="${idx}" ${showRecNativeTip ? `title="${escapeHtml(s.title)}"` : ''}>
-        <img class="follow-avatar" src="${escapeHtml(s.avatar_url)}" loading="lazy" alt="" />
-        <div class="follow-info">
-          <div class="follow-name">${escapeHtml(s.channel_name)}${state.openPopoutChannels?.has(s.channel_login.toLowerCase()) ? `<span class="sb-popout-badge" title="${escapeHtml(t('popout_in_window_badge'))}">${Icons.externalLink(11)}</span>` : ''}</div>
-          <div class="follow-game">${escapeHtml(s.game_name)}</div>
-        </div>
-        <div class="follow-viewers"><span class="live-dot"></span>${fmtCompact(s.viewer_count)}</div>
-      </button>`
-    )
-    .join('');
-  el.querySelectorAll('.follow-row').forEach((btn) => {
-    const s = shown[Number(btn.dataset.ridx)];
-    bindSidebarHoverPreview(btn, s);
-    btn.onclick = () => { hideSidebarHoverPreview(); openStream(s); };
-  });
+  reconcileSidebarLiveList(el, shown, showRecNativeTip);
   if (moreBtn) {
     if (list.length > 6) {
       moreBtn.textContent = state.sidebarRecExpanded ? t('show_less') : t('show_more');
@@ -3294,23 +3490,7 @@ function renderSidebarSimilar() {
   }
   const shown = state.sidebarSimilarExpanded ? list : list.slice(0, 5);
   const showSimNativeTip = state.config?.ui?.sidebar_hover_preview === false;
-  el.innerHTML = shown
-    .map(
-      (s, idx) => `<button class="follow-row" data-sidx="${idx}" ${showSimNativeTip ? `title="${escapeHtml(s.title)}"` : ''}>
-        <img class="follow-avatar" src="${escapeHtml(s.avatar_url)}" loading="lazy" alt="" />
-        <div class="follow-info">
-          <div class="follow-name">${escapeHtml(s.channel_name)}${state.openPopoutChannels?.has(s.channel_login.toLowerCase()) ? `<span class="sb-popout-badge" title="${escapeHtml(t('popout_in_window_badge'))}">${Icons.externalLink(11)}</span>` : ''}</div>
-          <div class="follow-game">${escapeHtml(s.game_name)}</div>
-        </div>
-        <div class="follow-viewers"><span class="live-dot"></span>${fmtCompact(s.viewer_count)}</div>
-      </button>`
-    )
-    .join('');
-  el.querySelectorAll('.follow-row').forEach((btn) => {
-    const s = shown[Number(btn.dataset.sidx)];
-    bindSidebarHoverPreview(btn, s);
-    btn.onclick = () => { hideSidebarHoverPreview(); openStream(s); };
-  });
+  reconcileSidebarLiveList(el, shown, showSimNativeTip);
   if (moreBtn) {
     if (list.length > 5) {
       moreBtn.textContent = state.sidebarSimilarExpanded ? t('show_less') : t('show_more');
@@ -3394,6 +3574,8 @@ function buildStreamCardElement(s, container, streamsRef) {
   const freshThumb = s.is_live ? buildFreshLiveThumbUrl(s.thumbnail_url) : s.thumbnail_url;
   const card = document.createElement('article');
   card.className = 'stream-card';
+  card.dataset.login = (s.channel_login || '').toLowerCase();
+  const cardTagsHtml = renderTagsPillsHtml(s.tags, 3, 'card-tag-pill');
   card.innerHTML = `
     <div class="thumb-wrap">
       ${freshThumb ? `<img class="thumb-img" src="${escapeHtml(freshThumb)}" crossorigin="anonymous" loading="lazy" alt="" />` : blurredAvatarPlaceholderHtml(s.avatar_url || '')}
@@ -3415,26 +3597,35 @@ function buildStreamCardElement(s, container, streamsRef) {
         <div class="card-title" title="${escapeHtml(s.title)}">${escapeHtml(s.title || s.channel_name)}</div>
         <div class="card-channel">${fav ? `<span class="card-fav-star" title="${escapeHtml(t('fav_lbl'))}">${Icons.starFilled(12)}</span>` : ''}<span class="card-channel-name">${escapeHtml(s.channel_name)}</span></div>
         <div class="card-game">${escapeHtml(s.game_name)}</div>
+        <div class="card-tags${cardTagsHtml ? '' : ' empty'}">${cardTagsHtml}</div>
       </div>
     </div>`;
+  card._streamData = s;
   const img = card.querySelector('.thumb-img');
   if (img) attachSmartThumbnail(img, s);
   attachCardHoverPreview(card, { kind: 'live', login: s.channel_login, isLive: s.is_live });
   card.onclick = (e) => {
+    const tagBtn = e.target.closest('.stream-tag-pill');
+    if (tagBtn) {
+      e.stopPropagation();
+      stopCardHoverPreview();
+      searchByStreamTag(tagBtn.dataset.tag || tagBtn.textContent || '');
+      return;
+    }
     if (e.target.closest('.thumb-action-btn')) return;
     stopCardHoverPreview();
-    openStream(s);
+    openStream(card._streamData || s);
   };
   card.addEventListener('contextmenu', (e) => {
     stopCardHoverPreview();
-    showStreamContextMenu(e, s);
+    showStreamContextMenu(e, card._streamData || s);
   });
   if (s.is_live) {
     card.addEventListener('auxclick', (e) => {
-      if (e.button === 1 && !e.target.closest('.thumb-action-btn')) {
+      if (e.button === 1 && !e.target.closest('.thumb-action-btn, .stream-tag-pill')) {
         e.preventDefault();
         stopCardHoverPreview();
-        openStreamInNewWindow(s, { withChat: false });
+        openStreamInNewWindow(card._streamData || s, { withChat: false });
       }
     });
   }
@@ -3443,44 +3634,180 @@ function buildStreamCardElement(s, container, streamsRef) {
     pBtn.onclick = (e) => {
       e.stopPropagation();
       stopCardHoverPreview();
-      openStreamInNewWindow(s, { withChat: false });
+      openStreamInNewWindow(card._streamData || s, { withChat: false });
     };
   }
   const fBtn = card.querySelector('.act-follow');
   if (fBtn) {
     fBtn.onclick = async (e) => {
       e.stopPropagation();
-      await toggleFollow(s);
-      fBtn.innerHTML = Icons.heart(12, isKnownFollowed(s.channel_login));
+      const cur = card._streamData || s;
+      await toggleFollow(cur);
+      fBtn.innerHTML = Icons.heart(12, isKnownFollowed(cur.channel_login));
     };
   }
   const mBtn = card.querySelector('.act-multi');
   if (mBtn) {
     mBtn.onclick = (e) => {
       e.stopPropagation();
-      enterMultiStreamWith(s);
+      enterMultiStreamWith(card._streamData || s);
     };
   }
   const moreBtn = card.querySelector('.act-more');
   if (moreBtn) {
     moreBtn.onclick = (e) => {
       stopCardHoverPreview();
-      showStreamContextMenu(e, s, moreBtn);
+      showStreamContextMenu(e, card._streamData || s, moreBtn);
     };
   }
   return card;
 }
 
+function updateThumbImageSilently(imgEl, nextUrl) {
+  if (!imgEl || !nextUrl) return;
+  const curUrl = imgEl.dataset.thumbUrl || imgEl.getAttribute('src') || '';
+  if (curUrl === nextUrl) return;
+  if (imgEl.dataset.pendingThumbUrl === nextUrl) return;
+  imgEl.dataset.pendingThumbUrl = nextUrl;
+  const pre = new Image();
+  pre.crossOrigin = 'anonymous';
+  pre.onload = () => {
+    if (!imgEl.isConnected || imgEl.dataset.pendingThumbUrl !== nextUrl) return;
+    imgEl.dataset.thumbUrl = nextUrl;
+    imgEl.src = nextUrl;
+    imgEl.style.opacity = '1';
+  };
+  pre.onerror = () => {
+    if (imgEl.dataset.pendingThumbUrl === nextUrl) delete imgEl.dataset.pendingThumbUrl;
+  };
+  pre.src = nextUrl;
+}
+
+function updateStreamCardInPlace(card, s) {
+  if (s.avatar_url) cacheAvatarUrl(s.channel_login, s.avatar_url);
+  card._streamData = s;
+
+  const freshThumb = s.is_live ? buildFreshLiveThumbUrl(s.thumbnail_url) : s.thumbnail_url;
+  const img = card.querySelector('.thumb-img');
+  if (img && freshThumb && !card.classList.contains('preview-ready')) {
+    updateThumbImageSilently(img, freshThumb);
+  }
+
+  const blBadge = card.querySelector('.thumb-badge-bl .badge-dark');
+  if (s.is_live && blBadge) {
+    const vTxt = fmtCompact(s.viewer_count);
+    if (blBadge.dataset.v !== vTxt) {
+      blBadge.dataset.v = vTxt;
+      blBadge.innerHTML = `${Icons.user(11)}${vTxt}`;
+    }
+  }
+
+  const uptime = fmtUptime(s.started_at);
+  let brWrap = card.querySelector('.thumb-badge-br');
+  if (uptime) {
+    if (!brWrap) {
+      brWrap = document.createElement('div');
+      brWrap.className = 'thumb-badge-br';
+      brWrap.innerHTML = `<span class="badge-dark">${uptime}</span>`;
+      card.querySelector('.thumb-wrap')?.appendChild(brWrap);
+    } else {
+      const sp = brWrap.querySelector('.badge-dark');
+      if (sp && sp.textContent !== uptime) sp.textContent = uptime;
+    }
+  } else if (brWrap) {
+    brWrap.remove();
+  }
+
+  const titleEl = card.querySelector('.card-title');
+  const nextTitle = s.title || s.channel_name || '';
+  if (titleEl && titleEl.textContent !== nextTitle) {
+    titleEl.textContent = nextTitle;
+    titleEl.title = s.title || '';
+  }
+
+  const chWrap = card.querySelector('.card-channel');
+  const fav = isFavoriteChannel(s.channel_login);
+  const chSig = `${fav ? 1 : 0}|${s.channel_name || ''}`;
+  if (chWrap && chWrap.dataset.chSig !== chSig) {
+    chWrap.dataset.chSig = chSig;
+    chWrap.innerHTML = `${fav ? `<span class="card-fav-star" title="${escapeHtml(t('fav_lbl'))}">${Icons.starFilled(12)}</span>` : ''}<span class="card-channel-name">${escapeHtml(s.channel_name)}</span>`;
+  }
+
+  const gameEl = card.querySelector('.card-game');
+  const nextGame = s.game_name || '';
+  if (gameEl && gameEl.textContent !== nextGame) {
+    gameEl.textContent = nextGame;
+  }
+
+  const tagsEl = card.querySelector('.card-tags');
+  if (tagsEl) {
+    const normTags = normalizeStreamTags(s.tags, 3);
+    const tSig = normTags.join('\u0001');
+    if (tagsEl.dataset.tagsSig !== tSig) {
+      tagsEl.dataset.tagsSig = tSig;
+      if (normTags.length) {
+        tagsEl.innerHTML = renderTagsPillsHtml(normTags, 3, 'card-tag-pill');
+        tagsEl.classList.remove('empty');
+      } else {
+        tagsEl.innerHTML = '';
+        tagsEl.classList.add('empty');
+      }
+    }
+  }
+
+  const fBtn = card.querySelector('.act-follow');
+  const followed = isKnownFollowed(s.channel_login);
+  const fKey = followed ? '1' : '0';
+  if (fBtn && fBtn.dataset.f !== fKey) {
+    fBtn.dataset.f = fKey;
+    fBtn.innerHTML = Icons.heart(12, followed);
+  }
+}
+
 function renderStreamGrid(container, streams, append = false) {
+  if (!container) return;
   if (!append) {
     if (!streams.length) {
       container.innerHTML = `<div style="color:var(--muted)">${escapeHtml(t('empty_no_streams'))}</div>`;
       return;
     }
-    container.innerHTML = '';
+    const existingByLogin = new Map();
+    container.querySelectorAll(':scope > .stream-card[data-login]').forEach((card) => {
+      existingByLogin.set(card.dataset.login, card);
+    });
+    const ordered = [];
+    const seen = new Set();
+    for (const s of streams) {
+      const low = (s.channel_login || '').toLowerCase();
+      if (!low || seen.has(low)) continue;
+      seen.add(low);
+      const prev = existingByLogin.get(low);
+      if (prev && Boolean(prev._streamData?.is_live) === Boolean(s.is_live)) {
+        updateStreamCardInPlace(prev, s);
+        ordered.push(prev);
+      } else {
+        ordered.push(buildStreamCardElement(s, container, streams));
+      }
+    }
+    const desired = new Set(ordered);
+    Array.from(container.children).forEach((ch) => {
+      if (!desired.has(ch)) ch.remove();
+    });
+    ordered.forEach((node, idx) => {
+      if (container.children[idx] !== node) {
+        container.insertBefore(node, container.children[idx] || null);
+      }
+    });
+    return;
   }
+  const existing = new Set(
+    Array.from(container.querySelectorAll(':scope > .stream-card[data-login]')).map((el) => el.dataset.login)
+  );
   const frag = document.createDocumentFragment();
   for (const s of streams) {
+    const low = (s.channel_login || '').toLowerCase();
+    if (low && existing.has(low)) continue;
+    if (low) existing.add(low);
     frag.appendChild(buildStreamCardElement(s, container, streams));
   }
   container.appendChild(frag);
@@ -4291,33 +4618,69 @@ function renderFollowingPage() {
     grid.innerHTML = `<div style="color:var(--muted);padding:12px 0">${escapeHtml(t('empty_no_followed'))}</div>`;
     return;
   }
-  grid.innerHTML = shownChannels
-    .map((ch, idx) => {
-      const fav = isFavoriteChannel(ch.login);
+  const existingTiles = new Map();
+  grid.querySelectorAll(':scope > .channel-tile-card[data-login]').forEach((card) => {
+    existingTiles.set(card.dataset.login, card);
+  });
+  const orderedTiles = [];
+  for (const ch of shownChannels) {
+    const low = (ch.login || '').toLowerCase();
+    const fav = isFavoriteChannel(ch.login);
+    const sub = ch.is_live
+      ? `${ch.game_name || t('live_now')}${ch.viewer_count ? ` · ${fmtCompact(ch.viewer_count)}` : ''}`
+      : ch.watch_ms > 60_000
+        ? `${t('offline')} · ${fmtDurationMs(ch.watch_ms)}`
+        : t('offline');
+    const nameSig = `${fav ? 1 : 0}|${ch.display_name}`;
+    let card = existingTiles.get(low);
+    if (card) {
+      card._chData = ch;
+      card.classList.toggle('is-live', Boolean(ch.is_live));
+      card.classList.toggle('is-offline', !ch.is_live);
+      const avWrap = card.querySelector('.channel-tile-av-wrap');
+      if (avWrap) {
+        const tag = avWrap.querySelector('.channel-tile-live-tag');
+        if (ch.is_live && !tag) {
+          avWrap.insertAdjacentHTML('beforeend', '<span class="channel-tile-live-tag">LIVE</span>');
+        } else if (!ch.is_live && tag) {
+          tag.remove();
+        }
+      }
+      const nameEl = card.querySelector('.channel-tile-name');
+      if (nameEl && nameEl.dataset.nSig !== nameSig) {
+        nameEl.dataset.nSig = nameSig;
+        nameEl.innerHTML = `${fav ? `<span class="follow-fav-star">${Icons.starFilled(12)}</span>` : ''}<span class="follow-name-txt">${escapeHtml(ch.display_name)}</span>`;
+      }
+      const subEl = card.querySelector('.channel-tile-sub');
+      if (subEl && subEl.textContent !== sub) subEl.textContent = sub;
+    } else {
       const av = ch.avatar_url
         ? `<img class="channel-tile-av" src="${escapeHtml(ch.avatar_url)}" loading="lazy" alt="" />`
         : `<div class="channel-tile-av" style="display:flex;align-items:center;justify-content:center;font-weight:700;color:var(--muted)">${escapeHtml((ch.display_name || '?')[0].toUpperCase())}</div>`;
-      const sub = ch.is_live
-        ? `${escapeHtml(ch.game_name || t('live_now'))}${ch.viewer_count ? ` · ${fmtCompact(ch.viewer_count)}` : ''}`
-        : ch.watch_ms > 60_000
-          ? `${escapeHtml(t('offline'))} · ${fmtDurationMs(ch.watch_ms)}`
-          : escapeHtml(t('offline'));
-      return `<button type="button" class="channel-tile-card ${ch.is_live ? 'is-live' : 'is-offline'}" data-fch="${idx}">
+      card = document.createElement('button');
+      card.type = 'button';
+      card.className = `channel-tile-card ${ch.is_live ? 'is-live' : 'is-offline'}`;
+      card.dataset.login = low;
+      card.innerHTML = `
         <div class="channel-tile-av-wrap">
           ${av}
           ${ch.is_live ? '<span class="channel-tile-live-tag">LIVE</span>' : ''}
         </div>
         <div class="channel-tile-info">
-          <div class="channel-tile-name" style="display:flex;align-items:center;gap:4px">${fav ? `<span class="follow-fav-star">${Icons.starFilled(12)}</span>` : ''}<span class="follow-name-txt">${escapeHtml(ch.display_name)}</span></div>
-          <div class="channel-tile-sub">${sub}</div>
-        </div>
-      </button>`;
-    })
-    .join('');
-
-  grid.querySelectorAll('.channel-tile-card').forEach((card) => {
-    const ch = shownChannels[Number(card.dataset.fch)];
-    card.onclick = () => openChannelProfile(ch);
+          <div class="channel-tile-name" data-n-sig="${escapeHtml(nameSig)}" style="display:flex;align-items:center;gap:4px">${fav ? `<span class="follow-fav-star">${Icons.starFilled(12)}</span>` : ''}<span class="follow-name-txt">${escapeHtml(ch.display_name)}</span></div>
+          <div class="channel-tile-sub">${escapeHtml(sub)}</div>
+        </div>`;
+      card._chData = ch;
+      card.onclick = () => openChannelProfile(card._chData);
+    }
+    orderedTiles.push(card);
+  }
+  const desiredTiles = new Set(orderedTiles);
+  Array.from(grid.children).forEach((el) => {
+    if (!desiredTiles.has(el)) el.remove();
+  });
+  orderedTiles.forEach((node, idx) => {
+    if (grid.children[idx] !== node) grid.insertBefore(node, grid.children[idx] || null);
   });
 }
 
@@ -4532,6 +4895,7 @@ async function loadChannelProfileTab() {
   });
   $('chProfVodsSort')?.classList.toggle('hidden', tab === 'ABOUT' || tab === 'CLIPS');
   $('chProfClipsPeriod')?.classList.toggle('hidden', tab !== 'CLIPS');
+  $('btnChProfRecoverVod')?.classList.toggle('hidden', tab !== 'ARCHIVE');
 
   const aboutEl = $('chProfAboutPanel');
   const grid = $('chProfVodsGrid');
@@ -5613,9 +5977,11 @@ async function refreshActiveStreamMeta() {
     state.activeStream.title = fresh.title || state.activeStream.title;
     state.activeStream.game_name = fresh.game_name || state.activeStream.game_name;
     state.activeStream.started_at = fresh.started_at || state.activeStream.started_at;
+    if (Array.isArray(fresh.tags)) state.activeStream.tags = fresh.tags;
     if (fresh.avatar_url) state.activeStream.avatar_url = fresh.avatar_url;
     $('watchTitle').textContent = state.activeStream.title || t('live_now');
     renderWatchCategoryButton(state.activeStream.game_name || '');
+    renderWatchTags(state.activeStream.tags || []);
     renderActiveCoStreamUi();
     $('watchUptime').textContent = fmtUptime(state.activeStream.started_at);
     if (state.inMiniPlayer) updateMiniPlayerMeta();
@@ -5744,7 +6110,8 @@ async function openStream(stream, opts = {}) {
   $('watchStreamerName').textContent = stream.channel_name || stream.channel_login;
   $('watchTitle').textContent = stream.title || (stream.is_live === false ? t('offline') : t('live_now'));
   renderWatchCategoryButton(stream.game_name || '');
-  $('watchViewers').innerHTML = stream.viewer_count ? `${Icons.user(16)} ${Number(stream.viewer_count).toLocaleString('fr-FR')}` : '';
+  renderWatchTags(stream.tags || []);
+  $('watchViewers').innerHTML = stream.viewer_count ? `${Icons.user(16)} ${fmtLocaleNumber(stream.viewer_count)}` : '';
   $('watchUptime').textContent = fmtUptime(stream.started_at);
   $('watchAvatar').src = stream.avatar_url || '';
   $('watchAvatar').style.visibility = stream.avatar_url ? 'visible' : 'hidden';
@@ -5882,6 +6249,7 @@ async function openVod(vod) {
     thumbnail_url: vod.thumbnail_url || '',
     avatar_url: vod.avatar_url || findKnownAvatar(vod.channel_login) || '',
     is_live: false,
+    is_recovered_vod: Boolean(vod.is_recovered_vod),
   };
   const drpcVodKey = `vod:${vod.id || vod.channel_login || ''}`;
   if (state._drpcWatchKey !== drpcVodKey) {
@@ -5893,6 +6261,7 @@ async function openVod(vod) {
   $('watchStreamerName').textContent = `${vod.channel_name || vod.channel_login}`;
   $('watchTitle').textContent = vod.title;
   renderWatchCategoryButton(vod.game_name || '', t('vod_fallback'));
+  renderWatchTags([]);
   $('watchViewers').textContent = 'VOD';
   $('watchUptime').textContent = fmtDurationSecs(vod.length_seconds);
   $('btnGoLive').classList.remove('hidden');
@@ -5906,19 +6275,30 @@ async function openVod(vod) {
       .catch(() => {});
   }
 
-  const url = await invoke('resolve_vod_url', {
-    videoId: vod.id,
-    seekPreview: vod.seek_previews_url || null,
-  });
-  startVodOrDvrChatReplay({
-    kind: 'vod',
-    videoId: String(vod.id || '').replace(/^v/i, ''),
-    channelLogin: vod.channel_login || '',
-    channelId: vod.channel_id || '',
-    displayName: vod.channel_name || vod.channel_login || 'VOD',
-    initialPosMs: Math.max(0, Math.round(resumePos * 1000)),
-    keepLoadedAssets: false,
-  });
+  const url = vod.direct_url
+    ? vod.direct_url
+    : await invoke('resolve_vod_url', {
+        videoId: vod.id,
+        seekPreview: vod.seek_previews_url || null,
+      });
+  if (vod.skip_chat_replay) {
+    chatDisconnectRpc();
+    state.chatChannelLogin = null;
+    state.chatChannelId = '';
+    const box = $('chatMessages');
+    if (box) box.innerHTML = '';
+    $('chatHeaderTitle').textContent = `Chat · ${vod.channel_name || vod.channel_login || 'VOD'}`;
+  } else {
+    startVodOrDvrChatReplay({
+      kind: 'vod',
+      videoId: String(vod.id || '').replace(/^v/i, ''),
+      channelLogin: vod.channel_login || '',
+      channelId: vod.channel_id || '',
+      displayName: vod.channel_name || vod.channel_login || 'VOD',
+      initialPosMs: Math.max(0, Math.round(resumePos * 1000)),
+      keepLoadedAssets: false,
+    });
+  }
   applyDefaultQualityForFreshPlayback(false);
   startHlsPlayback(url, true);
   syncDiscordRichPresence(true);
@@ -6716,6 +7096,7 @@ function tickSecondaryLivePlayers(targets) {
 
 function tickLiveLatencyController() {
   if (state.inTray) return;
+  if (!state.activeStream && !state.msActive && !(state.pipOverlays && state.pipOverlays.length)) return;
   const video = $('mainVideo');
   const hls = state.hls;
   const ctrl = state.liveLatencyCtrl;
@@ -7939,6 +8320,10 @@ async function restoreLastMultiStream() {
 function stopMainPlayer() {
   flushWatchStatsTick();
   flushVodProgressNow();
+  hideChatEmoteTooltip();
+  if (state.theatreMode) {
+    setTheatreMode(false);
+  }
   if (isAppFullscreen()) {
     exitAppFullscreen();
   }
@@ -8803,6 +9188,76 @@ function getCategoryMiniBoxArtUrl(gameName) {
   return `https://static-cdn.jtvnw.net/ttv-boxart/${encodeURIComponent(clean)}-52x72.jpg`;
 }
 
+function fmtLocaleNumber(n) {
+  const num = Number(n);
+  if (!Number.isFinite(num)) return String(n ?? '');
+  try {
+    return num.toLocaleString(getAppLanguage() || undefined);
+  } catch (_) {
+    return num.toLocaleString();
+  }
+}
+
+function normalizeStreamTags(tags, maxCount = 10) {
+  if (!Array.isArray(tags) || !tags.length) return [];
+  const seen = new Set();
+  const out = [];
+  for (const raw of tags) {
+    const clean = String(raw || '').trim();
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+    if (out.length >= maxCount) break;
+  }
+  return out;
+}
+
+function renderTagsPillsHtml(tags, maxCount = 3, extraClass = '') {
+  const list = normalizeStreamTags(tags, maxCount);
+  if (!list.length) return '';
+  const cls = extraClass ? `stream-tag-pill ${extraClass}` : 'stream-tag-pill';
+  return list
+    .map(
+      (tag) =>
+        `<button type="button" class="${cls}" data-tag="${escapeHtml(tag)}" title="${escapeHtml(t('tag_search_tip', { tag }))}">${escapeHtml(tag)}</button>`
+    )
+    .join('');
+}
+
+function searchByStreamTag(tag) {
+  const clean = String(tag || '').trim();
+  if (!clean) return;
+  if (typeof window._triggerFullSearch === 'function') {
+    window._triggerFullSearch(clean);
+  }
+}
+
+function renderWatchTags(tags) {
+  const wrap = $('watchTags');
+  if (!wrap) return;
+  const list = normalizeStreamTags(tags, 10);
+  const sig = list.join('\u0001');
+  if (wrap.dataset.tagsSig === sig) return;
+  wrap.dataset.tagsSig = sig;
+  if (!list.length) {
+    wrap.innerHTML = '';
+    wrap.classList.add('hidden');
+    if (typeof syncChannelBarLayout === 'function') syncChannelBarLayout();
+    return;
+  }
+  wrap.innerHTML = renderTagsPillsHtml(list, 10, 'watch-tag-pill');
+  wrap.classList.remove('hidden');
+  wrap.onclick = (e) => {
+    const btn = e.target.closest('.stream-tag-pill');
+    if (!btn) return;
+    e.stopPropagation();
+    searchByStreamTag(btn.dataset.tag || btn.textContent || '');
+  };
+  if (typeof syncChannelBarLayout === 'function') syncChannelBarLayout();
+}
+
 function renderWatchCategoryButton(gameName, fallbackLabel = '') {
   const btn = $('watchCategoryBtn');
   if (!btn) return;
@@ -8911,6 +9366,7 @@ async function openClip(clip) {
     $('watchStreamerName').textContent = clip.broadcaster_name || clip.broadcaster_login;
     $('watchTitle').textContent = clip.title;
     renderWatchCategoryButton(clip.game_name || '', 'Clip');
+    renderWatchTags([]);
     $('watchViewers').textContent = t('views_count', { n: fmtCompact(clip.view_count) });
     $('watchUptime').textContent = `${clip.duration_seconds}s`;
     navigate('watch');
@@ -9085,16 +9541,16 @@ async function renderChannelAboutInto(aboutPanel, login) {
               const k = (g.kind || '').toUpperCase();
               const isSub = k.includes('SUB');
               const isBit = k.includes('BIT');
-              const kindLbl = isSub ? 'Abonnements' : isBit ? 'Bits' : 'Followers';
+              const kindLbl = isSub ? t('goal_subs') : isBit ? t('goal_bits') : t('goal_followers');
               const goalIco = isSub ? Icons.goalStar(28) : isBit ? Icons.bits(22) : Icons.goalHeart(28);
               const fillCls = isSub ? 'subs' : isBit ? '' : 'followers';
-              const label = g.description || `Objectif ${kindLbl}`;
+              const label = g.description || t('goal_default_title', { kind: kindLbl });
               return `<div class="about-goal-card">
                 <div class="about-goal-head">
                   ${goalIco}
                   <div class="about-goal-info">
                     <div class="about-goal-title">${escapeHtml(label)}</div>
-                    <div class="about-goal-meta">${Number(g.current).toLocaleString('fr-FR')} / ${Number(g.target).toLocaleString('fr-FR')} ${kindLbl} (${pct}%)</div>
+                    <div class="about-goal-meta">${fmtLocaleNumber(g.current)} / ${fmtLocaleNumber(g.target)} ${escapeHtml(kindLbl)} (${pct}%)</div>
                   </div>
                 </div>
                 <div class="about-goal-bar"><div class="about-goal-fill ${fillCls}" style="width:${pct}%"></div></div>
@@ -9160,6 +9616,7 @@ async function loadChannelLowerTab(preserveScroll = true) {
   });
   $('vodsSortSelect').classList.toggle('hidden', tab === 'ABOUT' || tab === 'CLIPS');
   $('clipsPeriodSelect').classList.toggle('hidden', tab !== 'CLIPS');
+  $('btnWatchRecoverVod')?.classList.toggle('hidden', tab !== 'ARCHIVE');
 
   const aboutPanel = $('channelAboutPanel');
   const grid = $('channelVodsGrid');
@@ -10486,7 +10943,7 @@ function renderActiveCoStreamUi() {
     $('chatStatusDot')?.classList.remove('hidden');
     $('chatHeaderTitle')?.classList.remove('hidden');
     if (viewersEl && s && !state.isVod) {
-      viewersEl.innerHTML = s.viewer_count ? `${Icons.user(16)} ${Number(s.viewer_count).toLocaleString('fr-FR')}` : '';
+      viewersEl.innerHTML = s.viewer_count ? `${Icons.user(16)} ${fmtLocaleNumber(s.viewer_count)}` : '';
       viewersEl.style.cursor = '';
       viewersEl.onclick = null;
     }
@@ -10494,12 +10951,12 @@ function renderActiveCoStreamUi() {
     return;
   }
 
-  // 1) Watch bar inline collaborators (exact Twitch format: "avec [av] MaximeBiaggi" OR "+ 5")
+  // 1) Watch bar inline collaborators (exact Twitch format: "with [av] Partner" OR "+ 5")
   if (inlineEl) {
     inlineEl.classList.remove('hidden');
     if (partners.length === 1) {
       const p = partners[0];
-      inlineEl.innerHTML = `<span>avec</span><button type="button" class="ch-collab-partner-btn" id="btnWatchSingleCollab">
+      inlineEl.innerHTML = `<span>${escapeHtml(t('collab_with'))}</span><button type="button" class="ch-collab-partner-btn" id="btnWatchSingleCollab">
         ${p.avatar_url ? `<img src="${escapeHtml(p.avatar_url)}" alt="" />` : ''}
         <span>${escapeHtml(p.display_name || p.login)}</span>
       </button>`;
@@ -10548,9 +11005,9 @@ function renderActiveCoStreamUi() {
   if (viewersEl) {
     const selfV = Number(s.viewer_count || 0);
     const totalV = selfV + Number(co.partners_viewers || 0);
-    viewersEl.innerHTML = `${Icons.users(16)} ${totalV.toLocaleString('fr-FR')}`;
+    viewersEl.innerHTML = `${Icons.users(16)} ${fmtLocaleNumber(totalV)}`;
     viewersEl.style.cursor = 'pointer';
-    viewersEl.title = `${t('stream_together')} (${totalV.toLocaleString('fr-FR')})`;
+    viewersEl.title = `${t('stream_together')} (${fmtLocaleNumber(totalV)})`;
     viewersEl.onclick = (e) => {
       e.stopPropagation();
       const pop = $('watchViewersPopover');
@@ -10946,7 +11403,7 @@ async function addPipOverlayStream(stream, initialRect = null) {
 
   const resizer = document.createElement('div');
   resizer.className = 'pip-ov-resize';
-  resizer.title = 'Redimensionner';
+  resizer.title = t('tt_mini_resize');
   card.appendChild(resizer);
 
   layer.appendChild(card);
@@ -12639,16 +13096,16 @@ function showChatRestrictionCard(kind, customText = '') {
     card.classList.add('hidden');
     return;
   }
-  const chName = state.activeStream?.channel_name || state.chatChannelLogin || 'cette chaîne';
+  const chName = state.activeStream?.channel_name || state.chatChannelLogin || t('chat_this_channel');
   const chLogin = state.activeStream?.channel_login || state.chatChannelLogin || '';
-  let title = 'Restriction du chat';
+  let title = t('chat_msg_not_sent');
   let body = customText;
   let ctaHtml = '';
 
   if (kind === 'subs') {
     title = t('chat_sub_only');
     body = escapeHtml(t('chat_sub_only_body', { ch: chName }));
-    ctaHtml = `<button type="button" id="btnRcSub" class="chat-rc-cta">${Icons.star(14)}<span>Subscribe</span></button>`;
+    ctaHtml = `<button type="button" id="btnRcSub" class="chat-rc-cta">${Icons.star(14)}<span>${escapeHtml(t('chat_subscribe_btn'))}</span></button>`;
   } else if (kind === 'followers') {
     title = t('chat_follow_only');
     body = escapeHtml(t('chat_follow_only_body', { ch: chName }));
@@ -12738,6 +13195,7 @@ function startChatSlowCooldown(seconds) {
 
 function tickChatSlowBar() {
   if (state.inTray) return;
+  if (!state.chatSlowUntilMs && !state.chatReplay?.active) return;
   const prog = $('chatSlowProgress');
   const btn = $('btnSendChat');
   if (!prog || !btn) return;
@@ -15038,13 +15496,43 @@ function getChatRowHoverBar() {
   bar = document.createElement('div');
   bar.id = 'chatRowHoverBar';
   bar.className = 'chat-row-hover-actions hidden';
-  bar.innerHTML = `<button type="button" class="chat-act-btn act-reply">${Icons.reply(12)}</button><button type="button" class="chat-act-btn act-hide-user">${Icons.eyeOff(12)}</button>`;
+  bar.innerHTML = `<button type="button" class="chat-act-btn act-reply">${Icons.reply(12)}</button><button type="button" class="chat-act-btn act-copy-msg">${Icons.copy(12)}</button><button type="button" class="chat-act-btn act-hide-user">${Icons.eyeOff(12)}</button>`;
   bar.querySelector('.act-reply').onclick = (e) => {
     e.stopPropagation();
     const row = state._chatHoverBarTarget;
     const m = row?._chatMsg;
     if (!m || state.chatReplay?.active) return;
     setChatReplyTarget(m.id || '', m.sender_display, m.text, row._threadRootId || '');
+  };
+  bar.querySelector('.act-copy-msg').onclick = async (e) => {
+    e.stopPropagation();
+    const row = state._chatHoverBarTarget;
+    const m = row?._chatMsg;
+    const txt = String(m?.text || '').trim();
+    if (!txt) return;
+    let copied = false;
+    try {
+      await navigator.clipboard.writeText(txt);
+      copied = true;
+    } catch (_) {
+      try {
+        await invoke('copy_to_clipboard', { text: txt });
+        copied = true;
+      } catch (_) {}
+    }
+    if (copied) {
+      const btn = bar.querySelector('.act-copy-msg');
+      if (btn) {
+        btn.innerHTML = Icons.check(12);
+        btn.classList.add('copied');
+        clearTimeout(btn._copyResetTimer);
+        btn._copyResetTimer = setTimeout(() => {
+          btn.innerHTML = Icons.copy(12);
+          btn.classList.remove('copied');
+        }, 1100);
+      }
+      showToast(t('toast_msg_copied'));
+    }
   };
   bar.querySelector('.act-hide-user').onclick = async (e) => {
     e.stopPropagation();
@@ -15080,7 +15568,7 @@ function hideChatRowHoverBar() {
 }
 
 function showChatRowHoverBar(row) {
-  if (!row || row.classList.contains('notice') || row._isOwnMsg || !row._chatMsg) {
+  if (!row || row.classList.contains('notice') || !row._chatMsg) {
     hideChatRowHoverBar();
     return;
   }
@@ -15091,15 +15579,28 @@ function showChatRowHoverBar(row) {
   const m = row._chatMsg;
   state._chatHoverBarTarget = row;
   const replyBtn = bar.querySelector('.act-reply');
+  const copyBtn = bar.querySelector('.act-copy-msg');
   const hideBtn = bar.querySelector('.act-hide-user');
-  if (replyBtn) replyBtn.title = t('chat_reply_btn');
-  if (hideBtn) hideBtn.title = t('chat_hide_user', { user: m.sender_display });
+  const isOwn = Boolean(row._isOwnMsg);
+  if (replyBtn) {
+    replyBtn.title = t('chat_reply_btn');
+    replyBtn.classList.toggle('hidden', isOwn);
+  }
+  if (copyBtn) {
+    copyBtn.title = t('chat_copy_msg');
+    copyBtn.classList.toggle('hidden', !(m.text || '').trim());
+    if (!copyBtn.classList.contains('copied')) copyBtn.innerHTML = Icons.copy(12);
+  }
+  if (hideBtn) {
+    hideBtn.title = t('chat_hide_user', { user: m.sender_display });
+    hideBtn.classList.toggle('hidden', isOwn);
+  }
   const rowRect = row.getBoundingClientRect();
   const panelRect = panel.getBoundingClientRect();
   const boxRect = box.getBoundingClientRect();
   const minTop = boxRect.top - panelRect.top + 2;
   const maxTop = Math.max(minTop, boxRect.bottom - panelRect.top - 26);
-  const idealTop = rowRect.top - panelRect.top - 13;
+  const idealTop = rowRect.top - panelRect.top - 19;
   const topPos = Math.max(minTop, Math.min(maxTop, idealTop));
   bar.style.top = `${Math.round(topPos)}px`;
   bar.classList.remove('hidden');
@@ -15346,7 +15847,8 @@ function renderMessageTextWithEmotes(msg) {
           (em.provider === 'BTTV' && cc.enable_bttv) ||
           (em.provider === 'FFZ' && cc.enable_ffz));
       if (allowed) {
-        html += `<img class="chat-emote" src="${escapeHtml(em.url)}" alt="${escapeHtml(em.code)}" title="${escapeHtml(em.code)} (${em.provider})" loading="lazy" />`;
+        const hd = em.hd_url || em.url;
+        html += `<img class="chat-emote" src="${escapeHtml(em.url)}" alt="${escapeHtml(em.code)}" data-emote-code="${escapeHtml(em.code)}" data-emote-provider="${escapeHtml(em.provider || '')}" data-emote-scope="${escapeHtml(em.scope || '')}" data-emote-hd="${escapeHtml(hd)}"${em.author ? ` data-emote-author="${escapeHtml(em.author)}"` : ''}${em.zero_width ? ' data-emote-zw="1"' : ''} loading="lazy" />`;
       } else if (/^https?:\/\/[^\s<>]+$/i.test(part)) {
         const safeUrl = escapeHtml(part);
         html += `<a class="chat-link" href="${safeUrl}" data-ext-url="${safeUrl}">${safeUrl}</a>`;
@@ -15363,7 +15865,11 @@ function renderMessageTextWithEmotes(msg) {
       flushBuf();
       const code = chars.slice(i, tw.end + 1).join('');
       const url = `https://static-cdn.jtvnw.net/emoticons/v2/${encodeURIComponent(tw.id)}/default/dark/2.0`;
-      html += `<img class="chat-emote" src="${url}" alt="${escapeHtml(code)}" title="${escapeHtml(code)} (Twitch)" loading="lazy" />`;
+      const hdUrl = `https://static-cdn.jtvnw.net/emoticons/v2/${encodeURIComponent(tw.id)}/default/dark/3.0`;
+      const known = state.thirdPartyEmotes[code];
+      const scope = known?.provider === 'Twitch' ? (known.scope || '') : '';
+      const author = known?.provider === 'Twitch' ? (known.author || '') : '';
+      html += `<img class="chat-emote" src="${url}" alt="${escapeHtml(code)}" data-emote-code="${escapeHtml(code)}" data-emote-provider="Twitch"${scope ? ` data-emote-scope="${escapeHtml(scope)}"` : ''} data-emote-hd="${hdUrl}"${author ? ` data-emote-author="${escapeHtml(author)}"` : ''} loading="lazy" />`;
       i = tw.end + 1;
     } else {
       buf += chars[i];
@@ -15707,23 +16213,23 @@ function renderChatMessageBatch(batch, opts = {}) {
             : Icons.star(15);
 
       const hasBody = Boolean((m.text || '').trim());
-      if (m.notice_header) {
+      const locNotice = formatLocalizedChatNotice(m);
+      const noticeHeaderText = locNotice.header;
+      if (noticeHeaderText) {
         const hasAuthor = Boolean(m.sender_display && !isRejection && m.sender_login !== 'system');
         const [nr, ng, nb] = hasAuthor ? resolveChatUserRgb(m, cc) : [169, 112, 255];
 
-        // Format header cleanly Twitch-style: highlight username + emphasize key phrases (months / tier / streak)
+        // Highlight sender username cleanly in ANY language
         let headerTextHtml = '';
         if (isAnnouncement) {
-          headerTextHtml = escapeHtml(m.notice_header);
-        } else if (hasAuthor && m.notice_header.startsWith(`${m.sender_display} `)) {
-          const restRaw = m.notice_header.slice(m.sender_display.length + 1);
-          const restHtml = escapeHtml(restRaw).replace(
-            /(s'est abonné|vient de s'abonner|a offert un abonnement|a atteint une série|\d+\s*mois|série de \d+\s*mois|\d+\s*streams d'affilée)/gi,
-            '<strong>$1</strong>'
-          );
-          headerTextHtml = `<span class="chat-notice-user" style="color:rgb(${nr},${ng},${nb})">${escapeHtml(m.sender_display)}</span> ${restHtml}`;
+          headerTextHtml = escapeHtml(noticeHeaderText);
+        } else if (hasAuthor && noticeHeaderText.includes(m.sender_display)) {
+          const idxUser = noticeHeaderText.indexOf(m.sender_display);
+          const before = noticeHeaderText.slice(0, idxUser);
+          const after = noticeHeaderText.slice(idxUser + m.sender_display.length);
+          headerTextHtml = `${escapeHtml(before)}<span class="chat-notice-user" style="color:rgb(${nr},${ng},${nb})">${escapeHtml(m.sender_display)}</span>${escapeHtml(after)}`;
         } else {
-          headerTextHtml = escapeHtml(m.notice_header);
+          headerTextHtml = escapeHtml(noticeHeaderText);
         }
 
         let senderHtml = '';
@@ -15745,7 +16251,8 @@ function renderChatMessageBatch(batch, opts = {}) {
           row._chatMsg = m;
         }
       } else {
-        row.innerHTML = `<div class="chat-notice-body">${renderMessageTextWithEmotes(m)}</div>`;
+        const bodyHtml = locNotice.body ? escapeHtml(locNotice.body) : renderMessageTextWithEmotes(m);
+        row.innerHTML = `<div class="chat-notice-body">${bodyHtml}</div>`;
       }
       if (isRejection && !isRerender) {
         // Remove any ghost local echo if Twitch rejected our message!
@@ -15764,7 +16271,7 @@ function renderChatMessageBatch(batch, opts = {}) {
         } else if (m.notice_msg_id === 'msg_followersonly' || m.notice_msg_id === 'msg_followersonly_zero') {
           showChatRestrictionCard('followers');
         } else {
-          showChatRestrictionCard('other', m.text);
+          showChatRestrictionCard('other', locNotice.body || m.text);
         }
       }
     } else {
@@ -15954,9 +16461,243 @@ function formatChatBadgeTooltip(setId, ver, assetTitle, subMonths) {
     const giftMatch = rawTitle.match(/^(\d+)\s+Gift\s+Subs?$/i);
     if (giftMatch) return `${giftMatch[1]} abonnements offerts`;
     const cheerMatch = rawTitle.match(/^cheer\s+(\d+)$/i);
-    if (cheerMatch) return `Bits (${Number(cheerMatch[1]).toLocaleString('fr-FR')})`;
+    if (cheerMatch) return `Bits (${fmtLocaleNumber(cheerMatch[1])})`;
   }
   return rawTitle;
+}
+
+function formatLocalizedSubPlan(planCode) {
+  switch (String(planCode || '')) {
+    case 'Prime':
+      return t('chat_sub_plan_prime');
+    case '2000':
+      return t('chat_sub_plan_tier2');
+    case '3000':
+      return t('chat_sub_plan_tier3');
+    default:
+      return t('chat_sub_plan_tier1');
+  }
+}
+
+function formatLocalizedChatNotice(m) {
+  const id = String(m?.notice_msg_id || '').trim();
+  const p = m?.notice_params || {};
+  const user = p.user || m?.sender_display || t('chat_viewer_fallback');
+  const plan = formatLocalizedSubPlan(p.plan);
+
+  if (m?.notice_header || ['sub', 'resub', 'subgift', 'anonsubgift', 'submysterygift', 'primepaidupgrade', 'giftpaidupgrade', 'anongiftpaidupgrade', 'raid', 'announcement', 'viewermilestone', 'bitsbadgetier'].includes(id)) {
+    let header = '';
+    switch (id) {
+      case 'sub':
+        header = t('chat_notice_sub', { user, plan });
+        break;
+      case 'resub': {
+        const months = Number(p.months || 0);
+        const streak = Number(p.streak || 0);
+        if (months > 0 && streak > 1) {
+          header = t('chat_notice_resub_streak', { user, plan, months, streak });
+        } else if (months > 0) {
+          header = t('chat_notice_resub_months', { user, plan, months });
+        } else {
+          header = t('chat_notice_resub', { user, plan });
+        }
+        break;
+      }
+      case 'subgift':
+      case 'anonsubgift': {
+        const giver = id === 'anonsubgift' ? t('chat_anon_gifter') : user;
+        const recipient = p.recipient || t('chat_viewer_fallback');
+        header = t('chat_notice_subgift', { giver, plan, recipient });
+        break;
+      }
+      case 'submysterygift': {
+        const count = p.count || '1';
+        header = t('chat_notice_submysterygift', { user, count, plan });
+        break;
+      }
+      case 'primepaidupgrade':
+        header = t('chat_notice_primepaidupgrade', { user, plan });
+        break;
+      case 'giftpaidupgrade':
+      case 'anongiftpaidupgrade':
+        header = t('chat_notice_giftpaidupgrade', { user });
+        break;
+      case 'raid': {
+        const raider = p.raider || user;
+        const viewers = fmtLocaleNumber(p.viewers || 0);
+        header = t('chat_notice_raid', { raider, viewers });
+        break;
+      }
+      case 'announcement':
+        header = t('chat_notice_announcement', { user });
+        break;
+      case 'viewermilestone': {
+        const val = String(p.value || '').trim();
+        header = val
+          ? t('chat_notice_milestone_streak', { user, value: val })
+          : t('chat_notice_milestone', { user });
+        break;
+      }
+      case 'bitsbadgetier':
+        header = t('chat_notice_bitsbadge', { user, threshold: fmtLocaleNumber(p.threshold || 0) });
+        break;
+      default:
+        header = p.system_msg || m.notice_header || '';
+        break;
+    }
+    return { header, body: '' };
+  }
+
+  const noticeKeyMap = {
+    subs_on: 'chat_room_subs_on',
+    subs_off: 'chat_room_subs_off',
+    followers_on: 'chat_room_followers_on',
+    followers_on_zero: 'chat_room_followers_on',
+    followers_off: 'chat_room_followers_off',
+    emote_only_on: 'chat_room_emote_on',
+    emote_only_off: 'chat_room_emote_off',
+    slow_on: 'chat_room_slow_on',
+    slow_off: 'chat_room_slow_off',
+    r9k_on: 'chat_room_r9k_on',
+    r9k_off: 'chat_room_r9k_off',
+    msg_followersonly: 'chat_err_followersonly',
+    msg_followersonly_zero: 'chat_err_followersonly',
+    msg_followersonly_followed: 'chat_err_followersonly_dur',
+    msg_subsonly: 'chat_err_subsonly',
+    msg_emoteonly: 'chat_err_emoteonly',
+    msg_slowmode: 'chat_err_slowmode',
+    msg_r9k: 'chat_err_r9k',
+    msg_duplicate: 'chat_err_duplicate',
+    msg_banned: 'chat_err_banned',
+    msg_timedout: 'chat_err_timedout',
+    msg_verified_email: 'chat_err_verified_email',
+    msg_requires_verified_phone_number: 'chat_err_verified_phone',
+    msg_ratelimit: 'chat_err_ratelimit',
+    msg_rejected: 'chat_err_rejected',
+    msg_rejected_mandatory: 'chat_err_rejected',
+    msg_channel_suspended: 'chat_err_suspended',
+  };
+  if (id && noticeKeyMap[id]) {
+    return { header: '', body: t(noticeKeyMap[id]) };
+  }
+  const rawBody = String(p.raw_body || m?.text || '').trim();
+  const low = rawBody.toLowerCase();
+  if (low.includes('no longer in subscribers-only')) return { header: '', body: t('chat_room_subs_off') };
+  if (low.includes('now in subscribers-only')) return { header: '', body: t('chat_room_subs_on') };
+  if (low.includes('no longer in followers-only')) return { header: '', body: t('chat_room_followers_off') };
+  if (low.includes('now in followers-only')) return { header: '', body: t('chat_room_followers_on') };
+  if (low.includes('no longer in emote-only')) return { header: '', body: t('chat_room_emote_off') };
+  if (low.includes('now in emote-only')) return { header: '', body: t('chat_room_emote_on') };
+  if (low.includes('no longer in slow mode')) return { header: '', body: t('chat_room_slow_off') };
+  if (low.includes('now in slow mode')) return { header: '', body: t('chat_room_slow_on') };
+  return { header: '', body: '' };
+}
+
+function getChatEmoteTooltipEl() {
+  let tip = $('chatEmoteTooltip');
+  if (!tip) {
+    tip = document.createElement('div');
+    tip.id = 'chatEmoteTooltip';
+    tip.className = 'chat-emote-tooltip hidden';
+    document.body.appendChild(tip);
+  }
+  return tip;
+}
+
+function positionChatEmoteTooltip(tip, targetEl) {
+  if (!tip || !targetEl || !targetEl.isConnected || tip.classList.contains('hidden')) return;
+  const r = targetEl.getBoundingClientRect();
+  const tr = tip.getBoundingClientRect();
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  const anchorX = r.left + r.width / 2;
+  let left = anchorX - tr.width / 2;
+  left = Math.max(8, Math.min(vw - tr.width - 8, left));
+  let top = r.top - tr.height - 10;
+  let below = false;
+  if (top < 10 && r.bottom + tr.height + 10 <= vh - 8) {
+    top = r.bottom + 10;
+    below = true;
+  } else {
+    top = Math.max(8, Math.min(vh - tr.height - 8, top));
+  }
+  const arrowLeft = Math.max(14, Math.min(tr.width - 14, anchorX - left));
+  tip.classList.toggle('below', below);
+  tip.style.left = `${Math.round(left)}px`;
+  tip.style.top = `${Math.round(top)}px`;
+  tip.style.setProperty('--arrow-left', `${Math.round(arrowLeft)}px`);
+}
+
+function showChatEmoteTooltip(emoteEl) {
+  if (!emoteEl || !emoteEl.isConnected) {
+    hideChatEmoteTooltip();
+    return;
+  }
+  const code = emoteEl.dataset.emoteCode || emoteEl.alt || '';
+  if (!code) {
+    hideChatEmoteTooltip();
+    return;
+  }
+  const provider = emoteEl.dataset.emoteProvider || 'Twitch';
+  const scope = emoteEl.dataset.emoteScope || '';
+  const author = emoteEl.dataset.emoteAuthor || '';
+  const isZw = emoteEl.dataset.emoteZw === '1';
+  const hdUrl = emoteEl.dataset.emoteHd || emoteEl.src || '';
+  const fallbackSrc = emoteEl.src || hdUrl;
+
+  const provKey = provider.toLowerCase().replace(/[^a-z0-9]/g, '');
+  const scopeLbl =
+    scope === 'global'
+      ? t('emote_scope_global')
+      : scope === 'channel'
+        ? t('emote_scope_channel')
+        : scope === 'unlocked'
+          ? t('emote_scope_unlocked')
+          : '';
+
+  const tip = getChatEmoteTooltipEl();
+  tip._targetEl = emoteEl;
+  tip.innerHTML = `
+    <div class="cet-preview-wrap">
+      <img class="cet-preview-img" src="${escapeHtml(hdUrl)}" alt="${escapeHtml(code)}" />
+    </div>
+    <div class="cet-code">${escapeHtml(code)}</div>
+    <div class="cet-meta">
+      <span class="cet-prov-pill prov-${escapeHtml(provKey)}">${escapeHtml(provider)}</span>
+      ${scopeLbl ? `<span>${escapeHtml(scopeLbl)}</span>` : ''}
+      ${isZw ? `<span class="cet-prov-pill prov-zw">${escapeHtml(t('emote_zero_width'))}</span>` : ''}
+    </div>
+    ${author ? `<div class="cet-author">${escapeHtml(t('emote_by_author', { author }))}</div>` : ''}`;
+
+  const previewImg = tip.querySelector('.cet-preview-img');
+  if (previewImg) {
+    previewImg.onerror = () => {
+      if (previewImg.src !== fallbackSrc) {
+        previewImg.src = fallbackSrc;
+      }
+    };
+    previewImg.onload = () => {
+      if (previewImg.naturalHeight > 0 && previewImg.naturalHeight <= 48) {
+        previewImg.style.maxHeight = `${Math.min(60, previewImg.naturalHeight * 2)}px`;
+      }
+      if (tip._targetEl === emoteEl && !tip.classList.contains('hidden')) {
+        positionChatEmoteTooltip(tip, emoteEl);
+      }
+    };
+  }
+
+  tip.classList.remove('hidden', 'below');
+  tip.style.left = '-9999px';
+  tip.style.top = '-9999px';
+  positionChatEmoteTooltip(tip, emoteEl);
+}
+
+function hideChatEmoteTooltip() {
+  const tip = $('chatEmoteTooltip');
+  if (tip) {
+    tip._targetEl = null;
+    tip.classList.add('hidden');
+  }
 }
 
 function getChatBadgeTooltipEl() {
@@ -16012,6 +16753,7 @@ function rerenderChatMessagesInPlace() {
   }
   state._chatDirtyWhileHidden = false;
   hideChatRowHoverBar();
+  hideChatEmoteTooltip();
   const savedScroll = box.scrollTop;
   const wasPaused = Boolean(state.chatHoverPaused || state.chatManualScrollPaused);
   state.chatRowParity = 0;
@@ -16046,6 +16788,9 @@ function applyAllChatOptionsLive(changedKey = null) {
 
 function flushChatQueue() {
   if (state.inTray) return;
+  if (!state.chatChannelLogin && !state.chatQueue.length && !(state.chatDelayedQueue && state.chatDelayedQueue.length) && !state.chatHoverPaused) {
+    return;
+  }
   reconcileChatHoverPause();
   drainDelayedChatQueue();
   if (!state.chatQueue.length) return;
@@ -17004,7 +17749,7 @@ function renderEmotePicker(filter = '') {
   };
 
   // Channel avatar for the sidebar & section header (just like BetterTTV!)
-  const chName = state.chatChannelName || state.activeStream?.channel_name || state.chatChannelLogin || 'Chaîne';
+  const chName = state.chatChannelName || state.activeStream?.channel_name || state.chatChannelLogin || t('emote_scope_channel');
   const chAv =
     (state.activeStream && (state.activeStream.channel_login || '').toLowerCase() === (state.chatChannelLogin || '').toLowerCase()
       ? state.activeStream.avatar_url
@@ -18488,7 +19233,8 @@ function renderSettingsPane() {
           out.textContent = `${ms} ms`;
         } else {
           out.className = 'proxy-test-res err';
-          out.textContent = res.error || t('offline');
+          const errRaw = String(res.error || '').trim();
+          out.textContent = !errRaw || errRaw === 'Offline' || errRaw === 'Hors ligne' ? t('offline') : errRaw;
         }
       }
     };
@@ -19666,7 +20412,7 @@ function renderSettingsPane() {
       if (!f) return;
       try {
         const raw = await f.text();
-        const msg = await invoke('import_full_backup_json', { rawJson: raw });
+        const res = await invoke('import_full_backup_json', { rawJson: raw });
         const boot = await invoke('get_bootstrap');
         state.config = boot.config;
         state.localFollows = boot.local_follows || [];
@@ -19680,7 +20426,17 @@ function renderSettingsPane() {
         renderSettingsPane();
         loadFollowedLive();
         loadSidebarExtras();
-        showToast(msg);
+        const toastMsg =
+          res && typeof res === 'object'
+            ? res.kind === 'full'
+              ? t('toast_backup_restored_full', {
+                  merged: res.merged ?? 0,
+                  follows: res.follows ?? 0,
+                  groups: res.groups ?? 0,
+                })
+              : t('toast_backup_restored_stats', { merged: res.merged ?? 0 })
+            : String(res || '');
+        showToast(toastMsg);
       } catch (err) {
         showToast(t('toast_import_err', { err }));
       }
@@ -21554,8 +22310,9 @@ function drawSmoothStatsChart(d) {
 function tickAdblockProgressBar() {
   if (state.inTray) return;
   const b = state.adBadgeState;
+  if (!b) return;
   const pill = $('adblockOverlayPill');
-  if (!b || !pill || pill.classList.contains('hidden')) return;
+  if (!pill || pill.classList.contains('hidden')) return;
   const fill = pill.querySelector('.ab-pill-bar-fill');
   const timeEl = pill.querySelector('.ab-pill-time');
   if (b.startMs > 0 && b.endMs > b.startMs) {
@@ -21738,7 +22495,10 @@ async function syncAdblockStatus(force = false) {
 
       state.adBadgeState = { startMs, endMs, totalSecs };
       pill.classList.toggle('low-res', isLowRes);
-      pill.title = `Blocage pub · ${ab.engine_name}${srcLabel ? ` (${srcLabel})` : ''}${qual ? ` · ${qual}` : ''}${totalSecs ? ` · ${remSecs}s / ${totalSecs}s` : ''}`;
+      const locEngine = String(ab.engine_name || '')
+        .replace(/Network Proxy/g, t('net_proxy_short'))
+        .replace(/^Disabled$/i, t('disabled'));
+      pill.title = `${t('ab_pill_blocking')} · ${locEngine}${srcLabel ? ` (${srcLabel})` : ''}${qual ? ` · ${qual}` : ''}${totalSecs ? ` · ${remSecs}s / ${totalSecs}s` : ''}`;
 
       // Update DOM in place without destroying the bar node so the 100ms progress animation stays silky smooth!
       if (!pill.querySelector('.ab-pill-row')) {
@@ -21926,7 +22686,10 @@ async function syncAdblockStatus(force = false) {
                 ? 'VOD'
                 : 'hls.js';
       const abSource = ab.shadow_source_label ? ` · ${ab.shadow_source_label}` : '';
-      const abLabel = ab.active ? `${ab.engine_name}${abSource}` : t('disabled');
+      const locEngineName = String(ab.engine_name || '')
+        .replace(/Network Proxy/g, t('net_proxy_short'))
+        .replace(/^Disabled$/i, t('disabled'));
+      const abLabel = ab.active ? `${locEngineName}${abSource}` : t('disabled');
       const adStatus = ab.in_ad_break
         ? t('vs_ad_blocked', { n: ab.ad_remaining_secs || 0 })
         : t('vs_no_ad');
@@ -23505,6 +24268,7 @@ function bindEvents() {
       $('searchResultsContainer').innerHTML = `<div style="color:var(--danger)">${escapeHtml(t('search_err', { err: String(err) }))}</div>`;
     }
   };
+  window._triggerFullSearch = triggerFullSearch;
 
   const renderSearchAc = (q, items) => {
     if (!searchAcEl) return;
@@ -23728,6 +24492,36 @@ function bindEvents() {
   $('btnCloseHomeCustomize')?.addEventListener('click', () => $('homeCustomizeModal')?.classList.add('hidden'));
   $('homeCustomizeModal')?.addEventListener('click', (e) => {
     if (e.target === $('homeCustomizeModal')) $('homeCustomizeModal').classList.add('hidden');
+  });
+  $('btnChProfRecoverVod')?.addEventListener('click', () => {
+    const cp = state.channelProfile;
+    if (!cp?.login) return;
+    openRecoverVodsModal({
+      channelId: cp.channel_id || '',
+      login: cp.login,
+      displayName: cp.display_name || cp.login,
+      avatarUrl: cp.avatar_url || '',
+    });
+  });
+  $('btnWatchRecoverVod')?.addEventListener('click', () => {
+    const s = state.activeStream;
+    if (!s?.channel_login) return;
+    openRecoverVodsModal({
+      channelId: s.channel_id || '',
+      login: s.channel_login,
+      displayName: s.channel_name || s.channel_login,
+      avatarUrl: s.avatar_url || '',
+    });
+  });
+  $('btnCloseRecoverVod')?.addEventListener('click', () => closeRecoverVodsModal());
+  $('recoverVodModal')?.addEventListener('click', (e) => {
+    if (e.target === $('recoverVodModal')) closeRecoverVodsModal();
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && $('recoverVodModal') && !$('recoverVodModal').classList.contains('hidden')) {
+      e.preventDefault();
+      closeRecoverVodsModal();
+    }
   });
   document.addEventListener('click', (e) => {
     if (!e.target.closest('#watchCollabPopover, #btnWatchMultiCollab')) $('watchCollabPopover')?.classList.add('hidden');
@@ -24623,13 +25417,33 @@ function bindEvents() {
       }
       .pip-root {
         position: relative; width: 100%; height: 100%; background: #000;
-        border: 1px solid rgba(255, 255, 255, 0.14); cursor: grab;
+        outline: 1px solid rgba(255, 255, 255, 0.16); outline-offset: -1px; cursor: grab;
       }
       .pip-root.is-dragging { cursor: grabbing; }
       .pip-root video {
-        width: 100% !important; height: 100% !important; object-fit: contain;
+        width: 100% !important; height: 100% !important; object-fit: cover;
         display: block; background: #000; pointer-events: none;
       }
+      .pip-resize-handle {
+        position: absolute; z-index: 12; touch-action: none;
+      }
+      .pip-rh-n { top: 0; left: 10px; right: 10px; height: 6px; cursor: ns-resize; }
+      .pip-rh-s { bottom: 0; left: 10px; right: 16px; height: 6px; cursor: ns-resize; }
+      .pip-rh-w { left: 0; top: 10px; bottom: 10px; width: 6px; cursor: ew-resize; }
+      .pip-rh-e { right: 0; top: 10px; bottom: 16px; width: 6px; cursor: ew-resize; }
+      .pip-rh-nw { top: 0; left: 0; width: 10px; height: 10px; z-index: 14; cursor: nwse-resize; }
+      .pip-rh-ne { top: 0; right: 0; width: 10px; height: 10px; z-index: 14; cursor: nesw-resize; }
+      .pip-rh-sw { bottom: 0; left: 0; width: 10px; height: 10px; z-index: 14; cursor: nesw-resize; }
+      .pip-rh-se {
+        bottom: 0; right: 0; width: 16px; height: 16px; z-index: 14; cursor: nwse-resize;
+      }
+      .pip-rh-se::after {
+        content: ''; position: absolute; right: 3px; bottom: 3px; width: 8px; height: 8px;
+        border-right: 2px solid rgba(255, 255, 255, 0.55);
+        border-bottom: 2px solid rgba(255, 255, 255, 0.55);
+        border-radius: 0 0 2px 0; opacity: 0; transition: opacity 0.16s ease;
+      }
+      .pip-root:hover .pip-rh-se::after { opacity: 1; }
       .pip-top {
         position: absolute; top: 0; left: 0; right: 0; padding: 8px 10px 22px;
         background: linear-gradient(to bottom, rgba(0, 0, 0, 0.82) 0%, rgba(0, 0, 0, 0.28) 60%, transparent 100%);
@@ -24711,6 +25525,14 @@ function bindEvents() {
           <span id="volPct" class="pip-vol-pct">80%</span>
         </div>
       </div>
+      <div class="pip-resize-handle pip-rh-n" data-edge="n"></div>
+      <div class="pip-resize-handle pip-rh-s" data-edge="s"></div>
+      <div class="pip-resize-handle pip-rh-w" data-edge="w"></div>
+      <div class="pip-resize-handle pip-rh-e" data-edge="e"></div>
+      <div class="pip-resize-handle pip-rh-nw" data-edge="nw"></div>
+      <div class="pip-resize-handle pip-rh-ne" data-edge="ne"></div>
+      <div class="pip-resize-handle pip-rh-sw" data-edge="sw"></div>
+      <div class="pip-resize-handle pip-rh-se" data-edge="se"></div>
     </div>
   </body>
 </html>`);
@@ -24753,6 +25575,18 @@ function bindEvents() {
       return false;
     }
     state.docPipAttachVideo = attachSourceToPip;
+
+    // Sync locked aspect ratio to the real stream aspect ratio (16:9 for standard streams, zero black bars!)
+    const syncPipAspect = () => {
+      const vw = pipVideo.videoWidth || activeSrc?.videoWidth || liveVideo.videoWidth || 0;
+      const vh = pipVideo.videoHeight || activeSrc?.videoHeight || liveVideo.videoHeight || 0;
+      if (vw > 0 && vh > 0) {
+        invoke('pip_set_aspect_ratio', { ratio: vw / vh }).catch(() => {});
+      }
+    };
+    pipVideo.addEventListener('loadedmetadata', syncPipAspect);
+    pipVideo.addEventListener('resize', syncPipAspect);
+    syncPipAspect();
 
     let osdTimer = null;
     const flashOsd = (text) => {
@@ -24814,7 +25648,7 @@ function bindEvents() {
     };
 
     pipRoot.addEventListener('pointerdown', async (e) => {
-      if (e.button !== 0 || e.target.closest('button, input')) return;
+      if (e.button !== 0 || e.target.closest('button, input, .pip-resize-handle')) return;
       const startScreenX = e.screenX;
       const startScreenY = e.screenY;
       const pointerId = e.pointerId;
@@ -24862,8 +25696,45 @@ function bindEvents() {
     pipRoot.addEventListener('pointerup', endDrag);
     pipRoot.addEventListener('pointercancel', endDrag);
 
+    // Locked aspect-ratio 8-direction pointer resize (anchored opposite edge, 60fps pipWin rAF, zero black bars!)
+    let resizeActiveEdge = null;
+    let resizeRafPending = false;
+    doc.querySelectorAll('.pip-resize-handle').forEach((handle) => {
+      handle.addEventListener('pointerdown', (e) => {
+        if (e.button !== 0) return;
+        e.preventDefault();
+        e.stopPropagation();
+        resizeActiveEdge = handle.dataset.edge || 'se';
+        try { handle.setPointerCapture(e.pointerId); } catch (_) {}
+        invoke('pip_resize_start', { edge: resizeActiveEdge }).catch(() => {});
+      });
+      handle.addEventListener('pointermove', (e) => {
+        if (!resizeActiveEdge) return;
+        e.preventDefault();
+        if (!resizeRafPending) {
+          resizeRafPending = true;
+          pipWin.requestAnimationFrame(() => {
+            resizeRafPending = false;
+            if (resizeActiveEdge) {
+              invoke('pip_resize_move').catch(() => {});
+            }
+          });
+        }
+      });
+      const endResize = (e) => {
+        if (!resizeActiveEdge) return;
+        resizeActiveEdge = null;
+        resizeRafPending = false;
+        try { handle.releasePointerCapture(e.pointerId); } catch (_) {}
+        invoke('pip_resize_end').catch(() => {});
+      };
+      handle.addEventListener('pointerup', endResize);
+      handle.addEventListener('pointercancel', endResize);
+      handle.addEventListener('lostpointercapture', endResize);
+    });
+
     pipRoot.addEventListener('dblclick', (e) => {
-      if (e.target.closest('button, input')) return;
+      if (e.target.closest('button, input, .pip-resize-handle')) return;
       window.exitExternalPip(true, true);
     });
 
@@ -25006,11 +25877,7 @@ function bindEvents() {
   };
 
   $('btnTheatre').onclick = () => {
-    state.theatreMode = !state.theatreMode;
-    $('sidebar').classList.toggle('hidden', state.theatreMode);
-    document.querySelector('.topbar').classList.toggle('hidden', state.theatreMode);
-    $('videoStage').classList.toggle('theatre-stage', state.theatreMode);
-    $('btnTheatre').classList.toggle('active', state.theatreMode);
+    setTheatreMode(!state.theatreMode);
   };
 
   $('btnFullscreen').onclick = () => {
@@ -25192,6 +26059,8 @@ function bindEvents() {
   const resumePill = $('btnChatResumeScroll');
   let sharedTipIntentTimer = null;
   let hoveredSharedAuthor = null;
+  let emoteTipIntentTimer = null;
+  let hoveredEmoteEl = null;
   const clearSharedAuthorTip = () => {
     clearTimeout(sharedTipIntentTimer);
     sharedTipIntentTimer = null;
@@ -25200,15 +26069,38 @@ function bindEvents() {
       hideChatBadgeTooltip();
     }
   };
-  chatBox.addEventListener('scroll', () => clearSharedAuthorTip(), { passive: true });
+  const clearEmoteTip = () => {
+    clearTimeout(emoteTipIntentTimer);
+    emoteTipIntentTimer = null;
+    hoveredEmoteEl = null;
+    hideChatEmoteTooltip();
+  };
+  chatBox.addEventListener('scroll', () => { clearSharedAuthorTip(); clearEmoteTip(); }, { passive: true });
   chatBox.addEventListener('mouseover', (e) => {
     const badge = e.target.closest?.('.chat-badge-img[data-badge-tip]');
-    const sharedAuthor = !badge ? e.target.closest?.('.chat-author-group[data-shared-tip]') : null;
+    const emoteEl = !badge ? e.target.closest?.('.chat-emote[data-emote-code]') : null;
+    const sharedAuthor = !badge && !emoteEl ? e.target.closest?.('.chat-author-group[data-shared-tip]') : null;
     if (badge) {
       clearTimeout(sharedTipIntentTimer);
       hoveredSharedAuthor = null;
+      clearEmoteTip();
       showChatBadgeTooltip(badge);
+    } else if (emoteEl) {
+      clearSharedAuthorTip();
+      hideChatBadgeTooltip();
+      if (emoteEl !== hoveredEmoteEl) {
+        clearTimeout(emoteTipIntentTimer);
+        hoveredEmoteEl = emoteEl;
+        const alreadyVisible = Boolean($('chatEmoteTooltip') && !$('chatEmoteTooltip').classList.contains('hidden'));
+        const delayMs = alreadyVisible ? 55 : 250;
+        emoteTipIntentTimer = setTimeout(() => {
+          if (hoveredEmoteEl === emoteEl && emoteEl.isConnected && emoteEl.matches(':hover')) {
+            showChatEmoteTooltip(emoteEl);
+          }
+        }, delayMs);
+      }
     } else if (sharedAuthor) {
+      clearEmoteTip();
       if (sharedAuthor !== hoveredSharedAuthor) {
         clearTimeout(sharedTipIntentTimer);
         hideChatBadgeTooltip();
@@ -25222,11 +26114,12 @@ function bindEvents() {
       }
     } else {
       clearSharedAuthorTip();
+      clearEmoteTip();
       hideChatBadgeTooltip();
     }
 
     const row = e.target.closest?.('.chat-row');
-    if (row && !row.classList.contains('notice') && !row._isOwnMsg && row._chatMsg) {
+    if (row && !row.classList.contains('notice') && row._chatMsg) {
       if (row !== state._chatHoverBarTarget || $('chatRowHoverBar')?.classList.contains('hidden')) {
         showChatRowHoverBar(row);
       }
@@ -25256,6 +26149,11 @@ function bindEvents() {
     const badge = e.target.closest?.('.chat-badge-img[data-badge-tip]');
     if (badge && (!e.relatedTarget || !badge.contains(e.relatedTarget))) {
       hideChatBadgeTooltip();
+    }
+    const emoteEl = e.target.closest?.('.chat-emote[data-emote-code]');
+    if (emoteEl && (!e.relatedTarget || !emoteEl.contains(e.relatedTarget))) {
+      const nextEmote = e.relatedTarget?.closest?.('.chat-emote[data-emote-code]');
+      if (!nextEmote) clearEmoteTip();
     }
     const sharedAuthor = e.target.closest?.('.chat-author-group[data-shared-tip]');
     if (sharedAuthor && (!e.relatedTarget || !sharedAuthor.contains(e.relatedTarget))) {
@@ -25364,6 +26262,7 @@ function bindEvents() {
   });
   chatBox.addEventListener('mouseleave', (e) => {
     hideChatBadgeTooltip();
+    clearEmoteTip();
     const hoverBar = $('chatRowHoverBar');
     if (e.relatedTarget && hoverBar && (e.relatedTarget === hoverBar || hoverBar.contains(e.relatedTarget))) {
       return;
@@ -26274,8 +27173,24 @@ function renderHomeDashboardDom() {
     if (built) orderedNodes.push(built);
   };
 
-  const streamsSig = (list) =>
-    `${langKey}|` + list.map((s) => `${s.channel_login}:${s.viewer_count}:${s.game_name || ''}:${s.title || ''}`).join(',');
+  const reuseOrUpdateStreamRow = (rowId, meta, list, extraAction = null) => {
+    const shellSig = `${langKey}|${meta.title}`;
+    const prev = existingById.get(rowId);
+    if (prev && prev.dataset.rowSig === shellSig) {
+      const grid = prev.querySelector(':scope > .dash-carousel');
+      if (grid) {
+        renderStreamGrid(grid, list);
+        orderedNodes.push(prev);
+        return;
+      }
+    }
+    const sec = makeRowShell(rowId, shellSig, meta, extraAction);
+    const grid = document.createElement('div');
+    grid.className = 'dash-carousel';
+    renderStreamGrid(grid, list);
+    sec.appendChild(grid);
+    orderedNodes.push(sec);
+  };
 
   for (const entry of rows) {
     const id = entry.id;
@@ -26284,27 +27199,11 @@ function renderHomeDashboardDom() {
     if (id === 'followed') {
       const list = filterHiddenCategoryStreams(state.followedLive || []).slice(0, 8);
       if (!list.length) continue;
-      const sig = streamsSig(list);
-      reuseOrBuild(id, sig, () => {
-        const sec = makeRowShell(id, sig, meta);
-        const grid = document.createElement('div');
-        grid.className = 'dash-carousel';
-        renderStreamGrid(grid, list);
-        sec.appendChild(grid);
-        return sec;
-      });
+      reuseOrUpdateStreamRow(id, meta, list);
     } else if (id === 'favorites') {
       const list = filterHiddenCategoryStreams(state.followedLive || []).filter((s) => isFavoriteChannel(s.channel_login)).slice(0, 8);
       if (!list.length) continue;
-      const sig = streamsSig(list);
-      reuseOrBuild(id, sig, () => {
-        const sec = makeRowShell(id, sig, meta);
-        const grid = document.createElement('div');
-        grid.className = 'dash-carousel';
-        renderStreamGrid(grid, list);
-        sec.appendChild(grid);
-        return sec;
-      });
+      reuseOrUpdateStreamRow(id, meta, list);
     } else if (id === 'multistreams') {
       const groups = state.msGroups || [];
       if (!groups.length) continue;
@@ -26436,27 +27335,11 @@ function renderHomeDashboardDom() {
     } else if (id === 'recommended') {
       const list = filterHiddenCategoryStreams(state.dashRecommended || []).slice(0, 8);
       if (!list.length) continue;
-      const sig = streamsSig(list);
-      reuseOrBuild(id, sig, () => {
-        const sec = makeRowShell(id, sig, meta);
-        const grid = document.createElement('div');
-        grid.className = 'dash-carousel';
-        renderStreamGrid(grid, list);
-        sec.appendChild(grid);
-        return sec;
-      });
+      reuseOrUpdateStreamRow(id, meta, list);
     } else if (id === 'popular') {
       const list = filterHiddenCategoryStreams(state.topStreams || []).slice(0, 8);
       if (!list.length) continue;
-      const sig = streamsSig(list);
-      reuseOrBuild(id, sig, () => {
-        const sec = makeRowShell(id, sig, meta);
-        const grid = document.createElement('div');
-        grid.className = 'dash-carousel';
-        renderStreamGrid(grid, list);
-        sec.appendChild(grid);
-        return sec;
-      });
+      reuseOrUpdateStreamRow(id, meta, list);
     } else if (id === 'recent_channels') {
       const hist = state.dashboard?.streamers || [];
       if (!hist.length) continue;
@@ -26557,7 +27440,7 @@ function renderHomeDashboardDom() {
     } else if (id === 'followed_clips') {
       const list = (state.dashTopClips || []).filter((cl) => !isChannelHidden(cl.broadcaster_login)).slice(0, 6);
       if (!list.length) continue;
-      const sig = `${langKey}|` + list.map((cl) => `${cl.id || cl.slug}:${cl.view_count}`).join(',');
+      const sig = `${langKey}|` + list.map((cl) => `${cl.id || cl.slug}`).join(',');
       reuseOrBuild(id, sig, () => {
         const sec = makeRowShell(id, sig, meta);
         const grid = document.createElement('div');
@@ -26589,32 +27472,45 @@ function renderHomeDashboardDom() {
     } else if (id === 'games') {
       const list = (state.topGames || []).filter((g) => !isCategoryHidden(g.name)).slice(0, 10);
       if (!list.length) continue;
-      const sig = `${langKey}|` + list.map((g) => `${g.name}:${g.viewers_count}`).join(',');
-      reuseOrBuild(id, sig, () => {
-        const sec = makeRowShell(id, sig, meta);
-        const grid = document.createElement('div');
-        grid.className = 'dash-games-row';
-        grid.innerHTML = list
-          .map(
-            (g, idx) => `<div class="game-card" data-dash-game="${idx}">
-              <img class="game-art" src="${escapeHtml(g.box_art_url)}" loading="lazy" alt="" />
-              <div class="game-info">
-                <div class="game-name">${escapeHtml(g.name)}</div>
-                <div class="game-viewers">${escapeHtml(t('unit_viewers', { n: fmtCompact(g.viewers_count) }))}</div>
-              </div>
-            </div>`
-          )
-          .join('');
-        grid.querySelectorAll('[data-dash-game]').forEach((c) => {
+      const sig = `${langKey}|` + list.map((g) => g.name).join(',');
+      const prevGamesRow = existingById.get(id);
+      if (prevGamesRow && prevGamesRow.dataset.rowSig === sig) {
+        prevGamesRow.querySelectorAll('.game-card[data-dash-game]').forEach((c) => {
           const g = list[Number(c.dataset.dashGame)];
-          c.onclick = () => {
-            navigate('browse');
-            openBrowseCategory(g.name, g.box_art_url);
-          };
+          const vEl = c.querySelector('.game-viewers');
+          if (g && vEl) {
+            const vTxt = t('unit_viewers', { n: fmtCompact(g.viewers_count) });
+            if (vEl.textContent !== vTxt) vEl.textContent = vTxt;
+          }
         });
-        sec.appendChild(grid);
-        return sec;
-      });
+        orderedNodes.push(prevGamesRow);
+      } else {
+        reuseOrBuild(id, sig, () => {
+          const sec = makeRowShell(id, sig, meta);
+          const grid = document.createElement('div');
+          grid.className = 'dash-games-row';
+          grid.innerHTML = list
+            .map(
+              (g, idx) => `<div class="game-card" data-dash-game="${idx}">
+                <img class="game-art" src="${escapeHtml(g.box_art_url)}" loading="lazy" alt="" />
+                <div class="game-info">
+                  <div class="game-name">${escapeHtml(g.name)}</div>
+                  <div class="game-viewers">${escapeHtml(t('unit_viewers', { n: fmtCompact(g.viewers_count) }))}</div>
+                </div>
+              </div>`
+            )
+            .join('');
+          grid.querySelectorAll('[data-dash-game]').forEach((c) => {
+            const g = list[Number(c.dataset.dashGame)];
+            c.onclick = () => {
+              navigate('browse');
+              openBrowseCategory(g.name, g.box_art_url);
+            };
+          });
+          sec.appendChild(grid);
+          return sec;
+        });
+      }
     } else if (id === 'offline_channels') {
       const liveSet = new Set((state.followedLive || []).map((s) => s.channel_login.toLowerCase()));
       const list = (state.followedOffline || []).filter((f) => !liveSet.has(f.login.toLowerCase())).slice(0, 12);
@@ -26665,15 +27561,12 @@ function renderHomeDashboardDom() {
     } else if (id.startsWith('cat:') || id.startsWith('lang:')) {
       const list = filterHiddenCategoryStreams(state.dashCustomCache[id] || []).slice(0, 8);
       if (!list.length) continue;
-      const sig = streamsSig(list);
-      reuseOrBuild(id, sig, () => {
-        const sec = makeRowShell(id, sig, meta, id.startsWith('cat:') ? () => { navigate('browse'); openBrowseCategory(meta.catName, ''); } : null);
-        const grid = document.createElement('div');
-        grid.className = 'dash-carousel';
-        renderStreamGrid(grid, list);
-        sec.appendChild(grid);
-        return sec;
-      });
+      reuseOrUpdateStreamRow(
+        id,
+        meta,
+        list,
+        id.startsWith('cat:') ? () => { navigate('browse'); openBrowseCategory(meta.catName, ''); } : null
+      );
     }
   }
 
@@ -26903,6 +27796,195 @@ function openHomeCustomizeModal() {
       window.addEventListener('pointercancel', onCancel, { once: true });
     });
   });
+}
+
+// ==================== RECOVER UNLISTED VODS MODAL (XtraPlus Android Parity) ====================
+function formatRecoverDuration(seconds) {
+  const total = Number(seconds);
+  if (!Number.isFinite(total) || total <= 0) return '';
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  if (h > 0 && m > 0) return `${h}h ${m}m`;
+  if (h > 0) return `${h}h`;
+  if (m > 0) return `${m}m`;
+  return `${Math.round(total)}s`;
+}
+
+function formatRecoverDate(epochSec) {
+  const ms = Number(epochSec) * 1000;
+  if (!Number.isFinite(ms) || ms <= 0) return '';
+  try {
+    return new Intl.DateTimeFormat(getAppLanguage() || undefined, {
+      dateStyle: 'medium',
+      timeStyle: 'short',
+    }).format(new Date(ms));
+  } catch (_) {
+    return new Date(ms).toLocaleString();
+  }
+}
+
+function closeRecoverVodsModal() {
+  state._recoverVodSeq = (state._recoverVodSeq || 0) + 1;
+  state._recoverVodProbing = false;
+  invoke('cancel_recoverable_vod').catch(() => {});
+  $('recoverVodModal')?.classList.add('hidden');
+}
+
+function openRecoverVodsModal({ channelId = '', login = '', displayName = '', avatarUrl = '' } = {}) {
+  const cleanLogin = String(login || '').trim().toLowerCase();
+  const modal = $('recoverVodModal');
+  const body = $('recoverVodBody');
+  const sub = $('recoverVodSub');
+  if (!cleanLogin || !modal || !body) return;
+
+  const shownName = displayName || cleanLogin;
+  const seq = (state._recoverVodSeq = (state._recoverVodSeq || 0) + 1);
+  state._recoverVodProbing = false;
+  if (sub) sub.textContent = shownName;
+  modal.classList.remove('hidden');
+
+  let entries = [];
+  let statusBanner = '';
+  const unavailableIds = new Set();
+
+  const renderLoading = () => {
+    if (state._recoverVodSeq !== seq) return;
+    body.innerHTML = `<div class="recover-vod-state">
+      <div class="spinner"></div>
+      <div class="recover-vod-state-sub">${escapeHtml(t('recover_vod_loading'))}</div>
+    </div>`;
+  };
+
+  const renderProbing = (entry) => {
+    if (state._recoverVodSeq !== seq) return;
+    const title = entry.title || `#${entry.stream_id}`;
+    body.innerHTML = `<div class="recover-vod-state">
+      <div class="spinner"></div>
+      <div class="recover-vod-state-title">${escapeHtml(t('recover_vod_searching'))}</div>
+      <div class="recover-vod-state-sub">${escapeHtml(title)}</div>
+      <div class="recover-vod-actions">
+        <button type="button" id="btnRecoverCancelProbe" class="btn secondary small">${escapeHtml(t('cancel_lbl'))}</button>
+      </div>
+    </div>`;
+    $('btnRecoverCancelProbe')?.addEventListener('click', () => {
+      if (state._recoverVodSeq !== seq) return;
+      state._recoverVodProbing = false;
+      state._recoverVodProbeSeq = (state._recoverVodProbeSeq || 0) + 1;
+      invoke('cancel_recoverable_vod').catch(() => {});
+      renderList();
+    });
+  };
+
+  const renderError = () => {
+    if (state._recoverVodSeq !== seq) return;
+    body.innerHTML = `<div class="recover-vod-state">
+      <div class="recover-vod-state-sub">${escapeHtml(t('recover_vod_error'))}</div>
+      <div class="recover-vod-actions">
+        <button type="button" id="btnRecoverRetry" class="btn primary small">${escapeHtml(t('recover_vod_retry'))}</button>
+        <button type="button" id="btnRecoverCloseErr" class="btn secondary small">${escapeHtml(t('ps_close'))}</button>
+      </div>
+    </div>`;
+    $('btnRecoverRetry')?.addEventListener('click', () => loadEntries());
+    $('btnRecoverCloseErr')?.addEventListener('click', () => closeRecoverVodsModal());
+  };
+
+  const renderList = () => {
+    if (state._recoverVodSeq !== seq) return;
+    if (!entries.length) {
+      body.innerHTML = `<div class="recover-vod-state">
+        <div class="recover-vod-state-sub">${escapeHtml(t('recover_vod_empty'))}</div>
+        <div class="recover-vod-actions">
+          <button type="button" id="btnRecoverCloseEmpty" class="btn secondary small">${escapeHtml(t('ps_close'))}</button>
+        </div>
+      </div>`;
+      $('btnRecoverCloseEmpty')?.addEventListener('click', () => closeRecoverVodsModal());
+      return;
+    }
+
+    const bannerHtml = statusBanner
+      ? `<div class="recover-vod-banner">${escapeHtml(statusBanner)}</div>`
+      : '';
+    const rowsHtml = entries
+      .map((entry, idx) => {
+        const title = entry.title || `#${entry.stream_id}`;
+        const dateLbl = formatRecoverDate(entry.start_epoch_sec);
+        const durLbl = formatRecoverDuration(entry.duration_seconds);
+        const metaTxt = durLbl ? `${dateLbl} · ${durLbl}` : dateLbl;
+        const isUnavail = unavailableIds.has(entry.stream_id);
+        return `<button type="button" class="recover-vod-row${isUnavail ? ' is-unavailable' : ''}" data-rvod-idx="${idx}">
+          <div class="recover-vod-row-main">
+            <div class="recover-vod-row-title">${escapeHtml(title)}</div>
+            <div class="recover-vod-row-sub">${escapeHtml(metaTxt)}</div>
+          </div>
+          ${isUnavail ? `<span class="recover-vod-row-badge">${escapeHtml(t('recover_vod_unavailable'))}</span>` : `<span class="recover-vod-row-ico">${Icons.play(15)}</span>`}
+        </button>`;
+      })
+      .join('');
+    body.innerHTML = `${bannerHtml}<div class="recover-vod-list">${rowsHtml}</div>`;
+
+    body.querySelectorAll('[data-rvod-idx]').forEach((btn) => {
+      btn.onclick = async () => {
+        if (state._recoverVodSeq !== seq) return;
+        const entry = entries[Number(btn.dataset.rvodIdx)];
+        if (!entry) return;
+        statusBanner = '';
+        state._recoverVodProbing = true;
+        const probeSeq = (state._recoverVodProbeSeq = (state._recoverVodProbeSeq || 0) + 1);
+        renderProbing(entry);
+        try {
+          const found = await invoke('resolve_recoverable_vod', {
+            login: cleanLogin,
+            entry,
+          });
+          if (state._recoverVodSeq !== seq || state._recoverVodProbeSeq !== probeSeq) return;
+          state._recoverVodProbing = false;
+          if (found?.master_url) {
+            closeRecoverVodsModal();
+            openVod({
+              id: entry.stream_id,
+              channel_id: channelId,
+              channel_login: cleanLogin,
+              channel_name: shownName,
+              avatar_url: avatarUrl || findKnownAvatar(cleanLogin) || '',
+              title: entry.title || `#${entry.stream_id}`,
+              game_name: t('vod_fallback'),
+              length_seconds: entry.duration_seconds || 0,
+              duration_secs: entry.duration_seconds || 0,
+              direct_url: found.master_url,
+              skip_chat_replay: true,
+              is_recovered_vod: true,
+            });
+          } else {
+            unavailableIds.add(entry.stream_id);
+            statusBanner = t('recover_vod_not_found');
+            renderList();
+          }
+        } catch (_) {
+          if (state._recoverVodSeq !== seq || state._recoverVodProbeSeq !== probeSeq) return;
+          state._recoverVodProbing = false;
+          unavailableIds.add(entry.stream_id);
+          statusBanner = t('recover_vod_not_found');
+          renderList();
+        }
+      };
+    });
+  };
+
+  const loadEntries = async () => {
+    renderLoading();
+    try {
+      const res = await invoke('fetch_recoverable_vods', { login: cleanLogin });
+      if (state._recoverVodSeq !== seq) return;
+      entries = Array.isArray(res) ? res : [];
+      statusBanner = '';
+      renderList();
+    } catch (_) {
+      if (state._recoverVodSeq !== seq) return;
+      renderError();
+    }
+  };
+
+  loadEntries();
 }
 
 // ==================== GITHUB RELEASES AUTO-UPDATER ====================
@@ -27458,7 +28540,8 @@ function showStreamParkedInPopout(stream) {
   $('watchStreamerName').textContent = stream.channel_name || stream.channel_login;
   $('watchTitle').textContent = stream.title || t('live_now');
   renderWatchCategoryButton(stream.game_name || '');
-  $('watchViewers').innerHTML = stream.viewer_count ? `${Icons.user(16)} ${Number(stream.viewer_count).toLocaleString('fr-FR')}` : '';
+  renderWatchTags(stream.tags || []);
+  $('watchViewers').innerHTML = stream.viewer_count ? `${Icons.user(16)} ${fmtLocaleNumber(stream.viewer_count)}` : '';
   $('watchUptime').textContent = fmtUptime(stream.started_at);
   $('watchAvatar').src = stream.avatar_url || '';
   $('watchAvatar').style.visibility = stream.avatar_url ? 'visible' : 'hidden';

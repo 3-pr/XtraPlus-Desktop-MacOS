@@ -1,11 +1,35 @@
 use parking_lot::RwLock;
 use reqwest::StatusCode;
-use std::collections::HashMap;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, Semaphore};
+use xtra_core::VideoInfo;
 use xtra_twitch::TwitchClient;
+
+const VODVOD_API_BASE: &str = "https://api.vodvod.top/channels/@";
+const MAX_RECOVER_RECENT_STREAMS: usize = 25;
+const DEFAULT_RECOVER_MAX_OFFSET_SEC: i64 = 30;
+const RECOVER_PROBE_CONCURRENCY: usize = 16;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecoveredStreamEntry {
+    pub stream_id: String,
+    pub start_time_iso: String,
+    pub start_epoch_sec: i64,
+    pub title: Option<String>,
+    pub duration_seconds: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecoveredVodResult {
+    pub entry: RecoveredStreamEntry,
+    pub base_dir: String,
+    pub master_url: String,
+    pub quality_count: usize,
+}
 
 /// Exact XtraPlus `TvExperimentalAdblock.MIN_INITIAL_VOD_DURATION_MS`
 const MIN_INITIAL_VOD_DURATION_MS: u64 = 12_000;
@@ -339,6 +363,337 @@ pub fn sha1_hex_20(data: &[u8]) -> String {
     hex
 }
 
+/// Exact XtraPlus Android `VodRecoveryHelper.buildTimestampOffsets` parity:
+/// radiates outward `[0, 1, -1, 2, -2, ..., max, -max]` so exact timestamps and small drifts hit first.
+pub fn build_timestamp_offsets(max_offset_sec: i64) -> Vec<i64> {
+    let clamped = max_offset_sec.max(0);
+    let mut out = Vec::with_capacity((clamped as usize) * 2 + 1);
+    out.push(0);
+    for delta in 1..=clamped {
+        out.push(delta);
+        out.push(-delta);
+    }
+    out
+}
+
+/// Exact XtraPlus Android `VodRecoveryHelper.parseVodVodResponse` parity:
+/// parses `https://api.vodvod.top/channels/@<login>` JSON array, deduplicates by StreamID,
+/// sorts newest-first, and caps to `max_items`.
+pub fn parse_vodvod_response(json_text: &str, max_items: usize) -> Vec<RecoveredStreamEntry> {
+    let Ok(serde_json::Value::Array(arr)) = serde_json::from_str::<serde_json::Value>(json_text) else {
+        return Vec::new();
+    };
+    let mut seen = HashSet::new();
+    let mut parsed = Vec::new();
+    for el in arr {
+        let Some(obj) = el.as_object() else { continue };
+        let meta = obj
+            .get("Metadata")
+            .and_then(|v| v.as_object())
+            .unwrap_or(obj);
+        let stream_id = meta
+            .get("StreamID")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        let start_iso = meta
+            .get("StartTime")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        if stream_id.is_empty() || start_iso.is_empty() || !seen.insert(stream_id.to_string()) {
+            continue;
+        }
+        let Ok(dt) = chrono::DateTime::parse_from_rfc3339(start_iso) else {
+            continue;
+        };
+        let epoch_sec = dt.timestamp();
+        if epoch_sec <= 0 {
+            continue;
+        }
+        let title = meta
+            .get("TitleAtStart")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let duration_seconds = extract_vodvod_duration_secs(meta);
+        parsed.push(RecoveredStreamEntry {
+            stream_id: stream_id.to_string(),
+            start_time_iso: start_iso.to_string(),
+            start_epoch_sec: epoch_sec,
+            title,
+            duration_seconds,
+        });
+    }
+    parsed.sort_by(|a, b| b.start_epoch_sec.cmp(&a.start_epoch_sec));
+    parsed.truncate(max_items.max(1));
+    parsed
+}
+
+fn extract_vodvod_duration_secs(meta: &serde_json::Map<String, serde_json::Value>) -> Option<u32> {
+    let raw = meta.get("HlsDurationSeconds")?;
+    let val = match raw {
+        serde_json::Value::Object(map) => {
+            if map.get("Valid").and_then(|v| v.as_bool()) == Some(false) {
+                return None;
+            }
+            map.get("Float64")?.as_f64()?
+        }
+        serde_json::Value::Number(n) => n.as_f64()?,
+        _ => return None,
+    };
+    if val.is_finite() && val > 0.0 {
+        Some(val.round() as u32)
+    } else {
+        None
+    }
+}
+
+/// Exact XtraPlus Android `VodRecoveryHelper.isPublishedVod` parity:
+/// matches exact `video.id == stream_id`, embedded `_<stream_id>_` inside preview/thumbnail URLs,
+/// or broadcast start timestamp within `tolerance_secs` (default 120s).
+pub fn is_published_vod(
+    entry: &RecoveredStreamEntry,
+    published: &[VideoInfo],
+    tolerance_secs: i64,
+) -> bool {
+    if published.is_empty() {
+        return false;
+    }
+    let id_token = format!("_{}_", entry.stream_id);
+    for v in published {
+        if !v.id.trim().is_empty() && v.id.trim() == entry.stream_id {
+            return true;
+        }
+        if v.thumbnail_url.contains(&id_token)
+            || v.animated_preview_url
+                .as_deref()
+                .map(|s| s.contains(&id_token))
+                .unwrap_or(false)
+            || v.seek_previews_url
+                .as_deref()
+                .map(|s| s.contains(&id_token))
+                .unwrap_or(false)
+        {
+            return true;
+        }
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(v.created_at.trim()) {
+            if (dt.timestamp() - entry.start_epoch_sec).abs() <= tolerance_secs {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Fetches recent tracked broadcasts for `channel_login` from `api.vodvod.top` and excludes
+/// any VODs that are already publicly listed on the channel's Videos tab.
+pub async fn fetch_unlisted_streams(
+    twitch: &TwitchClient,
+    channel_login: &str,
+) -> Result<Vec<RecoveredStreamEntry>, String> {
+    let login = channel_login.trim().to_lowercase();
+    if login.is_empty() {
+        return Ok(Vec::new());
+    }
+    let api_url = format!("{VODVOD_API_BASE}{login}");
+    let http = twitch.http().clone();
+    let twitch_c = twitch.clone();
+    let login_c = login.clone();
+
+    let (vodvod_res, published_res) = tokio::join!(
+        async move {
+            let resp = http
+                .get(&api_url)
+                .header("Accept", "application/json")
+                .timeout(Duration::from_secs(10))
+                .send()
+                .await
+                .map_err(|e| e.to_string())?;
+            let status = resp.status();
+            if status == StatusCode::NOT_FOUND {
+                return Ok::<Vec<RecoveredStreamEntry>, String>(Vec::new());
+            }
+            if !status.is_success() {
+                return Err(format!("HTTP {}", status.as_u16()));
+            }
+            let body = resp.text().await.map_err(|e| e.to_string())?;
+            Ok(parse_vodvod_response(&body, MAX_RECOVER_RECENT_STREAMS))
+        },
+        async move {
+            twitch_c
+                .fetch_channel_videos_filtered(&login_c, "ARCHIVE", "TIME", 50)
+                .await
+                .unwrap_or_default()
+        }
+    );
+
+    let entries = vodvod_res?;
+    let unlisted: Vec<RecoveredStreamEntry> = entries
+        .into_iter()
+        .filter(|e| !is_published_vod(e, &published_res, 120))
+        .collect();
+    xtra_core::diag::info(
+        "VOD",
+        format!(
+            "[recover:{login}] {} VOD non répertoriée(s) détectée(s) ({} publiées filtrées)",
+            unlisted.len(),
+            published_res.len()
+        ),
+    );
+    Ok(unlisted)
+}
+
+/// On-demand unlisted VOD CDN prober (exact XtraPlus Android `VodRecoveryHelper.resolveRecoverableVod` parity):
+/// checks offset `0` first across all 21 Twitch/CloudFront CDN domains, then radiates outward `±1..±30s`
+/// in pairs with bounded concurrency (16), aborting all remaining probes immediately on first hit or cancel.
+pub async fn probe_recoverable_vod(
+    http: &reqwest::Client,
+    channel_login: &str,
+    stream_id: &str,
+    start_epoch_sec: i64,
+    cancel: Arc<AtomicBool>,
+) -> Option<(String, String, usize)> {
+    let login = channel_login.trim().to_lowercase();
+    let sid = stream_id.trim();
+    if login.is_empty() || sid.is_empty() || start_epoch_sec <= 0 {
+        return None;
+    }
+
+    let offsets = build_timestamp_offsets(DEFAULT_RECOVER_MAX_OFFSET_SEC);
+    // Wave 1: exact timestamp (offset = 0)
+    let mut base_dir = probe_recover_wave(http, &login, sid, start_epoch_sec, &[0], &cancel).await;
+    // Wave 2+: radiate outward in pairs (+1/-1, +2/-2, ...)
+    if base_dir.is_none() {
+        for chunk in offsets[1..].chunks(2) {
+            if cancel.load(Ordering::Acquire) {
+                return None;
+            }
+            if let Some(hit) = probe_recover_wave(http, &login, sid, start_epoch_sec, chunk, &cancel).await {
+                base_dir = Some(hit);
+                break;
+            }
+        }
+    }
+
+    let found_dir = base_dir?;
+    if cancel.load(Ordering::Acquire) {
+        return None;
+    }
+    let variants = probe_available_variants(http, &found_dir).await;
+    if cancel.load(Ordering::Acquire) {
+        return None;
+    }
+    let master_m3u8 = build_master_m3u8(&found_dir, &variants);
+    xtra_core::diag::info(
+        "VOD",
+        format!(
+            "[recover:{login}] VOD #{sid} récupérée -> {found_dir} ({} qualités)",
+            variants.len()
+        ),
+    );
+    Some((found_dir, master_m3u8, variants.len()))
+}
+
+async fn probe_recover_wave(
+    http: &reqwest::Client,
+    login: &str,
+    stream_id: &str,
+    start_epoch_sec: i64,
+    offsets: &[i64],
+    cancel: &Arc<AtomicBool>,
+) -> Option<String> {
+    if cancel.load(Ordering::Acquire) {
+        return None;
+    }
+    let sem = Arc::new(Semaphore::new(RECOVER_PROBE_CONCURRENCY));
+    let done_flag = Arc::new(AtomicBool::new(false));
+    let done_notify = Arc::new(Notify::new());
+    let winner: Arc<RwLock<Option<String>>> = Arc::new(RwLock::new(None));
+    let mut handles = Vec::with_capacity(offsets.len() * VOD_DOMAINS.len());
+
+    for &offset in offsets {
+        let epoch = start_epoch_sec + offset;
+        if epoch <= 0 {
+            continue;
+        }
+        let slug = format!("{login}_{stream_id}_{epoch}");
+        let hash20 = sha1_hex_20(slug.as_bytes());
+        for &domain in VOD_DOMAINS {
+            let base_dir = format!("{domain}/{hash20}_{slug}");
+            let url = format!("{base_dir}/chunked/index-dvr.m3u8");
+            let sem_c = sem.clone();
+            let done_c = done_flag.clone();
+            let notify_c = done_notify.clone();
+            let cancel_c = cancel.clone();
+            let winner_c = winner.clone();
+            let client = http.clone();
+            handles.push(tokio::spawn(async move {
+                if done_c.load(Ordering::Acquire) || cancel_c.load(Ordering::Acquire) {
+                    return;
+                }
+                let Ok(_permit) = sem_c.acquire().await else {
+                    return;
+                };
+                if done_c.load(Ordering::Acquire) || cancel_c.load(Ordering::Acquire) {
+                    return;
+                }
+                let ok = head_returns_200(&client, &url).await;
+                if ok && !done_c.swap(true, Ordering::AcqRel) {
+                    *winner_c.write() = Some(base_dir);
+                    notify_c.notify_waiters();
+                }
+            }));
+        }
+    }
+
+    // Wait until either first hit arrives, user cancels, or all wave tasks finish
+    let cancel_watch = cancel.clone();
+    let done_watch = done_flag.clone();
+    let notify_watch = done_notify.clone();
+    let cancel_poller = tokio::spawn(async move {
+        while !done_watch.load(Ordering::Acquire) {
+            if cancel_watch.load(Ordering::Acquire) {
+                notify_watch.notify_waiters();
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+    });
+
+    let all_done = async {
+        for h in &mut handles {
+            let _ = h.await;
+        }
+    };
+
+    tokio::select! {
+        _ = done_notify.notified() => {}
+        _ = all_done => {}
+    }
+
+    done_flag.store(true, Ordering::Release);
+    cancel_poller.abort();
+    for h in handles {
+        h.abort();
+    }
+
+    if cancel.load(Ordering::Acquire) {
+        None
+    } else {
+        let out = winner.read().clone();
+        out
+    }
+}
+
+async fn head_returns_200(http: &reqwest::Client, url: &str) -> bool {
+    match http.head(url).timeout(Duration::from_millis(2500)).send().await {
+        Ok(resp) => resp.status().is_success(),
+        Err(_) => false,
+    }
+}
+
 fn sha1_bytes(data: &[u8]) -> [u8; 20] {
     let mut h0: u32 = 0x67452301;
     let mut h1: u32 = 0xEFCDAB89;
@@ -413,5 +768,59 @@ mod tests {
     #[test]
     fn sha1_matches_rfc3174_vector() {
         assert_eq!(sha1_hex_20(b"abc"), "a9993e364706816aba3e");
+    }
+
+    #[test]
+    fn parses_vodvod_response_and_filters_published_vods() {
+        let sample = r#"[
+            {"Metadata":{"StreamID":"1001","StartTime":"2026-12-10T20:00:00Z","TitleAtStart":"Hidden Stream","HlsDurationSeconds":{"Float64":7320.4,"Valid":true}}},
+            {"Metadata":{"StreamID":"1002","StartTime":"2026-12-11T19:00:00Z","TitleAtStart":"Published Stream","HlsDurationSeconds":3600}},
+            {"Metadata":{"StreamID":"1003","StartTime":"2026-12-12T18:00:00Z","TitleAtStart":"Published By Time","HlsDurationSeconds":{"Float64":0,"Valid":false}}}
+        ]"#;
+        let entries = parse_vodvod_response(sample, 25);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].stream_id, "1003");
+        assert_eq!(entries[0].duration_seconds, None);
+        assert_eq!(entries[2].stream_id, "1001");
+        assert_eq!(entries[2].duration_seconds, Some(7320));
+
+        let published = vec![
+            VideoInfo {
+                id: "99999".into(),
+                channel_id: "1".into(),
+                channel_login: "test".into(),
+                channel_name: "Test".into(),
+                title: "Pub".into(),
+                game_name: "".into(),
+                length_seconds: 3600,
+                view_count: 10,
+                created_at: "2026-12-01T00:00:00Z".into(),
+                thumbnail_url: "https://static-cdn.jtvnw.net/cf_vods/d2/hash_test_1002_1765479600/thumb.jpg".into(),
+                seek_previews_url: None,
+                animated_preview_url: None,
+                is_sub_only: false,
+                resume_position_secs: 0,
+            },
+            VideoInfo {
+                id: "88888".into(),
+                channel_id: "1".into(),
+                channel_login: "test".into(),
+                channel_name: "Test".into(),
+                title: "Pub2".into(),
+                game_name: "".into(),
+                length_seconds: 1800,
+                view_count: 5,
+                created_at: "2026-12-12T18:00:45Z".into(),
+                thumbnail_url: "".into(),
+                seek_previews_url: None,
+                animated_preview_url: None,
+                is_sub_only: false,
+                resume_position_secs: 0,
+            },
+        ];
+        assert!(is_published_vod(&entries[0], &published, 120)); // matched by ±120s timestamp
+        assert!(is_published_vod(&entries[1], &published, 120)); // matched by _1002_ token
+        assert!(!is_published_vod(&entries[2], &published, 120)); // truly unlisted!
+        assert_eq!(build_timestamp_offsets(2), vec![0, 1, -1, 2, -2]);
     }
 }

@@ -606,6 +606,7 @@ impl TwitchClient {
                                 createdAt
                                 viewersCount
                                 previewImageURL(width: 440, height: 248)
+                                freeformTags { name }
                                 game { id displayName slug }
                             }
                         }
@@ -638,7 +639,7 @@ impl TwitchClient {
                     language: u["broadcastSettings"]["language"].as_str().unwrap_or("").to_string(),
                     thumbnail_url: st["previewImageURL"].as_str().unwrap_or("").to_string(),
                     avatar_url: u["profileImageURL"].as_str().unwrap_or("").to_string(),
-                    tags: Vec::new(),
+                    tags: parse_freeform_tags(st),
                     is_live,
                     costream_count: 0,
                     notifications_enabled: false,
@@ -719,7 +720,7 @@ impl TwitchClient {
                     avatar_url: n["boxArtURL"].as_str().unwrap_or("").to_string(),
                     is_verified: false,
                     is_live: false,
-                    game_name: "Catégorie".to_string(),
+                    game_name: String::new(),
                     stream_title: String::new(),
                     viewer_count: 0,
                 });
@@ -1237,6 +1238,7 @@ impl TwitchClient {
                                 stream {
                                     id createdAt viewersCount
                                     previewImageURL(width: 440, height: 248)
+                                    freeformTags { name }
                                     game { id displayName slug }
                                 }
                             }
@@ -1269,7 +1271,7 @@ impl TwitchClient {
                     language: u["broadcastSettings"]["language"].as_str().unwrap_or("").to_string(),
                     thumbnail_url: st["previewImageURL"].as_str().unwrap_or("").to_string(),
                     avatar_url: u["profileImageURL"].as_str().unwrap_or("").to_string(),
-                    tags: Vec::new(),
+                    tags: parse_freeform_tags(st),
                     is_live: true,
                     costream_count: 0,
                     notifications_enabled: u["self"]["follower"]["notificationSettings"]["isEnabled"]
@@ -1298,6 +1300,7 @@ impl TwitchClient {
                         createdAt
                         viewersCount
                         previewImageURL(width: 440, height: 248)
+                        freeformTags { name }
                         game { id displayName slug }
                     }
                 }
@@ -1327,7 +1330,7 @@ impl TwitchClient {
                     language: u["broadcastSettings"]["language"].as_str().unwrap_or("").to_string(),
                     thumbnail_url: st["previewImageURL"].as_str().unwrap_or("").to_string(),
                     avatar_url: u["profileImageURL"].as_str().unwrap_or("").to_string(),
-                    tags: Vec::new(),
+                    tags: parse_freeform_tags(st),
                     is_live,
                     costream_count: 0,
                     notifications_enabled: false,
@@ -4620,6 +4623,7 @@ impl TwitchClient {
                                     createdAt
                                     viewersCount
                                     previewImageURL(width: 440, height: 248)
+                                    freeformTags { name }
                                     game { id displayName slug }
                                 }
                             }
@@ -4664,7 +4668,7 @@ impl TwitchClient {
                             language: u["broadcastSettings"]["language"].as_str().unwrap_or("").to_string(),
                             thumbnail_url: st["previewImageURL"].as_str().unwrap_or("").to_string(),
                             avatar_url: u["profileImageURL"].as_str().unwrap_or("").to_string(),
-                            tags: vec![],
+                            tags: parse_freeform_tags(st),
                             is_live: true,
                             costream_count: 0,
                             notifications_enabled: false,
@@ -5689,6 +5693,17 @@ pub struct WhisperMessageInfo {
     pub sent_at: String,
 }
 
+fn parse_freeform_tags(stream_val: &Value) -> Vec<String> {
+    stream_val["freeformTags"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|t| t["name"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn parse_stream_edges(edges_val: &Value) -> Vec<StreamInfo> {
     let mut out = Vec::new();
     let Some(edges) = edges_val.as_array() else {
@@ -5700,14 +5715,7 @@ fn parse_stream_edges(edges_val: &Value) -> Vec<StreamInfo> {
         let Some(login) = b["login"].as_str() else {
             continue;
         };
-        let tags = n["freeformTags"]
-            .as_array()
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|t| t["name"].as_str().map(String::from))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let tags = parse_freeform_tags(n);
         out.push(StreamInfo {
             stream_id: n["id"].as_str().unwrap_or("").to_string(),
             channel_id: b["id"].as_str().unwrap_or("").to_string(),

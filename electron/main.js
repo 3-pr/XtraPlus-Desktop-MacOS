@@ -130,10 +130,11 @@ let tray = null;
 let powerSaveId = null;
 let minimizeToTray = false;
 let quittingApp = false;
-let trayLabels = { open: 'Ouvrir XtraPlus Desktop', quit: 'Quitter' };
+let trayLabels = { open: 'Open XtraPlus Desktop', quit: 'Quit' };
 let windowStateSaveTimer = null;
 
 let pipSession = null;
+let pipResizeSession = null;
 const popoutWindows = new Map();
 const popoutIconCache = new Map(); // avatarUrl -> { image, icoPath }
 let popoutSeq = 1;
@@ -767,13 +768,15 @@ function createMainWindow() {
           title: 'XtraPlus PiP',
           width: pipW,
           height: pipH,
-          minWidth: 260,
-          minHeight: 146,
+          minWidth: 256,
+          minHeight: 144,
           x: px,
           y: py,
           frame: false,
           alwaysOnTop: true,
-          resizable: true,
+          resizable: false,
+          maximizable: false,
+          fullscreenable: false,
           skipTaskbar: true,
           backgroundColor: '#000000',
           icon: fs.existsSync(ICON_PATH) ? ICON_PATH : undefined,
@@ -798,8 +801,10 @@ function createMainWindow() {
   mainWindow.webContents.on('did-create-window', (childWin, details) => {
     if (details.frameName === 'xtra-pip') {
       pipWindow = childWin;
+      childWin._aspectRatio = 16 / 9;
       childWin.setAlwaysOnTop(true, 'floating');
       childWin.on('closed', () => {
+        pipResizeSession = null;
         if (pipWindow === childWin) pipWindow = null;
       });
     }
@@ -971,13 +976,15 @@ function handleOpenPipWindow(args) {
     title: session.channel_name || 'XtraPlus PiP',
     width: pipW,
     height: pipH,
-    minWidth: 260,
-    minHeight: 146,
+    minWidth: 256,
+    minHeight: 144,
     x: px,
     y: py,
     frame: false,
     alwaysOnTop: true,
-    resizable: true,
+    resizable: false,
+    maximizable: false,
+    fullscreenable: false,
     skipTaskbar: true,
     show: false,
     backgroundColor: '#000000',
@@ -993,10 +1000,12 @@ function handleOpenPipWindow(args) {
   });
 
   pipWindow.setAlwaysOnTop(true, 'floating');
+  pipWindow._aspectRatio = 16 / 9;
 
   pipWindow.on('closed', () => {
     const hadSession = Boolean(pipSession);
     pipSession = null;
+    pipResizeSession = null;
     pipWindow = null;
     if (hadSession) {
       emitToWindow(mainWindow, 'pip-closed', {
@@ -1757,12 +1766,93 @@ ipcMain.handle('xtra:invoke', async (ev, cmd, args = {}) => {
     case 'pip_set_bounds':
       if (pipWindow && !pipWindow.isDestroyed() && args) {
         const cur = pipWindow.getBounds();
+        const ratio = Number(pipWindow._aspectRatio) || 16 / 9;
+        const w = Math.max(256, Math.round(Number.isFinite(Number(args.width)) ? Number(args.width) : cur.width));
+        const h = Math.max(144, Math.round(Number.isFinite(Number(args.height)) ? Number(args.height) : Math.round(w / ratio)));
         pipWindow.setBounds({
           x: Math.round(Number.isFinite(Number(args.x)) ? Number(args.x) : cur.x),
           y: Math.round(Number.isFinite(Number(args.y)) ? Number(args.y) : cur.y),
-          width: Math.max(260, Math.round(Number.isFinite(Number(args.width)) ? Number(args.width) : cur.width)),
-          height: Math.max(146, Math.round(Number.isFinite(Number(args.height)) ? Number(args.height) : cur.height)),
+          width: w,
+          height: h,
         });
+      }
+      return null;
+    case 'pip_resize_start':
+      if (pipWindow && !pipWindow.isDestroyed()) {
+        const edge = String(args?.edge || 'se').toLowerCase();
+        const startBounds = pipWindow.getBounds();
+        const startCursor = screen.getCursorScreenPoint();
+        const ratio = Number(pipWindow._aspectRatio) || 16 / 9;
+        const disp = screen.getDisplayMatching(startBounds) || screen.getPrimaryDisplay();
+        pipResizeSession = {
+          edge,
+          startBounds,
+          startCursor,
+          ratio,
+          workArea: disp.workArea,
+        };
+      }
+      return null;
+    case 'pip_resize_move':
+      if (pipWindow && !pipWindow.isDestroyed() && pipResizeSession) {
+        const { edge, startBounds, startCursor, ratio, workArea } = pipResizeSession;
+        const cur = screen.getCursorScreenPoint();
+        const dx = cur.x - startCursor.x;
+        const dy = cur.y - startCursor.y;
+        const minW = 256;
+        const maxW = Math.max(
+          minW,
+          Math.min(
+            Math.round((workArea?.width || 1920) * 0.92),
+            Math.round((workArea?.height || 1080) * 0.92 * ratio)
+          )
+        );
+
+        let targetW = startBounds.width;
+        if (edge === 'e') {
+          targetW = startBounds.width + dx;
+        } else if (edge === 'w') {
+          targetW = startBounds.width - dx;
+        } else if (edge === 's') {
+          targetW = (startBounds.height + dy) * ratio;
+        } else if (edge === 'n') {
+          targetW = (startBounds.height - dy) * ratio;
+        } else {
+          const sx = edge.includes('w') ? -1 : 1;
+          const sy = edge.includes('n') ? -1 : 1;
+          const dw = sx * dx;
+          const dhAsW = sy * dy * ratio;
+          targetW = startBounds.width + (Math.abs(dw) >= Math.abs(dhAsW) ? dw : dhAsW);
+        }
+
+        const clampedW = Math.max(minW, Math.min(maxW, Math.round(targetW)));
+        const lockedH = Math.max(144, Math.round(clampedW / ratio));
+        const lockedW = Math.max(minW, Math.round(lockedH * ratio));
+        const x = edge.includes('w') ? startBounds.x + startBounds.width - lockedW : startBounds.x;
+        const y = edge.includes('n') ? startBounds.y + startBounds.height - lockedH : startBounds.y;
+        pipWindow.setBounds({
+          x: Math.round(x),
+          y: Math.round(y),
+          width: lockedW,
+          height: lockedH,
+        });
+      }
+      return null;
+    case 'pip_resize_end':
+      pipResizeSession = null;
+      return null;
+    case 'pip_set_aspect_ratio':
+      if (pipWindow && !pipWindow.isDestroyed()) {
+        const raw = Number(args?.ratio);
+        const ratio = Number.isFinite(raw) && raw >= 0.5 && raw <= 2.5 ? raw : 16 / 9;
+        if (Math.abs((pipWindow._aspectRatio || 16 / 9) - ratio) > 0.02) {
+          pipWindow._aspectRatio = ratio;
+          const cur = pipWindow.getBounds();
+          const newH = Math.max(144, Math.round(cur.width / ratio));
+          if (Math.abs(newH - cur.height) >= 4) {
+            pipWindow.setBounds({ x: cur.x, y: cur.y, width: cur.width, height: newH });
+          }
+        }
       }
       return null;
     case 'pip_set_title':
@@ -2002,8 +2092,8 @@ app.whenReady().then(async () => {
           const sys = await window.__TAURI__.core.invoke('get_system_static_info');
           const tel = await window.__TAURI__.core.invoke('sample_app_telemetry');
 
-          // Live test of frameless Electron PiP window creation + drag bounds (while keeping #mainVideo intact!)
-          let pipTest = { opened: false, videoIntact: false, dragged: false, closed: false };
+          // Live test of frameless Electron PiP window creation + drag & locked 16:9 resize bounds (while keeping #mainVideo intact!)
+          let pipTest = { opened: false, videoIntact: false, dragged: false, resized16x9: false, closed: false };
           const v = document.getElementById('mainVideo');
           const stage = document.getElementById('videoStage');
           const pw = window.open('about:blank', 'xtra-pip');
@@ -2019,6 +2109,9 @@ app.whenReady().then(async () => {
               await window.__TAURI__.core.invoke('pip_set_bounds', { x: b1.x - 40, y: b1.y - 30, width: b1.width, height: b1.height });
               const b2 = await window.__TAURI__.core.invoke('pip_get_bounds');
               pipTest.dragged = Boolean(b2 && b2.x === b1.x - 40 && b2.y === b1.y - 30 && b2.width === b1.width && b2.height === b1.height);
+              await window.__TAURI__.core.invoke('pip_set_bounds', { x: b2.x, y: b2.y, width: 640, height: 360 });
+              const b3 = await window.__TAURI__.core.invoke('pip_get_bounds');
+              pipTest.resized16x9 = Boolean(b3 && b3.width === 640 && b3.height === 360);
             }
             pw.close();
             pipTest.closed = true;

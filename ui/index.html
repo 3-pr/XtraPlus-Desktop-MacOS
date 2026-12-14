@@ -331,6 +331,7 @@
               <button data-cptab="CLIPS" class="ch-tab" data-i18n="tab_clips">Clips</button>
             </div>
             <div class="channel-tabs-right">
+              <button type="button" id="btnChProfRecoverVod" class="btn secondary small recover-vod-trigger hidden" data-i18n-title="recover_vod_tip"></button>
               <select id="chProfVodsSort" class="pro-select small hidden">
                 <option value="TIME" data-i18n="sort_newest">Plus récents</option>
                 <option value="VIEWS" data-i18n="sort_views">Plus vus</option>
@@ -543,6 +544,7 @@
                     <div class="channel-sub-links">
                       <span id="watchTogetherTag" class="ch-together-badge hidden"></span>
                       <button id="watchCategoryBtn" class="channel-category-link"></button>
+                      <div id="watchTags" class="watch-tags hidden"></div>
                     </div>
                   </div>
                 </div>
@@ -573,6 +575,7 @@
                     <button data-ctab="CLIPS" class="ch-tab" data-i18n="tab_clips">Clips</button>
                   </div>
                   <div class="channel-tabs-right">
+                    <button type="button" id="btnWatchRecoverVod" class="btn secondary small recover-vod-trigger hidden" data-i18n-title="recover_vod_tip"></button>
                     <select id="vodsSortSelect" class="pro-select small hidden">
                       <option value="TIME" data-i18n="sort_newest">Plus récents</option>
                       <option value="VIEWS" data-i18n="sort_views">Plus vus</option>
@@ -908,6 +911,23 @@
           <button id="btnCloseHomeCustomize" class="icon-btn small"></button>
         </div>
         <div id="homeCustomizeBody" class="modal-body" style="overflow-y:auto;gap:12px"></div>
+      </div>
+    </div>
+
+    <!-- Recover Unlisted VODs Modal (exact XtraPlus Android RecoverVodsDialog parity) -->
+    <div id="recoverVodModal" class="modal-backdrop hidden">
+      <div class="modal-card recover-vod-modal-card">
+        <div class="modal-header ms-picker-head">
+          <div class="ms-picker-head-l">
+            <span id="recoverVodHeadIco" class="ms-picker-head-ico"></span>
+            <div class="ms-picker-head-txt">
+              <h3 data-i18n="recover_vod_title">Récupérer des VOD non répertoriées</h3>
+              <div id="recoverVodSub" class="ms-picker-sub"></div>
+            </div>
+          </div>
+          <button id="btnCloseRecoverVod" class="icon-btn small"></button>
+        </div>
+        <div id="recoverVodBody" class="modal-body recover-vod-body"></div>
       </div>
     </div>
 

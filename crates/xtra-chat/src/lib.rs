@@ -76,6 +76,9 @@ pub struct ChatMessage {
     pub notice_header: Option<String>,
     #[serde(default)]
     pub notice_color: Option<String>,
+    /// Structured notice parameters (`plan`, `months`, `streak`, `recipient`, `count`, `raider`, `viewers`, `value`, `threshold`, `system_msg`, `raw_body`) so the UI formats chat system notices in all 15 languages.
+    #[serde(default)]
+    pub notice_params: HashMap<String, String>,
     pub is_first_msg: bool,
     pub is_mod: bool,
     pub is_vip: bool,
@@ -110,6 +113,10 @@ pub struct ThirdPartyEmote {
     /// Preserves deterministic provider API ordering across JSON HashMap serialization
     #[serde(default)]
     pub order: u32,
+    #[serde(default)]
+    pub author: Option<String>,
+    #[serde(default)]
+    pub hd_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -317,12 +324,13 @@ pub fn spawn_chat_session(
                                         badges: Vec::new(),
                                         badge_pairs: Vec::new(),
                                         sub_months: None,
-                                        text: "Vous êtes banni de ce chat.".into(),
+                                        text: "You are banned from this chat.".into(),
                                         twitch_emotes: Vec::new(),
                                         is_notice: true,
                                         notice_msg_id: Some("msg_banned".into()),
                                         notice_header: None,
                                         notice_color: None,
+                                        notice_params: HashMap::new(),
                                         is_first_msg: false,
                                         is_mod: false,
                                         is_vip: false,
@@ -396,7 +404,7 @@ pub fn spawn_chat_session(
                                 }
                             }
                             Some(Ok(Message::Close(_))) | None => {
-                                let _ = event_tx.send(ChatEvent::Disconnected("Déconnecté du chat — reconnexion…".into()));
+                                let _ = event_tx.send(ChatEvent::Disconnected("Disconnected from chat — reconnecting…".into()));
                                 let wait = std::time::Duration::from_secs(reconnect_backoff_secs);
                                 reconnect_backoff_secs = (reconnect_backoff_secs * 2).min(30);
                                 tokio::select! {
@@ -837,6 +845,8 @@ pub async fn fetch_third_party_emotes(
             zero_width: false,
             locked: false,
             order: ord,
+            author: None,
+            hd_url: Some(format!("https://static-cdn.jtvnw.net/emoticons/v2/{id}/default/dark/3.0")),
         });
     }
 
@@ -913,6 +923,8 @@ pub async fn fetch_third_party_emotes(
                                                 zero_width: false,
                                                 locked: false,
                                                 order: ord,
+                                                author: if owner_login.is_empty() { None } else { Some(owner_login.clone()) },
+                                                hd_url: Some(format!("https://static-cdn.jtvnw.net/emoticons/v2/{id}/default/dark/3.0")),
                                             },
                                         );
                                     }
@@ -1004,6 +1016,8 @@ pub async fn fetch_third_party_emotes(
                             zero_width: false,
                             locked: false,
                             order: ord,
+                            author: None,
+                            hd_url: Some(format!("https://static-cdn.jtvnw.net/emoticons/v2/{id}/default/dark/3.0")),
                         });
                     }
                 }
@@ -1076,6 +1090,8 @@ pub async fn fetch_third_party_emotes(
                                     zero_width: false,
                                     locked: !is_unlocked,
                                     order: ord,
+                                    author: Some(ch_lower.clone()),
+                                    hd_url: Some(format!("https://static-cdn.jtvnw.net/emoticons/v2/{id}/default/dark/3.0")),
                                 },
                             );
                         }
@@ -1104,6 +1120,8 @@ pub async fn fetch_third_party_emotes(
                                     zero_width: false,
                                     locked: is_locked,
                                     order: ord,
+                                    author: Some(ch_lower.clone()),
+                                    hd_url: Some(format!("https://static-cdn.jtvnw.net/emoticons/v2/{id}/default/dark/3.0")),
                                 },
                             );
                         }
@@ -1128,6 +1146,12 @@ pub async fn fetch_third_party_emotes(
                     let Some(code) = e["code"].as_str() else { continue };
                     let Some(id) = e["id"].as_str() else { continue };
                     let animated = e["animated"].as_bool().unwrap_or(false);
+                    let author = e["user"]["displayName"]
+                        .as_str()
+                        .or_else(|| e["user"]["name"].as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from);
                     let ord = next_ord(&mut seq);
                     map.entry(code.to_string()).or_insert(ThirdPartyEmote {
                         code: code.to_string(),
@@ -1138,6 +1162,8 @@ pub async fn fetch_third_party_emotes(
                         zero_width: false,
                         locked: false,
                         order: ord,
+                        author,
+                        hd_url: Some(format!("https://cdn.betterttv.net/emote/{id}/3x.webp")),
                     });
                 }
             }
@@ -1170,6 +1196,12 @@ pub async fn fetch_third_party_emotes(
                             let Some(code) = e["code"].as_str() else { continue };
                             let Some(id) = e["id"].as_str() else { continue };
                             let animated = e["animated"].as_bool().unwrap_or(false);
+                            let author = e["user"]["displayName"]
+                                .as_str()
+                                .or_else(|| e["user"]["name"].as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(String::from);
                             let ord = next_ord(&mut seq);
                             map.insert(
                                 code.to_string(),
@@ -1182,6 +1214,8 @@ pub async fn fetch_third_party_emotes(
                                     zero_width: false,
                                     locked: false,
                                     order: ord,
+                                    author,
+                                    hd_url: Some(format!("https://cdn.betterttv.net/emote/{id}/3x.webp")),
                                 },
                             );
                         }
@@ -1245,6 +1279,8 @@ fn ingest_helix_user_emotes(
                 zero_width: false,
                 locked: false,
                 order: *seq,
+                author: None,
+                hd_url: Some(format!("https://static-cdn.jtvnw.net/emoticons/v2/{id}/default/dark/3.0")),
             },
         );
         added += 1;
@@ -1270,6 +1306,22 @@ fn ingest_ffz_sets(map: &mut HashMap<String, ThirdPartyEmote>, val: &serde_json:
                 } else {
                     url.to_string()
                 };
+                let hd_raw = e["urls"]["4"].as_str().unwrap_or("");
+                let hd_url = if !hd_raw.is_empty() {
+                    Some(if hd_raw.starts_with("//") {
+                        format!("https:{hd_raw}")
+                    } else {
+                        hd_raw.to_string()
+                    })
+                } else {
+                    None
+                };
+                let author = e["owner"]["display_name"]
+                    .as_str()
+                    .or_else(|| e["owner"]["name"].as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
                 *seq = seq.saturating_add(1);
                 map.insert(
                     code.to_string(),
@@ -1282,6 +1334,8 @@ fn ingest_ffz_sets(map: &mut HashMap<String, ThirdPartyEmote>, val: &serde_json:
                         zero_width: false,
                         locked: false,
                         order: *seq,
+                        author,
+                        hd_url,
                     },
                 );
             }
@@ -1296,6 +1350,12 @@ fn ingest_7tv_array(map: &mut HashMap<String, ThirdPartyEmote>, val: &serde_json
         let Some(id) = e["id"].as_str() else { continue };
         let animated = e["data"]["animated"].as_bool().unwrap_or(false);
         let flags = e["flags"].as_u64().unwrap_or(0);
+        let author = e["data"]["owner"]["display_name"]
+            .as_str()
+            .or_else(|| e["data"]["owner"]["username"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
         *seq = seq.saturating_add(1);
         map.insert(
             name.to_string(),
@@ -1308,6 +1368,8 @@ fn ingest_7tv_array(map: &mut HashMap<String, ThirdPartyEmote>, val: &serde_json
                 zero_width: (flags & 1) != 0,
                 locked: false,
                 order: *seq,
+                author,
+                hd_url: Some(format!("https://cdn.7tv.app/emote/{id}/4x.webp")),
             },
         );
     }
@@ -1518,6 +1580,7 @@ pub fn parse_irc_line(line: &str) -> Option<ChatMessage> {
         return None;
     }
 
+    let mut notice_params: HashMap<String, String> = HashMap::new();
     let (text, notice_header) = if is_privmsg {
         let (_, msg_part) = rest.split_once(" PRIVMSG #")?;
         let body = extract_irc_body(msg_part)?;
@@ -1525,9 +1588,11 @@ pub fn parse_irc_line(line: &str) -> Option<ChatMessage> {
     } else if rest.contains(" NOTICE #") {
         let (_, msg_part) = rest.split_once(" NOTICE #")?;
         let body = extract_irc_body(msg_part)?;
-        (format_notice_fr(tags.get("msg-id").copied(), body), None)
+        notice_params.insert("raw_body".into(), body.to_string());
+        (body.to_string(), None)
     } else {
-        let sys_fr = format_usernotice_fr(&tags);
+        notice_params = extract_usernotice_params(&tags);
+        let sys_en = format_usernotice_en(&tags);
         let extra = rest
             .split_once(" USERNOTICE #")
             .and_then(|(_, m)| extract_irc_body(m))
@@ -1535,7 +1600,7 @@ pub fn parse_irc_line(line: &str) -> Option<ChatMessage> {
         // Keep `extra` untouched in `text` so Twitch `emotes=` char offsets match 100%!
         (
             extra.to_string(),
-            if sys_fr.is_empty() { None } else { Some(sys_fr) },
+            if sys_en.is_empty() { None } else { Some(sys_en) },
         )
     };
     let notice_color = tags
@@ -1634,6 +1699,7 @@ pub fn parse_irc_line(line: &str) -> Option<ChatMessage> {
             .map(String::from),
         notice_header,
         notice_color,
+        notice_params,
         is_first_msg: tags.get("first-msg").copied() == Some("1"),
         is_mod,
         is_vip,
@@ -1671,16 +1737,83 @@ pub fn parse_irc_line(line: &str) -> Option<ChatMessage> {
     })
 }
 
-fn format_sub_plan_fr(plan: Option<&str>) -> &'static str {
+fn extract_usernotice_params(tags: &HashMap<&str, &str>) -> HashMap<String, String> {
+    let mut p = HashMap::new();
+    let user = tags
+        .get("display-name")
+        .copied()
+        .filter(|s| !s.is_empty())
+        .or_else(|| tags.get("login").copied())
+        .map(unescape_irc_tag)
+        .unwrap_or_default();
+    if !user.is_empty() {
+        p.insert("user".into(), user);
+    }
+    if let Some(plan) = tags.get("msg-param-sub-plan").copied().filter(|s| !s.is_empty()) {
+        p.insert("plan".into(), plan.to_string());
+    }
+    if let Some(m) = tags
+        .get("msg-param-cumulative-months")
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|&n| n > 0)
+    {
+        p.insert("months".into(), m.to_string());
+    }
+    let share_streak = tags.get("msg-param-should-share-streak").copied() == Some("1");
+    if share_streak {
+        if let Some(st) = tags
+            .get("msg-param-streak-months")
+            .and_then(|s| s.parse::<u32>().ok())
+            .filter(|&n| n > 1)
+        {
+            p.insert("streak".into(), st.to_string());
+        }
+    }
+    if let Some(recip) = tags
+        .get("msg-param-recipient-display-name")
+        .copied()
+        .filter(|s| !s.is_empty())
+        .or_else(|| tags.get("msg-param-recipient-user-name").copied().filter(|s| !s.is_empty()))
+        .map(unescape_irc_tag)
+    {
+        p.insert("recipient".into(), recip);
+    }
+    if let Some(cnt) = tags.get("msg-param-mass-gift-count").copied().filter(|s| !s.is_empty()) {
+        p.insert("count".into(), cnt.to_string());
+    }
+    if let Some(raider) = tags
+        .get("msg-param-displayName")
+        .copied()
+        .filter(|s| !s.is_empty())
+        .map(unescape_irc_tag)
+    {
+        p.insert("raider".into(), raider);
+    }
+    if let Some(vc) = tags.get("msg-param-viewerCount").copied().filter(|s| !s.is_empty()) {
+        p.insert("viewers".into(), vc.to_string());
+    }
+    if let Some(val) = tags.get("msg-param-value").copied().filter(|s| !s.is_empty()) {
+        p.insert("value".into(), val.to_string());
+    }
+    if let Some(thr) = tags.get("msg-param-threshold").copied().filter(|s| !s.is_empty()) {
+        p.insert("threshold".into(), thr.to_string());
+    }
+    if let Some(sys) = tags.get("system-msg").copied().filter(|s| !s.is_empty()).map(unescape_irc_tag) {
+        p.insert("system_msg".into(), sys);
+    }
+    p
+}
+
+fn format_sub_plan_en(plan: Option<&str>) -> &'static str {
     match plan.unwrap_or("") {
-        "Prime" => "avec Prime",
-        "2000" => "au Niveau 2",
-        "3000" => "au Niveau 3",
-        _ => "au Niveau 1",
+        "Prime" => "with Prime",
+        "2000" => "at Tier 2",
+        "3000" => "at Tier 3",
+        _ => "at Tier 1",
     }
 }
 
-fn format_usernotice_fr(tags: &HashMap<&str, &str>) -> String {
+fn format_usernotice_en(tags: &HashMap<&str, &str>) -> String {
     let msg_id = tags.get("msg-id").copied().unwrap_or("");
     let user = tags
         .get("display-name")
@@ -1688,8 +1821,8 @@ fn format_usernotice_fr(tags: &HashMap<&str, &str>) -> String {
         .filter(|s| !s.is_empty())
         .or_else(|| tags.get("login").copied())
         .map(unescape_irc_tag)
-        .unwrap_or_else(|| "Un spectateur".to_string());
-    let plan = format_sub_plan_fr(tags.get("msg-param-sub-plan").copied());
+        .unwrap_or_else(|| "A viewer".to_string());
+    let plan = format_sub_plan_en(tags.get("msg-param-sub-plan").copied());
     let months = tags
         .get("msg-param-cumulative-months")
         .and_then(|s| s.parse::<u32>().ok())
@@ -1701,14 +1834,14 @@ fn format_usernotice_fr(tags: &HashMap<&str, &str>) -> String {
     let share_streak = tags.get("msg-param-should-share-streak").copied() == Some("1");
 
     match msg_id {
-        "sub" => format!("{user} vient de s'abonner {plan} !"),
+        "sub" => format!("{user} subscribed {plan}!"),
         "resub" => {
             if months > 0 && share_streak && streak > 1 {
-                format!("{user} s'est abonné {plan} · {months} mois (série de {streak} mois) !")
+                format!("{user} subscribed {plan} · {months} months ({streak}-month streak)!")
             } else if months > 0 {
-                format!("{user} s'est abonné {plan} · {months} mois !")
+                format!("{user} subscribed {plan} · {months} months!")
             } else {
-                format!("{user} s'est réabonné {plan} !")
+                format!("{user} resubscribed {plan}!")
             }
         }
         "subgift" | "anonsubgift" => {
@@ -1717,21 +1850,21 @@ fn format_usernotice_fr(tags: &HashMap<&str, &str>) -> String {
                 .copied()
                 .or_else(|| tags.get("msg-param-recipient-user-name").copied())
                 .map(unescape_irc_tag)
-                .unwrap_or_else(|| "un spectateur".to_string());
+                .unwrap_or_else(|| "a viewer".to_string());
             let giver = if msg_id == "anonsubgift" {
-                "Un donateur anonyme".to_string()
+                "An anonymous gifter".to_string()
             } else {
                 user
             };
-            format!("{giver} a offert un abonnement {plan} à {recip} !")
+            format!("{giver} gifted a {plan} sub to {recip}!")
         }
         "submysterygift" => {
             let count = tags.get("msg-param-mass-gift-count").copied().unwrap_or("1");
-            format!("{user} offre {count} abonnements {plan} à la communauté !")
+            format!("{user} is gifting {count} {plan} subs to the community!")
         }
-        "primepaidupgrade" => format!("{user} est passé d'un abonnement Prime à un abonnement {plan} !"),
+        "primepaidupgrade" => format!("{user} converted from a Prime sub to a {plan} sub!"),
         "giftpaidupgrade" | "anongiftpaidupgrade" => {
-            format!("{user} prolonge son abonnement offert !")
+            format!("{user} is continuing their gifted sub!")
         }
         "raid" => {
             let raider = tags
@@ -1740,86 +1873,26 @@ fn format_usernotice_fr(tags: &HashMap<&str, &str>) -> String {
                 .map(unescape_irc_tag)
                 .unwrap_or(user);
             let viewers = tags.get("msg-param-viewerCount").copied().unwrap_or("0");
-            format!("Raid de {raider} avec {viewers} spectateurs !")
+            format!("{raider} is raiding with {viewers} viewers!")
         }
-        "announcement" => format!("Annonce de {user}"),
+        "announcement" => format!("Announcement from {user}"),
         "viewermilestone" => {
             let val = tags.get("msg-param-value").copied().unwrap_or("");
             if !val.is_empty() {
-                format!("{user} a atteint une série de {val} streams d'affilée !")
+                format!("{user} reached a {val}-stream watch streak!")
             } else {
-                format!("{user} a atteint un palier de visionnage !")
+                format!("{user} reached a watch milestone!")
             }
         }
         "bitsbadgetier" => {
             let tier = tags.get("msg-param-threshold").copied().unwrap_or("");
-            format!("{user} a débloqué le badge {tier} Bits !")
+            format!("{user} unlocked the {tier} Bits badge!")
         }
         _ => tags
             .get("system-msg")
             .copied()
             .map(unescape_irc_tag)
             .unwrap_or_default(),
-    }
-}
-
-fn format_notice_fr(msg_id: Option<&str>, fallback_body: &str) -> String {
-    match msg_id.unwrap_or("") {
-        "subs_on" => "Ce chat est maintenant réservé aux abonnés.".to_string(),
-        "subs_off" => "Ce chat n'est plus réservé aux abonnés.".to_string(),
-        "followers_on" | "followers_on_zero" => {
-            "Ce chat est maintenant réservé aux followers.".to_string()
-        }
-        "followers_off" => "Ce chat n'est plus réservé aux followers.".to_string(),
-        "emote_only_on" => "Ce chat est maintenant en mode émotes uniquement.".to_string(),
-        "emote_only_off" => "Ce chat n'est plus en mode émotes uniquement.".to_string(),
-        "slow_on" => "Le mode lent a été activé dans ce chat.".to_string(),
-        "slow_off" => "Le mode lent a été désactivé dans ce chat.".to_string(),
-        "r9k_on" => "Le mode anti-doublon a été activé dans ce chat.".to_string(),
-        "r9k_off" => "Le mode anti-doublon a été désactivé dans ce chat.".to_string(),
-        "msg_followersonly" | "msg_followersonly_zero" => {
-            "Ce chat est réservé aux followers de la chaîne.".to_string()
-        }
-        "msg_followersonly_followed" => {
-            "Vous devez suivre cette chaîne depuis plus longtemps pour envoyer un message.".to_string()
-        }
-        "msg_subsonly" => "Ce chat est réservé aux abonnés de la chaîne.".to_string(),
-        "msg_emoteonly" => "Ce chat est en mode émotes uniquement.".to_string(),
-        "msg_slowmode" => "Mode lent actif : patientez avant d'envoyer un autre message.".to_string(),
-        "msg_r9k" => "Message refusé (mode anti-doublon actif).".to_string(),
-        "msg_duplicate" => "Votre message n'a pas été envoyé car il est identique au précédent.".to_string(),
-        "msg_banned" => "Vous êtes banni de ce chat.".to_string(),
-        "msg_timedout" => "Vous êtes temporairement exclu de ce chat.".to_string(),
-        "msg_verified_email" => "Vous devez vérifier votre adresse e-mail Twitch pour parler dans ce chat.".to_string(),
-        "msg_requires_verified_phone_number" => "Un numéro de téléphone vérifié est requis pour parler dans ce chat.".to_string(),
-        "msg_ratelimit" => "Vous envoyez des messages trop rapidement. Veuillez patienter.".to_string(),
-        "msg_rejected" | "msg_rejected_mandatory" => {
-            "Votre message a été bloqué par la modération de la chaîne.".to_string()
-        }
-        "msg_channel_suspended" => "Cette chaîne est actuellement suspendue.".to_string(),
-        _ => {
-            // Fallback string translations if Twitch omits msg-id on standard room notices
-            let low = fallback_body.trim().to_lowercase();
-            if low.contains("no longer in subscribers-only") {
-                "Ce chat n'est plus réservé aux abonnés.".to_string()
-            } else if low.contains("now in subscribers-only") {
-                "Ce chat est maintenant réservé aux abonnés.".to_string()
-            } else if low.contains("no longer in followers-only") {
-                "Ce chat n'est plus réservé aux followers.".to_string()
-            } else if low.contains("now in followers-only") {
-                "Ce chat est maintenant réservé aux followers.".to_string()
-            } else if low.contains("no longer in emote-only") {
-                "Ce chat n'est plus en mode émotes uniquement.".to_string()
-            } else if low.contains("now in emote-only") {
-                "Ce chat est maintenant en mode émotes uniquement.".to_string()
-            } else if low.contains("no longer in slow mode") {
-                "Le mode lent a été désactivé dans ce chat.".to_string()
-            } else if low.contains("now in slow mode") {
-                "Le mode lent a été activé dans ce chat.".to_string()
-            } else {
-                fallback_body.to_string()
-            }
-        }
     }
 }
 
@@ -2015,5 +2088,22 @@ mod tests {
         assert!(!map["apolLol"].locked);
         assert_eq!(map["chFollowLol"].scope, "channel");
         assert_eq!(map["LUL"].scope, "global");
+    }
+
+    #[test]
+    fn parses_usernotice_params_for_localization() {
+        let gift = "@display-name=Alice;login=alice;msg-id=subgift;msg-param-recipient-display-name=Bob;msg-param-sub-plan=1000 :tmi.twitch.tv USERNOTICE #streamerone";
+        let m = parse_irc_line(gift).unwrap();
+        assert!(m.is_notice);
+        assert_eq!(m.notice_msg_id.as_deref(), Some("subgift"));
+        assert_eq!(m.notice_params.get("user").map(String::as_str), Some("Alice"));
+        assert_eq!(m.notice_params.get("recipient").map(String::as_str), Some("Bob"));
+        assert_eq!(m.notice_params.get("plan").map(String::as_str), Some("1000"));
+        assert!(!m.notice_header.as_deref().unwrap_or("").contains("offert"));
+
+        let streak = "@display-name=Icy;login=icy;msg-id=viewermilestone;msg-param-value=55 :tmi.twitch.tv USERNOTICE #streamerone";
+        let ms = parse_irc_line(streak).unwrap();
+        assert_eq!(ms.notice_msg_id.as_deref(), Some("viewermilestone"));
+        assert_eq!(ms.notice_params.get("value").map(String::as_str), Some("55"));
     }
 }
