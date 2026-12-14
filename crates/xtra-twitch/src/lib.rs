@@ -399,6 +399,79 @@ impl TwitchClient {
         })
     }
 
+    /// Fetches live streams filtered by an exact Twitch freeform tag (case-insensitive on Twitch GQL),
+    /// with full cursor pagination matching twitch.tv/directory/all/tags/<tag>.
+    pub async fn fetch_tag_streams_page(
+        &self,
+        tag: &str,
+        sort: &str,
+        limit: usize,
+        after: Option<&str>,
+    ) -> Result<StreamPage> {
+        let clean_tag = tag.trim();
+        if clean_tag.is_empty() {
+            return Ok(StreamPage {
+                streams: vec![],
+                cursor: None,
+                has_next: false,
+            });
+        }
+        let query = r#"
+            query TagStreams($sort: StreamSort, $tags: [String!], $first: Int, $after: Cursor) {
+                streams(first: $first, after: $after, options: { sort: $sort, freeformTags: $tags }) {
+                    edges {
+                        cursor
+                        node {
+                            id
+                            createdAt
+                            previewImageURL(width: 440, height: 248)
+                            viewersCount
+                            freeformTags { name }
+                            game { id displayName slug }
+                            broadcaster {
+                                id login displayName
+                                profileImageURL(width: 150)
+                                broadcastSettings { language title }
+                            }
+                        }
+                    }
+                    pageInfo { hasNextPage }
+                }
+            }
+        "#;
+        let clamped = limit.clamp(1, 30);
+        let sort_val = match sort {
+            "RELEVANCE" | "RECENT" | "VIEWER_COUNT" | "VIEWER_COUNT_ASC" => sort,
+            _ => "VIEWER_COUNT",
+        };
+        let mut vars = serde_json::Map::new();
+        vars.insert("sort".into(), json!(sort_val));
+        vars.insert("tags".into(), json!([clean_tag]));
+        vars.insert("first".into(), json!(clamped));
+        if let Some(c) = after.filter(|s| !s.trim().is_empty()) {
+            vars.insert("after".into(), json!(c));
+        }
+        let body = json!({ "query": query, "variables": Value::Object(vars) });
+        let data = self.gql_post(&body, true, None).await?;
+        let edges = &data["data"]["streams"]["edges"];
+        let streams = parse_stream_edges(edges);
+        let cursor = edges
+            .as_array()
+            .and_then(|arr| arr.last())
+            .and_then(|e| e["cursor"].as_str())
+            .map(String::from);
+        let has_next = data["data"]["streams"]["pageInfo"]["hasNextPage"]
+            .as_bool()
+            .unwrap_or(false)
+            && cursor.is_some()
+            && !streams.is_empty();
+        Ok(StreamPage {
+            streams,
+            cursor,
+            has_next,
+        })
+    }
+
     pub async fn fetch_top_games(&self, limit: usize) -> Result<Vec<GameInfo>> {
         Ok(self.fetch_top_games_page(limit, None).await?.games)
     }
@@ -1617,7 +1690,7 @@ impl TwitchClient {
             return Ok(false);
         };
         if channel_id.is_empty() {
-            return Err(anyhow!("Identifiant de chaîne Twitch introuvable"));
+            return Err(anyhow!("Twitch channel ID not found"));
         }
         let body = if follow {
             json!({
@@ -1657,12 +1730,12 @@ impl TwitchClient {
             let msg = errs
                 .first()
                 .and_then(|e| e["message"].as_str())
-                .unwrap_or("Erreur GraphQL Twitch");
+                .unwrap_or("Twitch GraphQL error");
             xtra_core::diag::warn(
                 "APP",
                 format!("[follow] Échec {action} Twitch (cid={channel_id} · android={use_android}): {msg}"),
             );
-            return Err(anyhow!("Twitch a refusé ({action}) : {msg}"));
+            return Err(anyhow!("Twitch rejected ({action}): {msg}"));
         }
         if follow {
             if let Some(code) = data["data"]["followUser"]["error"]["code"].as_str().filter(|s| !s.is_empty()) {
@@ -1670,7 +1743,7 @@ impl TwitchClient {
                     "APP",
                     format!("[follow] Échec follow Twitch (cid={channel_id} · android={use_android}): {code}"),
                 );
-                return Err(anyhow!("Twitch a refusé (follow) : {code}"));
+                return Err(anyhow!("Twitch rejected (follow): {code}"));
             }
         }
         xtra_core::diag::info(
@@ -2404,7 +2477,7 @@ impl TwitchClient {
         let data = self.gql_post(&body, false, Some(tok)).await?;
         if let Some(errs) = data["errors"].as_array() {
             if let Some(first) = errs.first() {
-                let msg = first["message"].as_str().unwrap_or("Erreur notifications Twitch");
+                let msg = first["message"].as_str().unwrap_or("Twitch notification error");
                 return Err(anyhow!("{msg}"));
             }
         }
@@ -2691,7 +2764,7 @@ impl TwitchClient {
             .as_str()
             .or_else(|| raw_settings.and_then(|s| s["name"].as_str()))
             .filter(|s| !s.is_empty())
-            .unwrap_or("Points de chaîne")
+            .unwrap_or("Channel Points")
             .to_string();
         let points_icon_url = settings["image"]["url2x"]
             .as_str()
@@ -2715,28 +2788,28 @@ impl TwitchClient {
                 let rtype = r["type"].as_str().unwrap_or("");
                 let (title, prompt, needs_input) = match rtype {
                     "SINGLE_MESSAGE_BYPASS_SUB_MODE" => (
-                        "Envoyer un message sur le chat en mode Abonnés",
-                        "Permet d'envoyer un message même en mode Abonnés uniquement.",
+                        "Send a Message in Sub-Only Mode",
+                        "Send a message even while Subscriber-Only mode is enabled.",
                         true,
                     ),
                     "SEND_HIGHLIGHTED_MESSAGE" => (
-                        "Mettre mon message en surbrillance",
-                        "Met en valeur votre prochain message dans le chat.",
+                        "Highlight My Message",
+                        "Highlight your next message in chat.",
                         true,
                     ),
                     "RANDOM_SUB_EMOTE_UNLOCK" => (
-                        "Émoticône d'abonné au hasard",
-                        "Débloque une émoticône d'abonné au hasard pendant 24h.",
+                        "Unlock a Random Sub Emote",
+                        "Unlock a random subscriber emote for 24 hours.",
                         false,
                     ),
                     "CHOSEN_SUB_EMOTE_UNLOCK" => (
-                        "Choisir une émoticône à débloquer",
-                        "Débloque l'émoticône d'abonné de votre choix pendant 24h.",
+                        "Choose an Emote to Unlock",
+                        "Unlock the subscriber emote of your choice for 24 hours.",
                         false,
                     ),
                     "CHOSEN_MODIFIED_SUB_EMOTE_UNLOCK" => (
-                        "Modifier une émoticône",
-                        "Ajoute un effet à une émoticône pendant 24h.",
+                        "Modify a Single Emote",
+                        "Add a visual effect to an emote for 24 hours.",
                         false,
                     ),
                     _ => continue,
@@ -2990,7 +3063,7 @@ impl TwitchClient {
     pub async fn claim_channel_points_bonus(&self, channel_id: &str, claim_id: &str) -> Result<bool> {
         let (tok, use_android) = self
             .mutation_auth()
-            .ok_or_else(|| anyhow!("Connexion requise"))?;
+            .ok_or_else(|| anyhow!("Sign in required"))?;
         let body = json!({
             "operationName": "ClaimCommunityPoints",
             "extensions": {
@@ -3038,7 +3111,7 @@ impl TwitchClient {
     ) -> Result<()> {
         let (tok, use_android) = self
             .mutation_auth()
-            .ok_or_else(|| anyhow!("Connexion requise pour dépenser vos points"))?;
+            .ok_or_else(|| anyhow!("Sign in required to spend Channel Points"))?;
         let tx_id = new_twitch_tx_id();
         let mut input = json!({
             "channelID": channel_id,
@@ -3105,7 +3178,7 @@ impl TwitchClient {
     ) -> Result<AutomaticRewardRedeemResult> {
         let (tok, use_android) = self
             .mutation_auth()
-            .ok_or_else(|| anyhow!("Connexion requise pour dépenser vos points"))?;
+            .ok_or_else(|| anyhow!("Sign in required to spend Channel Points"))?;
         let tx_id = new_twitch_tx_id();
         let (field_name, query, input) = match reward_type {
             "SEND_HIGHLIGHTED_MESSAGE" => {
@@ -3113,7 +3186,7 @@ impl TwitchClient {
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .ok_or_else(|| anyhow!("Saisissez un message à mettre en surbrillance"))?;
+                    .ok_or_else(|| anyhow!("Enter a message to highlight"))?;
                 (
                     "sendHighlightedChatMessage",
                     "mutation($input: SendHighlightedChatMessageInput!) { sendHighlightedChatMessage(input: $input) { error { code } } }",
@@ -3130,7 +3203,7 @@ impl TwitchClient {
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .ok_or_else(|| anyhow!("Saisissez un message à envoyer"))?;
+                    .ok_or_else(|| anyhow!("Enter a message to send"))?;
                 (
                     "sendChatMessageThroughSubscriberMode",
                     "mutation($input: SendChatMessageThroughSubscriberModeInput!) { sendChatMessageThroughSubscriberMode(input: $input) { error { code } } }",
@@ -3156,7 +3229,7 @@ impl TwitchClient {
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .ok_or_else(|| anyhow!("Choisissez une émoticône à débloquer"))?;
+                    .ok_or_else(|| anyhow!("Choose an emote to unlock"))?;
                 (
                     "unlockChosenSubscriberEmote",
                     "mutation($input: UnlockChosenSubscriberEmoteInput!) { unlockChosenSubscriberEmote(input: $input) { error { code } } }",
@@ -3173,7 +3246,7 @@ impl TwitchClient {
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .ok_or_else(|| anyhow!("Choisissez une émoticône et un effet"))?;
+                    .ok_or_else(|| anyhow!("Choose an emote and effect"))?;
                 (
                     "unlockChosenModifiedSubscriberEmote",
                     "mutation($input: UnlockChosenModifiedSubscriberEmoteInput!) { unlockChosenModifiedSubscriberEmote(input: $input) { error { code } } }",
@@ -3185,7 +3258,7 @@ impl TwitchClient {
                     }),
                 )
             }
-            other => return Err(anyhow!("Récompense automatique non reconnue : {other}")),
+            other => return Err(anyhow!("Unsupported automatic reward: {other}")),
         };
 
         let body = json!({
@@ -3215,7 +3288,7 @@ impl TwitchClient {
                 "POINTS",
                 format!("Récompense auto {reward_type} réponse vide (android={use_android})"),
             );
-            return Err(anyhow!("Réponse vide de Twitch pour cette récompense"));
+            return Err(anyhow!("Empty response from Twitch for this reward"));
         }
 
         let (unlocked_id, unlocked_token) = if reward_type == "RANDOM_SUB_EMOTE_UNLOCK" {
@@ -3526,7 +3599,7 @@ impl TwitchClient {
     pub async fn vote_in_poll(&self, poll_id: &str, choice_id: &str, user_id: &str) -> Result<()> {
         let (tok, use_android) = self
             .mutation_auth()
-            .ok_or_else(|| anyhow!("Connexion requise pour voter"))?;
+            .ok_or_else(|| anyhow!("Sign in required to vote"))?;
         let vote_id = format!(
             "{:016x}{:016x}",
             rand::random::<u64>(),
@@ -3558,7 +3631,7 @@ impl TwitchClient {
             data = self.gql_post(&raw, use_android, Some(tok)).await?;
         }
         if let Some(code) = data["data"]["voteInPoll"]["error"]["code"].as_str() {
-            return Err(anyhow!("Vote refusé : {code}"));
+            return Err(anyhow!("Vote rejected: {code}"));
         }
         if let Some(err) = data["errors"][0]["message"].as_str() {
             return Err(anyhow!("{err}"));
@@ -3569,7 +3642,7 @@ impl TwitchClient {
     pub async fn make_prediction(&self, event_id: &str, outcome_id: &str, points: i64) -> Result<()> {
         let (tok, use_android) = self
             .mutation_auth()
-            .ok_or_else(|| anyhow!("Connexion requise pour parier"))?;
+            .ok_or_else(|| anyhow!("Sign in required to place a prediction"))?;
         let tx_id = format!(
             "{:016x}{:016x}",
             rand::random::<u64>(),
@@ -3600,7 +3673,7 @@ impl TwitchClient {
             data = self.gql_post(&raw, use_android, Some(tok)).await?;
         }
         if let Some(code) = data["data"]["makePrediction"]["error"]["code"].as_str() {
-            return Err(anyhow!("Prédiction refusée : {code}"));
+            return Err(anyhow!("Prediction rejected: {code}"));
         }
         if let Some(err) = data["errors"][0]["message"].as_str() {
             return Err(anyhow!("{err}"));
@@ -4139,7 +4212,7 @@ impl TwitchClient {
         if let Some(awarded) = data["data"]["currentUser"]["inventory"]["gameEventDrops"].as_array() {
             for g in awarded.iter().take(25) {
                 let id = g["id"].as_str().unwrap_or("").to_string();
-                let title = g["name"].as_str().unwrap_or("Récompense Drop").to_string();
+                let title = g["name"].as_str().unwrap_or("Drop Reward").to_string();
                 if id.is_empty() || out.iter().any(|x| x.id == id || (x.is_claimed && x.title.eq_ignore_ascii_case(&title))) {
                     continue;
                 }
@@ -4204,7 +4277,7 @@ impl TwitchClient {
     pub async fn claim_drop_reward(&self, drop_instance_id: &str) -> Result<String> {
         let (tok, use_android) = self
             .mutation_auth()
-            .ok_or_else(|| anyhow!("Connexion requise pour réclamer un Drop"))?;
+            .ok_or_else(|| anyhow!("Sign in required to claim Drops"))?;
         let make_persisted = |hash: &str| {
             json!({
                 "operationName": "DropsPage_ClaimDropRewards",
@@ -4251,10 +4324,10 @@ impl TwitchClient {
             );
             if err_code == "IntegrityCheckFailed" || err_msg.contains("integrity") {
                 return Err(anyhow!(
-                    "Code TV requis dans Paramètres → Comptes pour réclamer les Drops (intégrité Twitch)."
+                    "TV Code sign-in required in Settings -> Accounts to claim Drops (Twitch integrity check)."
                 ));
             }
-            return Err(anyhow!("Twitch a refusé la réclamation : {err_msg}"));
+            return Err(anyhow!("Twitch rejected the Drop claim: {err_msg}"));
         }
 
         let status = data["data"]["claimDropRewards"]["status"]
@@ -4268,7 +4341,7 @@ impl TwitchClient {
         if status == "ELIGIBLE_FOR_ALL" || status == "DROP_INSTANCE_ALREADY_CLAIMED" {
             Ok(status)
         } else {
-            Err(anyhow!("Impossible de réclamer ce Drop ({status}) — campagne peut-être expirée."))
+            Err(anyhow!("Unable to claim this Drop ({status}) — campaign may have expired."))
         }
     }
 
@@ -4287,7 +4360,7 @@ impl TwitchClient {
         let u = &data["data"]["user"];
         let id = u["id"].as_str().unwrap_or("").to_string();
         if id.is_empty() {
-            return Err(anyhow!("Utilisateur introuvable"));
+            return Err(anyhow!("User not found"));
         }
         let badges = u["displayBadges"]
             .as_array()
@@ -4326,7 +4399,7 @@ impl TwitchClient {
             attempts.push((tok, false));
         }
         if attempts.is_empty() {
-            return Err(anyhow!("Connexion requise pour les chuchotements"));
+            return Err(anyhow!("Sign in required for Whispers"));
         }
 
         let body = json!({
@@ -4397,7 +4470,7 @@ impl TwitchClient {
             }
         }
         if !last_err.is_empty() {
-            return Err(anyhow!("Erreur chuchotements : {last_err}"));
+            return Err(anyhow!("Whispers error: {last_err}"));
         }
         Ok(vec![])
     }
@@ -4411,7 +4484,7 @@ impl TwitchClient {
             attempts.push((tok, false));
         }
         if attempts.is_empty() {
-            return Err(anyhow!("Connexion requise"));
+            return Err(anyhow!("Sign in required"));
         }
         let body = json!({
             "query": "query($id: ID!) { whisperThread(id: $id) { messages(first: 40) { edges { node { id content { content } sentAt from { id login displayName } } } } } }",
@@ -4458,7 +4531,7 @@ impl TwitchClient {
     ) -> Result<()> {
         let clean = message.trim();
         if clean.is_empty() || to_user_id.is_empty() {
-            return Err(anyhow!("Message ou destinataire vide"));
+            return Err(anyhow!("Empty message or recipient"));
         }
         if let Some(code_tok) = self.code_token.as_deref().filter(|s| !s.is_empty()) {
             let url = format!(
@@ -4480,7 +4553,7 @@ impl TwitchClient {
         }
         let (tok, use_android) = self
             .mutation_auth()
-            .ok_or_else(|| anyhow!("Connexion requise pour chuchoter"))?;
+            .ok_or_else(|| anyhow!("Sign in required to send Whispers"))?;
         let nonce = format!("{:016x}", rand::random::<u64>());
         let body = json!({
             "query": "mutation($input: SendWhisperInput!) { sendWhisper(input: $input) { message { id } error { code } } }",
@@ -4494,7 +4567,7 @@ impl TwitchClient {
         });
         let data = self.gql_post(&body, use_android, Some(tok)).await?;
         if let Some(code) = data["data"]["sendWhisper"]["error"]["code"].as_str() {
-            return Err(anyhow!("Chuchotement refusé : {code}"));
+            return Err(anyhow!("Whisper rejected: {code}"));
         }
         if let Some(err) = data["errors"][0]["message"].as_str() {
             return Err(anyhow!("{err}"));
@@ -5430,40 +5503,40 @@ fn new_twitch_tx_id() -> String {
 
 fn format_points_error_code(code: &str) -> String {
     match code.trim() {
-        "NOT_ENOUGH_BALANCE" | "INSUFFICIENT_BALANCE" => "Solde de points insuffisant".to_string(),
-        "INVALID_COST" => "Le coût a changé sur la chaîne, réessayez".to_string(),
+        "NOT_ENOUGH_BALANCE" | "INSUFFICIENT_BALANCE" => "Insufficient Channel Points balance".to_string(),
+        "INVALID_COST" => "Reward cost changed on the channel, please try again".to_string(),
         "REWARD_NOT_IN_STOCK" | "OUT_OF_STOCK" | "MAX_PER_STREAM_REACHED" => {
-            "Récompense épuisée pour ce stream".to_string()
+            "Reward is out of stock for this stream".to_string()
         }
         "MAX_PER_USER_PER_STREAM_REACHED" => {
-            "Limite atteinte pour votre compte sur ce stream".to_string()
+            "Per-user redemption limit reached for this stream".to_string()
         }
-        "REWARD_PAUSED" => "Cette récompense est en pause".to_string(),
-        "REWARD_DISABLED" | "NOT_FOUND" => "Cette récompense n'est plus disponible".to_string(),
+        "REWARD_PAUSED" => "This reward is currently paused".to_string(),
+        "REWARD_DISABLED" | "NOT_FOUND" => "This reward is no longer available".to_string(),
         "COOLDOWN_ACTIVE" | "GLOBAL_COOLDOWN_ACTIVE" => {
-            "Temps de recharge actif, réessayez plus tard".to_string()
+            "Cooldown active, please try again later".to_string()
         }
-        "USER_NOT_SUBSCRIBED" => "Réservé aux abonnés de la chaîne".to_string(),
+        "USER_NOT_SUBSCRIBED" => "Subscribers only on this channel".to_string(),
         "SUB_ONLY_MODE_NOT_ENABLED" | "NOT_IN_SUB_ONLY_MODE" | "SUBSCRIBER_ONLY_MODE_NOT_ACTIVE" => {
-            "Le chat n'est pas en mode Abonnés actuellement".to_string()
+            "Chat is not currently in Subscriber-Only mode".to_string()
         }
         "USER_ALREADY_SUBSCRIBED" | "ALREADY_SUBSCRIBED" => {
-            "Vous êtes déjà abonné (pas besoin de débloquer)".to_string()
+            "You are already subscribed (no need to unlock)".to_string()
         }
         "EMOTE_ALREADY_UNLOCKED" | "ALREADY_UNLOCKED" => {
-            "Cette émoticône est déjà débloquée".to_string()
+            "This emote is already unlocked".to_string()
         }
         "NO_EMOTES_AVAILABLE" | "NO_UNLOCKABLE_EMOTES" => {
-            "Aucune émoticône disponible à débloquer sur cette chaîne".to_string()
+            "No unlockable emotes available on this channel".to_string()
         }
         "CHAT_MESSAGE_REJECTED" | "AUTOMOD_REJECTED" => {
-            "Message refusé par la modération du chat".to_string()
+            "Message rejected by chat moderation".to_string()
         }
-        "USER_BANNED" | "USER_TIMED_OUT" => "Impossible : compte restreint dans ce chat".to_string(),
+        "USER_BANNED" | "USER_TIMED_OUT" => "Unable to redeem: account restricted in this chat".to_string(),
         msg if msg.contains("integrity") || msg.contains("Integrity") => {
-            "Refusé par le contrôle d'intégrité Twitch (reconnectez le Code TV dans Paramètres > Compte)".to_string()
+            "Rejected by Twitch integrity check (reconnect TV Code in Settings -> Accounts)".to_string()
         }
-        other => format!("Échange refusé : {other}"),
+        other => format!("Redemption rejected: {other}"),
     }
 }
 
@@ -5989,10 +6062,10 @@ mod tests {
         assert_eq!(parts[4].len(), 12);
         assert!(tx.chars().all(|c| c == '-' || c.is_ascii_hexdigit()));
 
-        assert!(format_points_error_code("NOT_ENOUGH_BALANCE").contains("insuffisant"));
-        assert!(format_points_error_code("SUB_ONLY_MODE_NOT_ENABLED").contains("mode Abonnés"));
-        assert!(format_points_error_code("EMOTE_ALREADY_UNLOCKED").contains("déjà débloquée"));
-        assert!(format_points_error_code("failed integrity check").contains("Code TV"));
+        assert!(format_points_error_code("NOT_ENOUGH_BALANCE").contains("Insufficient"));
+        assert!(format_points_error_code("SUB_ONLY_MODE_NOT_ENABLED").contains("Subscriber-Only"));
+        assert!(format_points_error_code("EMOTE_ALREADY_UNLOCKED").contains("already unlocked"));
+        assert!(format_points_error_code("failed integrity check").contains("TV Code"));
     }
 
     #[test]

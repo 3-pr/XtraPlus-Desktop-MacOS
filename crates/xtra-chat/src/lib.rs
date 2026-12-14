@@ -418,7 +418,7 @@ pub fn spawn_chat_session(
                                 }
                             }
                             Some(Err(e)) => {
-                                let _ = event_tx.send(ChatEvent::Disconnected(format!("Erreur chat: {e} — reconnexion…")));
+                                let _ = event_tx.send(ChatEvent::Disconnected(format!("Chat error: {e} — reconnecting…")));
                                 let wait = std::time::Duration::from_secs(reconnect_backoff_secs);
                                 reconnect_backoff_secs = (reconnect_backoff_secs * 2).min(30);
                                 tokio::select! {
@@ -1692,11 +1692,7 @@ pub fn parse_irc_line(line: &str) -> Option<ChatMessage> {
         text,
         twitch_emotes,
         is_notice,
-        notice_msg_id: tags
-            .get("msg-id")
-            .copied()
-            .filter(|s| !s.is_empty())
-            .map(String::from),
+        notice_msg_id: effective_notice_msg_id(&tags).map(String::from),
         notice_header,
         notice_color,
         notice_params,
@@ -1737,6 +1733,25 @@ pub fn parse_irc_line(line: &str) -> Option<ChatMessage> {
     })
 }
 
+fn effective_notice_msg_id<'a>(tags: &HashMap<&'a str, &'a str>) -> Option<&'a str> {
+    let raw = tags.get("msg-id").copied().filter(|s| !s.is_empty())?;
+    if raw == "sharedchatnotice" {
+        if let Some(src) = tags.get("source-msg-id").copied().filter(|s| !s.is_empty()) {
+            return Some(src);
+        }
+    }
+    Some(raw)
+}
+
+fn notice_param<'a>(tags: &HashMap<&'a str, &'a str>, key: &str, src_key: &str) -> Option<&'a str> {
+    if tags.get("msg-id").copied() == Some("sharedchatnotice") {
+        if let Some(v) = tags.get(src_key).copied().filter(|s| !s.is_empty()) {
+            return Some(v);
+        }
+    }
+    tags.get(key).copied().filter(|s| !s.is_empty())
+}
+
 fn extract_usernotice_params(tags: &HashMap<&str, &str>) -> HashMap<String, String> {
     let mut p = HashMap::new();
     let user = tags
@@ -1749,53 +1764,45 @@ fn extract_usernotice_params(tags: &HashMap<&str, &str>) -> HashMap<String, Stri
     if !user.is_empty() {
         p.insert("user".into(), user);
     }
-    if let Some(plan) = tags.get("msg-param-sub-plan").copied().filter(|s| !s.is_empty()) {
+    if let Some(plan) = notice_param(tags, "msg-param-sub-plan", "source-msg-param-sub-plan") {
         p.insert("plan".into(), plan.to_string());
     }
-    if let Some(m) = tags
-        .get("msg-param-cumulative-months")
+    if let Some(m) = notice_param(tags, "msg-param-cumulative-months", "source-msg-param-cumulative-months")
         .and_then(|s| s.parse::<u32>().ok())
         .filter(|&n| n > 0)
     {
         p.insert("months".into(), m.to_string());
     }
-    let share_streak = tags.get("msg-param-should-share-streak").copied() == Some("1");
+    let share_streak = notice_param(tags, "msg-param-should-share-streak", "source-msg-param-should-share-streak") == Some("1");
     if share_streak {
-        if let Some(st) = tags
-            .get("msg-param-streak-months")
+        if let Some(st) = notice_param(tags, "msg-param-streak-months", "source-msg-param-streak-months")
             .and_then(|s| s.parse::<u32>().ok())
             .filter(|&n| n > 1)
         {
             p.insert("streak".into(), st.to_string());
         }
     }
-    if let Some(recip) = tags
-        .get("msg-param-recipient-display-name")
-        .copied()
-        .filter(|s| !s.is_empty())
-        .or_else(|| tags.get("msg-param-recipient-user-name").copied().filter(|s| !s.is_empty()))
+    if let Some(recip) = notice_param(tags, "msg-param-recipient-display-name", "source-msg-param-recipient-display-name")
+        .or_else(|| notice_param(tags, "msg-param-recipient-user-name", "source-msg-param-recipient-user-name"))
         .map(unescape_irc_tag)
     {
         p.insert("recipient".into(), recip);
     }
-    if let Some(cnt) = tags.get("msg-param-mass-gift-count").copied().filter(|s| !s.is_empty()) {
+    if let Some(cnt) = notice_param(tags, "msg-param-mass-gift-count", "source-msg-param-mass-gift-count") {
         p.insert("count".into(), cnt.to_string());
     }
-    if let Some(raider) = tags
-        .get("msg-param-displayName")
-        .copied()
-        .filter(|s| !s.is_empty())
+    if let Some(raider) = notice_param(tags, "msg-param-displayName", "source-msg-param-displayName")
         .map(unescape_irc_tag)
     {
         p.insert("raider".into(), raider);
     }
-    if let Some(vc) = tags.get("msg-param-viewerCount").copied().filter(|s| !s.is_empty()) {
+    if let Some(vc) = notice_param(tags, "msg-param-viewerCount", "source-msg-param-viewerCount") {
         p.insert("viewers".into(), vc.to_string());
     }
-    if let Some(val) = tags.get("msg-param-value").copied().filter(|s| !s.is_empty()) {
+    if let Some(val) = notice_param(tags, "msg-param-value", "source-msg-param-value") {
         p.insert("value".into(), val.to_string());
     }
-    if let Some(thr) = tags.get("msg-param-threshold").copied().filter(|s| !s.is_empty()) {
+    if let Some(thr) = notice_param(tags, "msg-param-threshold", "source-msg-param-threshold") {
         p.insert("threshold".into(), thr.to_string());
     }
     if let Some(sys) = tags.get("system-msg").copied().filter(|s| !s.is_empty()).map(unescape_irc_tag) {
@@ -1814,7 +1821,7 @@ fn format_sub_plan_en(plan: Option<&str>) -> &'static str {
 }
 
 fn format_usernotice_en(tags: &HashMap<&str, &str>) -> String {
-    let msg_id = tags.get("msg-id").copied().unwrap_or("");
+    let msg_id = effective_notice_msg_id(tags).unwrap_or("");
     let user = tags
         .get("display-name")
         .copied()
@@ -1822,16 +1829,14 @@ fn format_usernotice_en(tags: &HashMap<&str, &str>) -> String {
         .or_else(|| tags.get("login").copied())
         .map(unescape_irc_tag)
         .unwrap_or_else(|| "A viewer".to_string());
-    let plan = format_sub_plan_en(tags.get("msg-param-sub-plan").copied());
-    let months = tags
-        .get("msg-param-cumulative-months")
+    let plan = format_sub_plan_en(notice_param(tags, "msg-param-sub-plan", "source-msg-param-sub-plan"));
+    let months = notice_param(tags, "msg-param-cumulative-months", "source-msg-param-cumulative-months")
         .and_then(|s| s.parse::<u32>().ok())
         .unwrap_or(0);
-    let streak = tags
-        .get("msg-param-streak-months")
+    let streak = notice_param(tags, "msg-param-streak-months", "source-msg-param-streak-months")
         .and_then(|s| s.parse::<u32>().ok())
         .unwrap_or(0);
-    let share_streak = tags.get("msg-param-should-share-streak").copied() == Some("1");
+    let share_streak = notice_param(tags, "msg-param-should-share-streak", "source-msg-param-should-share-streak") == Some("1");
 
     match msg_id {
         "sub" => format!("{user} subscribed {plan}!"),
@@ -1845,10 +1850,8 @@ fn format_usernotice_en(tags: &HashMap<&str, &str>) -> String {
             }
         }
         "subgift" | "anonsubgift" => {
-            let recip = tags
-                .get("msg-param-recipient-display-name")
-                .copied()
-                .or_else(|| tags.get("msg-param-recipient-user-name").copied())
+            let recip = notice_param(tags, "msg-param-recipient-display-name", "source-msg-param-recipient-display-name")
+                .or_else(|| notice_param(tags, "msg-param-recipient-user-name", "source-msg-param-recipient-user-name"))
                 .map(unescape_irc_tag)
                 .unwrap_or_else(|| "a viewer".to_string());
             let giver = if msg_id == "anonsubgift" {
@@ -1859,7 +1862,7 @@ fn format_usernotice_en(tags: &HashMap<&str, &str>) -> String {
             format!("{giver} gifted a {plan} sub to {recip}!")
         }
         "submysterygift" => {
-            let count = tags.get("msg-param-mass-gift-count").copied().unwrap_or("1");
+            let count = notice_param(tags, "msg-param-mass-gift-count", "source-msg-param-mass-gift-count").unwrap_or("1");
             format!("{user} is gifting {count} {plan} subs to the community!")
         }
         "primepaidupgrade" => format!("{user} converted from a Prime sub to a {plan} sub!"),
@@ -1867,17 +1870,15 @@ fn format_usernotice_en(tags: &HashMap<&str, &str>) -> String {
             format!("{user} is continuing their gifted sub!")
         }
         "raid" => {
-            let raider = tags
-                .get("msg-param-displayName")
-                .copied()
+            let raider = notice_param(tags, "msg-param-displayName", "source-msg-param-displayName")
                 .map(unescape_irc_tag)
                 .unwrap_or(user);
-            let viewers = tags.get("msg-param-viewerCount").copied().unwrap_or("0");
+            let viewers = notice_param(tags, "msg-param-viewerCount", "source-msg-param-viewerCount").unwrap_or("0");
             format!("{raider} is raiding with {viewers} viewers!")
         }
         "announcement" => format!("Announcement from {user}"),
         "viewermilestone" => {
-            let val = tags.get("msg-param-value").copied().unwrap_or("");
+            let val = notice_param(tags, "msg-param-value", "source-msg-param-value").unwrap_or("");
             if !val.is_empty() {
                 format!("{user} reached a {val}-stream watch streak!")
             } else {
@@ -1885,7 +1886,7 @@ fn format_usernotice_en(tags: &HashMap<&str, &str>) -> String {
             }
         }
         "bitsbadgetier" => {
-            let tier = tags.get("msg-param-threshold").copied().unwrap_or("");
+            let tier = notice_param(tags, "msg-param-threshold", "source-msg-param-threshold").unwrap_or("");
             format!("{user} unlocked the {tier} Bits badge!")
         }
         _ => tags
@@ -2105,5 +2106,14 @@ mod tests {
         let ms = parse_irc_line(streak).unwrap();
         assert_eq!(ms.notice_msg_id.as_deref(), Some("viewermilestone"));
         assert_eq!(ms.notice_params.get("value").map(String::as_str), Some("55"));
+
+        // Shared Chat resub: msg-id=sharedchatnotice + source-msg-id=resub must resolve to "resub" with full params!
+        let shared = "@display-name=Ozgun68;login=ozgun68;msg-id=sharedchatnotice;source-msg-id=resub;source-msg-param-sub-plan=Prime;source-msg-param-cumulative-months=83;source-msg-param-should-share-streak=1;source-msg-param-streak-months=31;system-msg=Ozgun68\\ssubscribed\\swith\\sPrime. :tmi.twitch.tv USERNOTICE #kamet0 :Presque 7 ans de sub";
+        let sm = parse_irc_line(shared).expect("sharedchatnotice resub parses");
+        assert_eq!(sm.notice_msg_id.as_deref(), Some("resub"));
+        assert_eq!(sm.notice_params.get("plan").map(String::as_str), Some("Prime"));
+        assert_eq!(sm.notice_params.get("months").map(String::as_str), Some("83"));
+        assert_eq!(sm.notice_params.get("streak").map(String::as_str), Some("31"));
+        assert_eq!(sm.text, "Presque 7 ans de sub");
     }
 }

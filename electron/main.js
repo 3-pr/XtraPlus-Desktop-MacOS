@@ -131,7 +131,35 @@ let powerSaveId = null;
 let minimizeToTray = false;
 let quittingApp = false;
 let trayLabels = { open: 'Open XtraPlus Desktop', quit: 'Quit' };
+let contextMenuLabels = { cut: 'Cut', copy: 'Copy', paste: 'Paste', selectAll: 'Select All' };
+let windowTitles = { login: 'Twitch Sign In', code: 'Twitch Code' };
 let windowStateSaveTimer = null;
+
+function attachInputContextMenu(win) {
+  if (!win || win.isDestroyed()) return;
+  win.webContents.on('context-menu', (_ev, params) => {
+    if (!win || win.isDestroyed()) return;
+    const isEditable = Boolean(params?.isEditable);
+    const hasSelection = Boolean(String(params?.selectionText || '').trim());
+    if (!isEditable && !hasSelection) return;
+    const flags = params.editFlags || {};
+    const tpl = [];
+    if (isEditable) {
+      tpl.push({ role: 'cut', label: contextMenuLabels.cut, enabled: Boolean(flags.canCut) });
+      tpl.push({ role: 'copy', label: contextMenuLabels.copy, enabled: Boolean(flags.canCopy) });
+      tpl.push({ role: 'paste', label: contextMenuLabels.paste, enabled: Boolean(flags.canPaste) });
+      tpl.push({ type: 'separator' });
+      tpl.push({ role: 'selectAll', label: contextMenuLabels.selectAll, enabled: Boolean(flags.canSelectAll) });
+    } else if (hasSelection) {
+      tpl.push({ role: 'copy', label: contextMenuLabels.copy, enabled: true });
+    }
+    if (tpl.length) {
+      try {
+        Menu.buildFromTemplate(tpl).popup({ window: win });
+      } catch (_) {}
+    }
+  });
+}
 
 let pipSession = null;
 let pipResizeSession = null;
@@ -304,7 +332,7 @@ function startBackend() {
     const timeout = setTimeout(() => {
       if (!settled) {
         settled = true;
-        reject(new Error('Délai dépassé au démarrage de xtra-backend.exe'));
+        reject(new Error('Timed out while starting xtra-backend.exe'));
       }
     }, 15000);
 
@@ -352,7 +380,7 @@ function startBackend() {
       if (!settled) {
         settled = true;
         clearTimeout(timeout);
-        reject(new Error(`xtra-backend.exe s'est arrêté prématurément (code ${code})`));
+        reject(new Error(`xtra-backend.exe exited prematurely (code ${code})`));
       } else if (!shuttingDown) {
         console.error(`[electron] xtra-backend exited unexpectedly (code ${code})`);
       }
@@ -376,7 +404,7 @@ function stopBackend() {
 function callRustRpc(cmd, args = {}) {
   return new Promise((resolve, reject) => {
     if (!backendPort) {
-      return reject(new Error('Backend Rust non démarré'));
+      return reject(new Error('Rust backend not started'));
     }
     const payload = Buffer.from(JSON.stringify(args || {}), 'utf8');
     const req = http.request(
@@ -405,7 +433,7 @@ function callRustRpc(cmd, args = {}) {
             }
             return reject(new Error(parsed?.error || `RPC error (${res.statusCode})`));
           } catch (e) {
-            return reject(new Error(`Réponse RPC invalide pour ${cmd}: ${e.message}`));
+            return reject(new Error(`Invalid RPC response for ${cmd}: ${e.message}`));
           }
         });
       }
@@ -597,12 +625,12 @@ function rebuildTrayMenu() {
   if (!tray || tray.isDestroyed()) return;
   const menu = Menu.buildFromTemplate([
     {
-      label: trayLabels.open || 'Ouvrir XtraPlus Desktop',
+      label: trayLabels.open || 'Open XtraPlus Desktop',
       click: () => restoreMainWindowFromTray(),
     },
     { type: 'separator' },
     {
-      label: trayLabels.quit || 'Quitter',
+      label: trayLabels.quit || 'Quit',
       click: () => {
         quittingApp = true;
         app.quit();
@@ -653,6 +681,24 @@ function handleSyncDesktopPrefs(args = {}) {
   }
   if (typeof args.tray_quit_label === 'string' && args.tray_quit_label.trim()) {
     trayLabels.quit = args.tray_quit_label.trim();
+  }
+  if (typeof args.ctx_cut_label === 'string' && args.ctx_cut_label.trim()) {
+    contextMenuLabels.cut = args.ctx_cut_label.trim();
+  }
+  if (typeof args.ctx_copy_label === 'string' && args.ctx_copy_label.trim()) {
+    contextMenuLabels.copy = args.ctx_copy_label.trim();
+  }
+  if (typeof args.ctx_paste_label === 'string' && args.ctx_paste_label.trim()) {
+    contextMenuLabels.paste = args.ctx_paste_label.trim();
+  }
+  if (typeof args.ctx_select_all_label === 'string' && args.ctx_select_all_label.trim()) {
+    contextMenuLabels.selectAll = args.ctx_select_all_label.trim();
+  }
+  if (typeof args.login_window_title === 'string' && args.login_window_title.trim()) {
+    windowTitles.login = args.login_window_title.trim();
+  }
+  if (typeof args.code_window_title === 'string' && args.code_window_title.trim()) {
+    windowTitles.code = args.code_window_title.trim();
   }
   if (!SMOKE_TEST) {
     if (minimizeToTray) {
@@ -709,6 +755,7 @@ function createMainWindow() {
   }
 
   mainWindow = new BrowserWindow(winOpts);
+  attachInputContextMenu(mainWindow);
   if (saved?.maximized && !SMOKE_TEST) {
     mainWindow.maximize();
   }
@@ -845,7 +892,7 @@ async function handleOpenWebLogin() {
   }
 
   loginWindow = new BrowserWindow({
-    title: 'Connexion Twitch — XtraPlus Desktop',
+    title: `${windowTitles.login} — XtraPlus Desktop`,
     width: 520,
     height: 720,
     backgroundColor: '#0e0e10',
@@ -857,6 +904,7 @@ async function handleOpenWebLogin() {
       nodeIntegration: false,
     },
   });
+  attachInputContextMenu(loginWindow);
 
   const ua = getCleanChromeUserAgent(loginWindow);
   let captured = false;
@@ -916,7 +964,7 @@ async function handleStartCodeLogin() {
       activateWindow.close();
     }
     activateWindow = new BrowserWindow({
-      title: `Code Twitch : ${sess.user_code} — XtraPlus Desktop`,
+      title: `${windowTitles.code}: ${sess.user_code} — XtraPlus Desktop`,
       width: 520,
       height: 680,
       backgroundColor: '#0e0e10',
@@ -928,6 +976,7 @@ async function handleStartCodeLogin() {
         nodeIntegration: false,
       },
     });
+    attachInputContextMenu(activateWindow);
     const ua = getCleanChromeUserAgent(activateWindow);
     activateWindow.on('closed', () => {
       activateWindow = null;
@@ -1164,6 +1213,7 @@ function handleOpenStreamPopout(args = {}) {
     },
   });
   win.setMenuBarVisibility(false);
+  attachInputContextMenu(win);
 
   // Give each streamer popout its own Windows taskbar identity & apply circular streamer avatar icon
   const safePopLogin = login.replace(/[^a-z0-9_-]/g, '_');

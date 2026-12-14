@@ -1,7 +1,7 @@
 {
   "name": "xtraplus-desktop-electron",
   "productName": "XtraPlus Desktop",
-  "version": "0.2.9",
+  "version": "0.2.10",
   "description": "XtraPlus Desktop — Electron + Rust Twitch client with native HEVC/AV1 support",
   "main": "electron/main.js",
   "author": "razeNFR",

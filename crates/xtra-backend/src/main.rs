@@ -104,6 +104,9 @@ struct SearchAllPayload {
     channels: Vec<StreamInfo>,
     categories: Vec<GameInfo>,
     videos: Vec<VideoInfo>,
+    tag_streams: Vec<StreamInfo>,
+    tag_cursor: Option<String>,
+    tag_has_next: bool,
 }
 
 #[derive(Serialize)]
@@ -179,7 +182,7 @@ fn req_str(args: &Value, key: &str) -> Result<String, String> {
     match get_arg(args, key) {
         Some(Value::String(s)) => Ok(s.clone()),
         Some(v) => Ok(v.to_string()),
-        None => Err(format!("Paramètre manquant : {key}")),
+        None => Err(format!("Missing parameter: {key}")),
     }
 }
 
@@ -225,8 +228,8 @@ fn opt_vec_str(args: &Value, key: &str) -> Vec<String> {
 fn req_json<T: DeserializeOwned>(args: &Value, key: &str) -> Result<T, String> {
     let val = get_arg(args, key)
         .cloned()
-        .ok_or_else(|| format!("Paramètre manquant : {key}"))?;
-    serde_json::from_value(val).map_err(|e| format!("Paramètre invalide ({key}): {e}"))
+        .ok_or_else(|| format!("Missing parameter: {key}"))?;
+    serde_json::from_value(val).map_err(|e| format!("Invalid parameter ({key}): {e}"))
 }
 
 fn to_val<T: Serialize>(v: T) -> Result<Value, String> {
@@ -645,23 +648,57 @@ async fn dispatch_command(
                     channels: vec![],
                     categories: vec![],
                     videos: vec![],
+                    tag_streams: vec![],
+                    tag_cursor: None,
+                    tag_has_next: false,
                 });
             }
             let twitch = state.twitch.read().clone();
-            let (t1, t2, t3, t4) = (twitch.clone(), twitch.clone(), twitch.clone(), twitch);
-            let (q1, q2, q3, q4) = (q.clone(), q.clone(), q.clone(), q);
-            let (r_streams, r_channels, r_cats, r_vods) = tokio::join!(
+            let (t1, t2, t3, t4, t5) = (
+                twitch.clone(),
+                twitch.clone(),
+                twitch.clone(),
+                twitch.clone(),
+                twitch,
+            );
+            let (q1, q2, q3, q4, q5) = (q.clone(), q.clone(), q.clone(), q.clone(), q);
+            let (r_streams, r_channels, r_cats, r_vods, r_tags) = tokio::join!(
                 async move { t1.search_streams(&q1, 20).await.unwrap_or_default() },
                 async move { t2.search_channels(&q2, 24).await.unwrap_or_default() },
                 async move { t3.search_categories(&q3, 18).await.unwrap_or_default() },
                 async move { t4.search_videos(&q4, 18).await.unwrap_or_default() },
+                async move {
+                    t5.fetch_tag_streams_page(&q5, "VIEWER_COUNT", 24, None)
+                        .await
+                        .ok()
+                },
             );
+            let (tag_streams, tag_cursor, tag_has_next) = match r_tags {
+                Some(p) => (p.streams, p.cursor, p.has_next),
+                None => (vec![], None, false),
+            };
             to_val(SearchAllPayload {
                 live_streams: r_streams,
                 channels: r_channels,
                 categories: r_cats,
                 videos: r_vods,
+                tag_streams,
+                tag_cursor,
+                tag_has_next,
             })
+        }
+
+        "fetch_tag_streams_page" => {
+            let tag = req_str(&args, "tag")?;
+            let sort = opt_str(&args, "sort").unwrap_or_else(|| "VIEWER_COUNT".into());
+            let limit = opt_usize(&args, "limit").unwrap_or(24);
+            let after = opt_str(&args, "after");
+            let twitch = state.twitch.read().clone();
+            let res = twitch
+                .fetch_tag_streams_page(&tag, &sort, limit, after.as_deref())
+                .await
+                .map_err(|e| e.to_string())?;
+            to_val(res)
         }
 
         "fetch_channel_live_status" => {
@@ -905,7 +942,7 @@ async fn dispatch_command(
             let url = req_str(&args, "url")?;
             let trimmed = url.trim();
             if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
-                return Err("URL invalide (http/https uniquement)".into());
+                return Err("Invalid URL (http/https only)".into());
             }
             #[cfg(target_os = "windows")]
             {
@@ -915,14 +952,14 @@ async fn dispatch_command(
                     .args(["/C", "start", "", trimmed])
                     .creation_flags(CREATE_NO_WINDOW)
                     .spawn()
-                    .map_err(|e| format!("Impossible d'ouvrir le navigateur: {e}"))?;
+                    .map_err(|e| format!("Unable to open browser: {e}"))?;
             }
             #[cfg(not(target_os = "windows"))]
             {
                 std::process::Command::new("xdg-open")
                     .arg(trimmed)
                     .spawn()
-                    .map_err(|e| format!("Impossible d'ouvrir le navigateur: {e}"))?;
+                    .map_err(|e| format!("Unable to open browser: {e}"))?;
             }
             Ok(Value::Null)
         }

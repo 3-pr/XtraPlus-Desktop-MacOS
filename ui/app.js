@@ -1287,6 +1287,12 @@ function syncDesktopPrefs() {
     compat_video_render_mode: compatMode,
     tray_open_label: t('tray_open'),
     tray_quit_label: t('tray_quit'),
+    ctx_cut_label: t('ctx_cut'),
+    ctx_copy_label: t('ctx_copy'),
+    ctx_paste_label: t('ctx_paste'),
+    ctx_select_all_label: t('ctx_select_all'),
+    login_window_title: t('win_twitch_login'),
+    code_window_title: t('win_twitch_code'),
   }).catch(() => {});
 }
 
@@ -2394,6 +2400,7 @@ const SENTINEL_TO_GRID = {
   followingClipsSentinel: 'followingClipsGrid',
   chProfVodsSentinel: 'chProfVodsGrid',
   channelVodsSentinel: 'channelVodsGrid',
+  searchTagSentinel: 'searchTagStreamsGrid',
 };
 
 function clearInlineGridSkeletons(gridId) {
@@ -2862,6 +2869,20 @@ function setupInfiniteScrollObservers() {
     );
     cpObs.observe(cpSent);
   }
+  const tagSent = $('searchTagSentinel');
+  if (mainRoot && tagSent && typeof IntersectionObserver !== 'undefined') {
+    const tagObs = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (entry.isIntersecting && typeof window._loadMoreSearchTagStreams === 'function') {
+            window._loadMoreSearchTagStreams();
+          }
+        }
+      },
+      { root: mainRoot, rootMargin: '260px' }
+    );
+    tagObs.observe(tagSent);
+  }
 }
 
 async function loadFollowedLive() {
@@ -3232,7 +3253,6 @@ function renderSidebarFollows() {
       const co = s.channel_id ? state.coStreamMap?.[String(s.channel_id)] : null;
       const coPartners = co?.partners || [];
       const coCount = coPartners.length;
-      const totalViewers = (s.viewer_count || 0) + (co?.partners_viewers || 0);
       const miniAv = coPartners[0]?.avatar_url || '';
       const hasPop = Boolean(state.openPopoutChannels?.has(low));
       let extraHtml = '';
@@ -3245,7 +3265,8 @@ function renderSidebarFollows() {
           extraHtml = `<div class="follow-extra follow-extra-streak">${Icons.flame(11)}<span>${escapeHtml(t('watch_streak_lbl'))} · ${co.watch_streak_count}</span></div>`;
         }
       }
-      const viewersTxt = fmtCompact(totalViewers);
+      // Match Twitch sidebar: show each channel's own real viewer count (combined breakdown stays on hover & watch bar!)
+      const viewersTxt = fmtCompact(s.viewer_count || 0);
       const metaSig = `${s.channel_name}|${fav ? 1 : 0}|${coCount}|${hasPop ? 1 : 0}|${miniAv}|${extraHtml}`;
 
       let btn = existingByKey.get(key);
@@ -6740,6 +6761,9 @@ function createSecondaryLiveHlsConfig() {
     progressive: useLiveLL,
     enableWorker: true,
     startFragPrefetch: true,
+    // Keep locked live quality on single transient Twitch CDN fragLoadError (prevents 1440p -> 160p -> stuck 1080p drops;
+    // genuine sustained slow connections still step down cleanly after 3 starvation stalls in 25s).
+    preserveManualLevelOnError: true,
     capLevelToPlayerSize: false,
     testBandwidth: false,
     abrEwmaDefaultEstimate: 20_000_000,
@@ -7761,6 +7785,9 @@ function startHlsPlayback(playlistUrl, isVod) {
     progressive: useLiveLL,
     enableWorker: true,
     startFragPrefetch: true,
+    // Keep locked live quality on single transient Twitch CDN fragLoadError (prevents 1440p -> 160p -> stuck 1080p drops;
+    // genuine sustained slow connections still step down cleanly after 3 starvation stalls in 25s).
+    preserveManualLevelOnError: true,
     // Exact XtraPlus Android unmetered 20 Mbps initial estimate + disable low-res bandwidth probe:
     // starts straight at 1080p60/1440p60 with ZERO 480p dip or mid-preroll quality switch!
     capLevelToPlayerSize: false,
@@ -9230,7 +9257,7 @@ function searchByStreamTag(tag) {
   const clean = String(tag || '').trim();
   if (!clean) return;
   if (typeof window._triggerFullSearch === 'function') {
-    window._triggerFullSearch(clean);
+    window._triggerFullSearch(clean, { initialTab: 'tags', isTag: true });
   }
 }
 
@@ -12303,17 +12330,23 @@ function showActiveRaidBanner(raid, autoGo = false) {
       return;
     }
     el.classList.remove('hidden');
+    const raidName = r.target_display_name || r.target_login;
+    const viewersPrefix = r.viewer_count ? `${escapeHtml(t('unit_viewers', { n: fmtCompact(r.viewer_count) }))} · ` : '';
+    const switchHtml = escapeHtml(t('raid_banner_switching', { sec: '__SEC__' })).replace(
+      '__SEC__',
+      `<strong>${r.remaining}</strong>`
+    );
     el.innerHTML = `
       <div class="chat-raid-top">
         ${r.target_avatar_url ? `<img class="chat-raid-avatar" src="${escapeHtml(r.target_avatar_url)}" alt="" />` : ''}
         <div class="chat-raid-txt">
-          <strong>Raid vers ${escapeHtml(r.target_display_name || r.target_login)}</strong>
-          <div>${r.viewer_count ? `${fmtCompact(r.viewer_count)} spectateurs · ` : ''}Bascule dans <strong>${r.remaining}s</strong></div>
+          <strong>${escapeHtml(t('raid_banner_to', { name: raidName }))}</strong>
+          <div>${viewersPrefix}${switchHtml}</div>
         </div>
       </div>
       <div class="chat-raid-actions">
-        <button type="button" id="btnRaidJoinNow" class="btn primary small">Rejoindre maintenant</button>
-        <button type="button" id="btnRaidCancel" class="btn secondary small">Rester ici</button>
+        <button type="button" id="btnRaidJoinNow" class="btn primary small">${escapeHtml(t('raid_banner_join'))}</button>
+        <button type="button" id="btnRaidCancel" class="btn secondary small">${escapeHtml(t('raid_banner_stay'))}</button>
       </div>`;
     $('btnRaidJoinNow').onclick = () => {
       const target = state.activeRaid;
@@ -13364,7 +13397,7 @@ function openChatThreadDrawer(rootId) {
   }
   drawer.innerHTML = `
     <div class="chat-thread-head">
-      <span>Fil de discussion (${thread.length})</span>
+      <span>${escapeHtml(t('chat_thread_title', { n: thread.length }))}</span>
       <button type="button" id="btnCloseThreadDrawer" class="icon-btn small">${Icons.x(14)}</button>
     </div>
     <div class="chat-thread-list">
@@ -13688,7 +13721,7 @@ function renderHypeTrainBar() {
         <span class="chat-hype-lvl">${escapeHtml(t('level_short', { n: ht.level }))}</span>
       </span>
       <span class="chat-hype-meta">
-        ${isEnded ? `<span class="chat-hype-done-pill">Mission accomplie</span>` : `<span class="chat-hype-cd">${remTxt}</span>`}
+        ${isEnded ? `<span class="chat-hype-done-pill">${escapeHtml(t('hype_mission_complete'))}</span>` : `<span class="chat-hype-cd">${remTxt}</span>`}
         ${isEnded ? '' : `<button type="button" id="btnToggleHypeCollapse" class="icon-btn small" title="${escapeHtml(state.hypeCollapsed ? t('show_lbl') : t('collapse_lbl'))}">${state.hypeCollapsed ? Icons.chevronDown(13) : Icons.chevronUp(13)}</button>`}
         <button type="button" id="btnDismissHype" class="icon-btn small" title="${escapeHtml(t('chat_hide_train'))}">${Icons.x(12)}</button>
       </span>
@@ -13697,7 +13730,7 @@ function renderHypeTrainBar() {
       <div class="chat-hype-progress-row">
         ${
           isEnded
-            ? `<span>Niveau ${ht.level} atteint !</span><span>100%</span>`
+            ? `<span>${escapeHtml(t('hype_level_reached', { n: ht.level }))}</span><span>100%</span>`
             : `<span>${escapeHtml(t('chat_train_progress', { pct, lvl: ht.level + 1 }))}</span><span>${Number(prog).toLocaleString()} / ${Number(goal).toLocaleString()}</span>`
         }
       </div>
@@ -14350,6 +14383,27 @@ function renderChannelPointsPopover() {
 
   const tab = state.cpTab || 'all';
   const chName = state.activeStream?.channel_name || state.chatChannelLogin || '';
+  const localizeCpReward = (r) => {
+    if (!r?.is_automatic) return { title: r?.title || '', prompt: r?.prompt || '' };
+    switch (r.reward_type || r.id) {
+      case 'SINGLE_MESSAGE_BYPASS_SUB_MODE':
+        return { title: t('cp_auto_bypass_title'), prompt: t('cp_auto_bypass_desc') };
+      case 'SEND_HIGHLIGHTED_MESSAGE':
+        return { title: t('cp_auto_highlight_title'), prompt: t('cp_auto_highlight_desc') };
+      case 'RANDOM_SUB_EMOTE_UNLOCK':
+        return { title: t('cp_auto_rand_emote_title'), prompt: t('cp_auto_rand_emote_desc') };
+      case 'CHOSEN_SUB_EMOTE_UNLOCK':
+        return { title: t('cp_auto_choose_emote_title'), prompt: t('cp_auto_choose_emote_desc') };
+      case 'CHOSEN_MODIFIED_SUB_EMOTE_UNLOCK':
+        return { title: t('cp_auto_mod_emote_title'), prompt: t('cp_auto_mod_emote_desc') };
+      default:
+        return { title: r.title || '', prompt: r.prompt || '' };
+    }
+  };
+  const pointsDisplayName =
+    !st.points_name || st.points_name === 'Channel Points' || st.points_name === 'Points de chaîne'
+      ? t('cp_default_name')
+      : st.points_name;
   const allRewards = st.rewards || [];
   const customRewards = allRewards.filter((r) => !r.is_automatic);
   const autoRewards = allRewards.filter((r) => r.is_automatic);
@@ -14358,16 +14412,18 @@ function renderChannelPointsPopover() {
 
   const renderRewardCard = (r) => {
     const idx = allRewards.indexOf(r);
+    const loc = localizeCpReward(r);
     const disabled = state.cpRedeeming || r.is_paused || !r.is_in_stock || bal === null || bal < r.cost;
-    return `<button type="button" class="cp-reward-card" data-ridx="${idx}" ${disabled ? 'disabled' : ''} title="${escapeHtml(r.prompt || r.title)}">
+    return `<button type="button" class="cp-reward-card" data-ridx="${idx}" ${disabled ? 'disabled' : ''} title="${escapeHtml(loc.prompt || loc.title)}">
       <div class="cp-reward-tile" style="background:${escapeHtml(r.background_color || '#9146ff')}">
         ${r.image_url ? `<img src="${escapeHtml(r.image_url)}" loading="lazy" alt="" />` : Icons.channelPoints(26)}
         <span class="cp-reward-cost">${smallPtsIcon}<span>${fmtCompact(r.cost)}</span></span>
       </div>
-      <div class="cp-reward-name">${escapeHtml(r.title)}</div>
+      <div class="cp-reward-name">${escapeHtml(loc.title)}</div>
     </button>`;
   };
 
+  const pendingLoc = pending ? localizeCpReward(pending) : null;
   const pendingPlaceholder =
     pendingType === 'SEND_HIGHLIGHTED_MESSAGE'
       ? t('cp_highlight_ph')
@@ -14391,12 +14447,12 @@ function renderChannelPointsPopover() {
       <button type="button" class="cp-tab ${tab === 'auto' ? 'active' : ''}" data-cptab="auto">${escapeHtml(t('cp_tab_auto', { n: autoRewards.length }))}</button>
     </div>
     <div class="cp-store-scroll">
-      <div class="cp-section-lbl">${escapeHtml(t('cp_section_lbl', { ch: chName, pts: st.points_name }))}</div>
+      <div class="cp-section-lbl">${escapeHtml(t('cp_section_lbl', { ch: chName, pts: pointsDisplayName }))}</div>
       ${
         st.watch_streak_count > 0
           ? `<div class="cp-streak-card">
               <div class="cp-streak-title">${Icons.flame(13)}<span>${escapeHtml(t('cp_streak_title', { n: st.watch_streak_count }))}</span></div>
-              <div class="cp-streak-sub">${escapeHtml(t('cp_streak_sub', { pts: st.points_name }))}</div>
+              <div class="cp-streak-sub">${escapeHtml(t('cp_streak_sub', { pts: pointsDisplayName }))}</div>
             </div>`
           : ''
       }
@@ -14409,8 +14465,8 @@ function renderChannelPointsPopover() {
     ${
       pending
         ? `<form id="cpRedeemInputForm" class="cp-input-box">
-            <div style="font-size:12px;font-weight:650">${escapeHtml(pending.title)} (${fmtCompact(pending.cost)} pts)</div>
-            ${pending.prompt ? `<div style="font-size:11px;color:var(--muted)">${escapeHtml(pending.prompt)}</div>` : ''}
+            <div style="font-size:12px;font-weight:650">${escapeHtml(pendingLoc?.title || pending.title)} (${fmtCompact(pending.cost)} pts)</div>
+            ${(pendingLoc?.prompt || pending.prompt) ? `<div style="font-size:11px;color:var(--muted)">${escapeHtml(pendingLoc?.prompt || pending.prompt)}</div>` : ''}
             ${showSubModeHint ? `<div class="cp-warn-note">${escapeHtml(t('cp_not_sub_mode'))}</div>` : ''}
             <input id="cpRedeemTextInput" type="text" maxlength="500" placeholder="${escapeHtml(pendingPlaceholder)}" required />
             <div style="display:flex;justify-content:flex-end;gap:6px">
@@ -14830,7 +14886,7 @@ function renderDropsPopoverInto(pop) {
           : (d.campaign_name || 'Twitch')
       );
       metaRight = d.details_url
-        ? `<button type="button" class="btn secondary small btn-link-drop" data-url="${escapeHtml(d.details_url)}" style="height:22px;padding:0 8px;font-size:10.5px">Campagne ${Icons.externalLink(10)}</button>`
+        ? `<button type="button" class="btn secondary small btn-link-drop" data-url="${escapeHtml(d.details_url)}" style="height:22px;padding:0 8px;font-size:10.5px">${escapeHtml(t('drops_campaign_btn'))} ${Icons.externalLink(10)}</button>`
         : '';
     } else {
       metaLeft = escapeHtml(t('drops_progress'));
@@ -16409,60 +16465,43 @@ function formatChatBadgeTooltip(setId, ver, assetTitle, subMonths) {
   const months = Number(subMonths);
 
   if (setId === 'subscriber' || setId === 'founder') {
-    if (isFr) {
-      let tierFr = '';
-      if (setId === 'founder') {
-        tierFr = 'badge Fondateur';
-      } else {
-        const yMatch = rawTitle.match(/^(\d+)-Year\s+Subscriber/i);
-        const mMatch = rawTitle.match(/^(\d+)-Month\s+Subscriber/i);
-        if (yMatch) {
-          const y = Number(yMatch[1]);
-          tierFr = `badge ${y} ${y > 1 ? 'ans' : 'an'}`;
-        } else if (mMatch) {
-          tierFr = `badge ${Number(mMatch[1])} mois`;
-        } else if (/^Subscriber$/i.test(rawTitle)) {
-          tierFr = 'badge abonné';
-        } else if (rawTitle) {
-          tierFr = rawTitle;
-        }
-      }
-      if (Number.isFinite(months) && months > 0) {
-        return `Abonné(e) depuis ${months} mois${tierFr ? ` (${tierFr})` : ''}`;
-      }
-      return tierFr ? `Abonné(e) (${tierFr})` : 'Abonné(e)';
+    const baseSub = Number.isFinite(months) && months > 0
+      ? t('badge_sub_months', { n: months })
+      : t('badge_sub_one');
+    if (setId === 'founder') {
+      return Number.isFinite(months) && months > 0
+        ? `${baseSub} (${t('badge_founder')})`
+        : t('badge_founder');
     }
     if (Number.isFinite(months) && months > 0) {
-      return `Subscribed for ${months} ${months === 1 ? 'month' : 'months'}${rawTitle ? ` (${rawTitle})` : ''}`;
+      return rawTitle && !/^Subscriber$/i.test(rawTitle) ? `${baseSub} (${rawTitle})` : baseSub;
     }
-    return rawTitle || (setId === 'founder' ? 'Founder' : 'Subscriber');
+    return rawTitle && !/^Subscriber$/i.test(rawTitle) ? rawTitle : t('badge_sub_one');
   }
 
-  if (isFr) {
-    const frMap = {
-      broadcaster: 'Diffuseur',
-      moderator: 'Modérateur',
-      vip: 'VIP',
-      partner: 'Vérifié',
-      artist: 'Artiste',
-      'artist-badge': 'Artiste',
-      'sub-gifter': "Donateur d'abonnements",
-      'sub-gift-leader': "Meilleur donateur d'abonnements",
-      'bits-leader': 'Meilleur donateur de Bits',
-      'hype-train': 'Train de la Hype',
-      predictions: 'Prédictions',
-      staff: 'Personnel Twitch',
-      admin: 'Admin Twitch',
-      global_mod: 'Modérateur global',
-    };
-    if (frMap[setId] && (!rawTitle || rawTitle.toLowerCase() === setId || /^(broadcaster|moderator|verified|artist|sub gifter)$/i.test(rawTitle))) {
-      return frMap[setId];
-    }
-    const giftMatch = rawTitle.match(/^(\d+)\s+Gift\s+Subs?$/i);
-    if (giftMatch) return `${giftMatch[1]} abonnements offerts`;
-    const cheerMatch = rawTitle.match(/^cheer\s+(\d+)$/i);
-    if (cheerMatch) return `Bits (${fmtLocaleNumber(cheerMatch[1])})`;
+  const badgeKeyMap = {
+    broadcaster: 'badge_broadcaster',
+    moderator: 'badge_moderator',
+    vip: null,
+    partner: 'badge_partner',
+    artist: 'badge_artist',
+    'artist-badge': 'badge_artist',
+    'sub-gifter': 'badge_sub_gifter',
+    'sub-gift-leader': 'badge_sub_gift_leader',
+    'bits-leader': 'badge_bits_leader',
+    'hype-train': 'badge_hype_train',
+    predictions: 'badge_predictions',
+    staff: 'badge_staff',
+    admin: 'badge_admin',
+    global_mod: 'badge_global_mod',
+  };
+  if (badgeKeyMap[setId] && (!rawTitle || rawTitle.toLowerCase() === setId || /^(broadcaster|moderator|verified|artist|sub gifter|hype train|predictions|staff|admin|global moderator)$/i.test(rawTitle))) {
+    return t(badgeKeyMap[setId]);
   }
+  const giftMatch = rawTitle.match(/^(\d+)\s+Gift\s+Subs?$/i);
+  if (giftMatch) return t('badge_gift_subs_n', { n: fmtLocaleNumber(giftMatch[1]) });
+  const cheerMatch = rawTitle.match(/^cheer\s+(\d+)$/i);
+  if (cheerMatch) return `Bits (${fmtLocaleNumber(cheerMatch[1])})`;
   return rawTitle;
 }
 
@@ -19127,7 +19166,7 @@ function renderSettingsPane() {
                 const dispName = p.name || extractProxyHostKey(p.url_template);
                 const region = p.region || (p.builtin ? t('proxy_builtin') : t('proxy_custom'));
                 return `<div class="proxy-item-row ${p.enabled ? '' : 'disabled'}" data-hls-idx="${i}">
-                  <span class="proxy-drag-handle" title="Drag to reorder">⋮⋮</span>
+                  <span class="proxy-drag-handle" title="${escapeHtml(t('proxy_drag_tip'))}">⋮⋮</span>
                   <span class="proxy-rank">#${i + 1}</span>
                   <span class="proxy-dot ${st.dot}" id="hlsDot-${i}" title="${escapeHtml(st.tip)}"></span>
                   <div class="proxy-info">
@@ -19193,7 +19232,7 @@ function renderSettingsPane() {
                 const st = renderProxyBadge(fullUrl);
                 const dispName = np.name || `${np.host}:${np.port}`;
                 return `<div class="proxy-item-row ${np.enabled ? '' : 'disabled'}" data-net-idx="${i}">
-                  <span class="proxy-drag-handle" title="Drag to reorder">⋮⋮</span>
+                  <span class="proxy-drag-handle" title="${escapeHtml(t('proxy_drag_tip'))}">⋮⋮</span>
                   <span class="proxy-rank">#${i + 1}</span>
                   <span class="proxy-dot ${st.dot}" id="netDot-${i}" title="${escapeHtml(st.tip)}"></span>
                   <div class="proxy-info">
@@ -21336,7 +21375,7 @@ async function renderAboutSettingsPane(pane) {
       ];
       if (s) {
         lines.push(
-          `Conso App : CPU ${s.cpu_pct.toFixed(1)}% · RAM ${fmtMbSize(s.ram_mb)} (Rust ${fmtMbSize(s.ram_rust_mb)} / Chromium ${fmtMbSize(s.ram_webview_mb)}) · GPU ${s.gpu_pct.toFixed(1)}% (Vidéo ${s.gpu_video_pct.toFixed(1)}% / 3D ${s.gpu_3d_pct.toFixed(1)}%) · ${s.process_count} proc.`
+          `${t('telem_app_usage')} : CPU ${s.cpu_pct.toFixed(1)}% · RAM ${fmtMbSize(s.ram_mb)} (Rust ${fmtMbSize(s.ram_rust_mb)} / Chromium ${fmtMbSize(s.ram_webview_mb)}) · GPU ${s.gpu_pct.toFixed(1)}% (${t('telem_video_lbl')} ${s.gpu_video_pct.toFixed(1)}% / 3D ${s.gpu_3d_pct.toFixed(1)}%) · ${s.process_count} proc.`
         );
       }
       try {
@@ -23918,11 +23957,21 @@ function bindEvents() {
     const chanList = d.channels || [];
     const catList = d.categories || [];
     const vodList = d.videos || [];
+    const tagList = d.tag_streams || [];
 
     $('scCountLive').textContent = liveList.length;
     $('scCountChannels').textContent = chanList.length;
     $('scCountCats').textContent = catList.length;
     $('scCountVods').textContent = vodList.length;
+    if ($('scCountTags')) {
+      $('scCountTags').textContent = state.searchTagHasNext ? `${tagList.length}+` : String(tagList.length);
+    }
+    if ($('searchPageSubtitle')) {
+      $('searchPageSubtitle').textContent =
+        tab === 'tags'
+          ? t('search_sub_tag', { tag: state.lastSearchQuery || '' })
+          : t('search_sub_all');
+    }
 
     container.innerHTML = '';
 
@@ -24054,10 +24103,23 @@ function bindEvents() {
       return true;
     };
 
+    const appendTagsSection = (list, limit = 0) => {
+      const items = limit > 0 ? list.slice(0, limit) : list;
+      if (!items.length) return false;
+      const sec = document.createElement('div');
+      sec.className = 'search-section';
+      const countLbl = state.searchTagHasNext ? `${list.length}+` : String(list.length);
+      sec.innerHTML = `<h2 class="section-heading">${escapeHtml(t('search_sec_tags', { tag: state.lastSearchQuery || '', n: countLbl }))}</h2><div id="${limit > 0 ? '' : 'searchTagStreamsGrid'}" class="stream-grid"></div>`;
+      renderStreamGrid(sec.querySelector('.stream-grid'), items);
+      container.appendChild(sec);
+      return true;
+    };
+
     let any = false;
     if (tab === 'all') {
       any = appendChannelsSection(chanList, 8) || any;
       any = appendLiveSection(liveList, 8) || any;
+      any = appendTagsSection(tagList, 8) || any;
       any = appendCatsSection(catList, 6) || any;
       any = appendVodsSection(vodList, 8) || any;
     } else if (tab === 'live') {
@@ -24068,12 +24130,82 @@ function bindEvents() {
       any = appendCatsSection(catList);
     } else if (tab === 'videos') {
       any = appendVodsSection(vodList);
+    } else if (tab === 'tags') {
+      any = appendTagsSection(tagList);
     }
 
+    updateScrollSentinel(
+      'searchTagSentinel',
+      tab === 'tags' && Boolean(state.searchTagHasNext),
+      Boolean(state.searchTagLoadingMore)
+    );
+
     if (!any) {
-      container.innerHTML = `<div style="color:var(--muted);padding:18px 0">${escapeHtml(t('search_empty_cat', { q: state.lastSearchQuery }))}</div>`;
+      const emptyMsg =
+        tab === 'tags'
+          ? t('search_tag_empty', { tag: state.lastSearchQuery || '' })
+          : t('search_empty_cat', { q: state.lastSearchQuery || '' });
+      container.innerHTML = `<div style="color:var(--muted);padding:18px 0">${escapeHtml(emptyMsg)}</div>`;
     }
   };
+
+  const loadMoreSearchTagStreams = async () => {
+    if (
+      state.view !== 'search' ||
+      state.searchTab !== 'tags' ||
+      !state.searchData ||
+      !state.lastSearchQuery ||
+      !state.searchTagHasNext ||
+      !state.searchTagCursor ||
+      state.searchTagLoadingMore
+    ) {
+      return;
+    }
+    const qSnapshot = state.lastSearchQuery;
+    state.searchTagLoadingMore = true;
+    updateScrollSentinel('searchTagSentinel', true, true);
+    try {
+      const page = await invoke('fetch_tag_streams_page', {
+        tag: qSnapshot,
+        sort: 'VIEWER_COUNT',
+        limit: 24,
+        after: state.searchTagCursor,
+      });
+      if (state.lastSearchQuery !== qSnapshot || !state.searchData) return;
+      const incoming = Array.isArray(page?.streams) ? page.streams : [];
+      const curList = state.searchData.tag_streams || [];
+      const seen = new Set(curList.map((s) => (s.channel_login || '').toLowerCase()));
+      const added = [];
+      for (const s of incoming) {
+        const k = (s.channel_login || '').toLowerCase();
+        if (!k || seen.has(k)) continue;
+        seen.add(k);
+        curList.push(s);
+        added.push(s);
+      }
+      state.searchData.tag_streams = curList;
+      state.searchTagCursor = page?.cursor || null;
+      state.searchTagHasNext = Boolean(page?.has_next) && Boolean(state.searchTagCursor) && added.length > 0;
+      if ($('scCountTags')) {
+        $('scCountTags').textContent = state.searchTagHasNext ? `${curList.length}+` : String(curList.length);
+      }
+      const grid = $('searchTagStreamsGrid');
+      if (grid && added.length) {
+        renderStreamGrid(grid, curList);
+        const heading = grid.previousElementSibling;
+        if (heading) {
+          const countLbl = state.searchTagHasNext ? `${curList.length}+` : String(curList.length);
+          heading.textContent = t('search_sec_tags', { tag: qSnapshot, n: countLbl });
+        }
+      }
+    } catch (_) {
+      state.searchTagHasNext = false;
+    } finally {
+      state.searchTagLoadingMore = false;
+      updateScrollSentinel('searchTagSentinel', state.searchTab === 'tags' && Boolean(state.searchTagHasNext), false);
+    }
+  };
+  window._loadMoreSearchTagStreams = loadMoreSearchTagStreams;
 
   $('searchTabs')?.querySelectorAll('.search-tab').forEach((b) => {
     b.onclick = () => {
@@ -24085,6 +24217,11 @@ function bindEvents() {
     $('searchInput').value = '';
     state.lastSearchQuery = '';
     state.searchData = null;
+    state.searchTagCursor = null;
+    state.searchTagHasNext = false;
+    state.searchTagLoadingMore = false;
+    updateScrollSentinel('searchTagSentinel', false, false);
+    closeSearchAc();
     navigate('home');
   });
 
@@ -24096,6 +24233,9 @@ function bindEvents() {
   const searchAcEl = $('searchAutocomplete');
 
   const closeSearchAc = () => {
+    clearTimeout(searchAcTimer);
+    searchAcTimer = null;
+    searchAcSeq++;
     searchAcEl?.classList.add('hidden');
     searchAcEntries = [];
     searchAcActiveIdx = -1;
@@ -24251,20 +24391,35 @@ function bindEvents() {
     });
   };
 
-  const triggerFullSearch = async (q) => {
+  const triggerFullSearch = async (q, opts = {}) => {
+    const initialTab = opts?.initialTab || 'all';
     recordSearchHistory({ type: 'search', query: q });
     closeSearchAc();
     $('searchInput').value = q;
+    $('searchInput')?.blur();
     state.lastSearchQuery = q;
-    state.searchTab = 'all';
+    state.searchTab = initialTab;
+    state.searchTagCursor = null;
+    state.searchTagHasNext = false;
+    state.searchTagLoadingMore = false;
+    updateScrollSentinel('searchTagSentinel', false, false);
     navigate('search');
     $('searchPageTitle').textContent = t('search_results_for', { q });
-    $('searchPageSubtitle').textContent = t('search_sub_all');
+    $('searchPageSubtitle').textContent =
+      initialTab === 'tags' ? t('search_sub_tag', { tag: q }) : t('search_sub_all');
     $('searchResultsContainer').innerHTML = `<div style="color:var(--muted);padding:12px 0">${escapeHtml(t('search_loading'))}</div>`;
+    $('searchTabs')?.querySelectorAll('.search-tab').forEach((b) => {
+      b.classList.toggle('active', b.dataset.stab === initialTab);
+    });
     try {
-      state.searchData = await invoke('search_all', { query: q });
+      const data = await invoke('search_all', { query: q });
+      if (state.lastSearchQuery !== q) return;
+      state.searchData = data;
+      state.searchTagCursor = data?.tag_cursor || null;
+      state.searchTagHasNext = Boolean(data?.tag_has_next) && Boolean(state.searchTagCursor);
       renderSearchResults();
     } catch (err) {
+      if (state.lastSearchQuery !== q) return;
       $('searchResultsContainer').innerHTML = `<div style="color:var(--danger)">${escapeHtml(t('search_err', { err: String(err) }))}</div>`;
     }
   };
@@ -24335,6 +24490,7 @@ function bindEvents() {
     if (!entry) return;
     recordSearchHistory(entry);
     closeSearchAc();
+    $('searchInput')?.blur();
     if (entry.type === 'channel') {
       if (state.activeStream) {
         openChannelProfile({ login: entry.login, display_name: entry.name, avatar_url: entry.avatar || '' });
@@ -24422,6 +24578,7 @@ function bindEvents() {
     e.preventDefault();
     const q = $('searchInput').value.trim();
     closeSearchAc();
+    $('searchInput')?.blur();
     if (!q) return;
     if (q.includes('twitch.tv/')) {
       const mVod = q.match(/twitch\.tv\/videos\/(\d+)/i);
