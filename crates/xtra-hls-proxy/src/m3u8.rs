@@ -1431,6 +1431,110 @@ pub fn classic_swap_playlist_has_ad(
     saw_any_segment && last_segment_is_ad
 }
 
+/// Exact Rust port of XtraPlus Android `ExoPlayerService.pickClassicSwapVariantUrl`:
+/// Picks the best playable landscape video variant (ignoring portrait and `audio_only` renditions),
+/// respecting `max_height` when a manual cap is provided (falling back to the lowest available
+/// variant if all variants exceed `max_height`), or returning a synthetic variant pointing directly
+/// to `master_url` if `master_text` is already a playable media playlist.
+pub fn pick_classic_swap_variant(
+    master_url: &str,
+    master_text: &str,
+    max_height: Option<u32>,
+) -> Option<(String, MasterVariant)> {
+    if !master_text.contains("#EXT-X-STREAM-INF:") {
+        if master_text.contains("#EXTINF:") {
+            let direct = MasterVariant {
+                url: master_url.to_string(),
+                width: 0,
+                height: 0,
+                bandwidth: 0,
+                frame_rate: 0.0,
+                codecs: String::new(),
+            };
+            return Some((master_text.to_string(), direct));
+        }
+        return None;
+    }
+
+    let (filtered, variants) = filter_master_portrait_and_variants(master_url, master_text);
+    let mut video_variants: Vec<&MasterVariant> =
+        variants.iter().filter(|v| v.height > 0).collect();
+    if video_variants.is_empty() {
+        video_variants = variants
+            .iter()
+            .filter(|v| !v.video_codec_family().is_empty())
+            .collect();
+    }
+    if video_variants.is_empty() {
+        return None;
+    }
+
+    let cmp_best = |a: &&MasterVariant, b: &&MasterVariant| {
+        a.height
+            .cmp(&b.height)
+            .then_with(|| {
+                ((a.frame_rate * 10.0).round() as u32)
+                    .cmp(&((b.frame_rate * 10.0).round() as u32))
+            })
+            .then_with(|| a.bandwidth.cmp(&b.bandwidth))
+    };
+
+    let chosen = match max_height.filter(|&h| h > 0) {
+        Some(cap) => {
+            let capped: Vec<&MasterVariant> =
+                video_variants.iter().copied().filter(|v| v.height <= cap).collect();
+            if !capped.is_empty() {
+                capped.into_iter().max_by(cmp_best)
+            } else {
+                video_variants.into_iter().min_by(|a, b| {
+                    a.height
+                        .cmp(&b.height)
+                        .then_with(|| {
+                            ((b.frame_rate * 10.0).round() as u32)
+                                .cmp(&((a.frame_rate * 10.0).round() as u32))
+                        })
+                        .then_with(|| b.bandwidth.cmp(&a.bandwidth))
+                })
+            }
+        }
+        None => video_variants.into_iter().max_by(cmp_best),
+    }?;
+
+    Some((filtered, chosen.clone()))
+}
+
+/// Exact Rust port of XtraPlus Android `ExoPlayerService.isBackupMediaPlaylistClean`:
+/// Verifies in the background that a candidate media playlist contains playable live segments
+/// and zero ad segments (including stitched ads, brand titles, ad date-range windows, prefetch ads,
+/// and open-ended/unbounded ad `EXT-X-DATERANGE` tags lacking `END-DATE` / `DURATION` / `PLANNED-DURATION`).
+pub fn is_backup_media_playlist_clean(media_url: &str, media_text: &str) -> bool {
+    if media_text.trim().is_empty() {
+        return false;
+    }
+    let parsed = parse_media_playlist(media_url, media_text);
+    if parsed.verdict != PlaylistVerdict::Clean
+        || parsed.prefetch_ad_count > 0
+        || parsed.segments.is_empty()
+    {
+        return false;
+    }
+    let has_unbounded_ad_range = media_text.lines().any(|raw| {
+        let t = raw.trim();
+        if !t.starts_with("#EXT-X-DATERANGE:") {
+            return false;
+        }
+        let lower = t.to_ascii_lowercase();
+        let is_ad = lower.contains("stitched-ad")
+            || lower.contains("twitch-stitched-ad")
+            || lower.contains("x-tv-twitch-ad-");
+        let has_bound = lower.contains("end-date=")
+            || lower.contains("duration=")
+            || lower.contains("planned-duration=");
+        is_ad && !has_bound
+    });
+    !has_unbounded_ad_range
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1604,5 +1708,63 @@ https://cdn.ttvnw.net/v1/segment/CvgC_PREFETCH_102.mp4\n";
         let partial_pl = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-PROGRAM-DATE-TIME:2026-12-10T17:32:00.000Z\n#EXTINF:2.000,Amazon|9999\nhttps://edge.hls.ttvnw.net/v1/segment/ad.ts\n#EXTINF:2.000,live\nhttps://edge.hls.ttvnw.net/v1/segment/live.ts\n";
         assert!(classic_swap_playlist_has_ad("https://edge.hls.ttvnw.net/p.m3u8", partial_pl, true));
         assert!(!classic_swap_playlist_has_ad("https://edge.hls.ttvnw.net/p.m3u8", partial_pl, false));
+    }
+
+    #[test]
+    fn pick_classic_swap_variant_respects_cap_and_ignores_portrait_and_audio_only() {
+        let master_url = "https://usher.ttvnw.net/api/v2/channel/hls/test.m3u8";
+        let master_text = "\
+#EXTM3U
+#EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID=\"audio_only\",NAME=\"audio_only\"
+#EXT-X-STREAM-INF:BANDWIDTH=128000,CODECS=\"mp4a.40.2\",VIDEO=\"audio_only\"
+https://edge.ttvnw.net/audio_only.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=4500000,RESOLUTION=1080x1920,CODECS=\"avc1.64002A,mp4a.40.2\",FRAME-RATE=60.000
+https://edge.ttvnw.net/portrait_1080x1920.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=3200000,RESOLUTION=1280x720,CODECS=\"avc1.4D401F,mp4a.40.2\",FRAME-RATE=60.000
+https://edge.ttvnw.net/720p60.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=6500000,RESOLUTION=1920x1080,CODECS=\"avc1.64002A,mp4a.40.2\",FRAME-RATE=60.000
+https://edge.ttvnw.net/1080p60.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=9200000,RESOLUTION=2560x1440,CODECS=\"hvc1.1.6.L123.B0,mp4a.40.2\",FRAME-RATE=60.000
+https://edge.ttvnw.net/1440p60_hevc.m3u8
+";
+        assert_eq!(
+            pick_classic_swap_variant(master_url, master_text, None).unwrap().1.url,
+            "https://edge.ttvnw.net/1440p60_hevc.m3u8"
+        );
+        assert_eq!(
+            pick_classic_swap_variant(master_url, master_text, Some(720)).unwrap().1.url,
+            "https://edge.ttvnw.net/720p60.m3u8"
+        );
+        assert_eq!(
+            pick_classic_swap_variant(master_url, master_text, Some(480)).unwrap().1.url,
+            "https://edge.ttvnw.net/720p60.m3u8"
+        );
+    }
+
+    #[test]
+    fn is_backup_media_playlist_clean_rejects_ads_prefetch_unbounded_daterange_and_empty() {
+        let url = "https://video-weaver.cdg02.hls.ttvnw.net/v1/playlist/test.m3u8";
+        let clean = "\
+#EXTM3U
+#EXT-X-VERSION:3
+#EXT-X-TARGETDURATION:2
+#EXT-X-MEDIA-SEQUENCE:100
+#EXT-X-PROGRAM-DATE-TIME:2026-12-11T18:00:00.000Z
+#EXTINF:2.000,live
+https://video-edge-abc.cdg02.abs.hls.ttvnw.net/v1/segment/seg1.ts
+#EXT-X-TWITCH-PREFETCH:https://video-edge-abc.cdg02.abs.hls.ttvnw.net/v1/segment/seg3.ts
+";
+        assert!(is_backup_media_playlist_clean(url, clean));
+
+        let with_stitched = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.000,Amazon\nhttps://video-edge-abc.cdg02.abs.hls.ttvnw.net/v1/segment/stitched/ad1.ts\n";
+        assert!(!is_backup_media_playlist_clean(url, with_stitched));
+
+        let with_prefetch_ad = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-PROGRAM-DATE-TIME:2026-12-11T18:00:00.000Z\n#EXTINF:2.000,live\nhttps://video-edge-abc.cdg02.abs.hls.ttvnw.net/v1/segment/seg1.ts\n#EXT-X-TWITCH-PREFETCH:https://video-edge-abc.cdg02.abs.hls.ttvnw.net/stitched/ad_next.ts\n";
+        assert!(!is_backup_media_playlist_clean(url, with_prefetch_ad));
+
+        let with_open_daterange = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-DATERANGE:ID=\"stitched-ad-99\",CLASS=\"twitch-stitched-ad\",START-DATE=\"2026-12-11T18:00:00.000Z\"\n#EXTINF:2.000,live\nhttps://video-edge-abc.cdg02.abs.hls.ttvnw.net/v1/segment/seg1.ts\n";
+        assert!(!is_backup_media_playlist_clean(url, with_open_daterange));
+
+        assert!(!is_backup_media_playlist_clean(url, "#EXTM3U\n#EXT-X-TARGETDURATION:2"));
     }
 }

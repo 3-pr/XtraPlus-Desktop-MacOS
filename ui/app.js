@@ -115,6 +115,8 @@ const state = {
   swapBackupGen: 0,
   swapBackupWatchdog: null,
   swapBackupRetryAfter: 0,
+  swapBackupCandidateKey: '',
+  swapBackupConsecutive503: 0,
   adBadgeState: null,
   liveVodActive: false,
   liveVodManualRewind: false,
@@ -184,6 +186,7 @@ const state = {
   thirdPartyEmotes: {},
   chatBadges: {},             // "set_id/version" -> { image_url, title }
   chatBadgesLoaded: false,
+  chatCheermotes: {},         // prefixLower -> { prefix, scope, tiers: [{ min_bits, color, image_url, hd_url }] }
   chatRoomState: { followers_only: -1, slow: 0, subs_only: false, emote_only: false, r9k: false },
   chatUserState: { is_subscriber: false, is_mod: false, is_vip: false, is_broadcaster: false },
   lastLocalEcho: null,
@@ -5410,16 +5413,21 @@ function applyAudioSettings() {
   }
 }
 
-async function startSwapBackupPlayer(startIdx = 0) {
+async function startSwapBackupPlayer(opts = {}) {
   if (!state.activeStream || state.isVod || state.isInLiveDvrPlayback || state.msActive) return;
   if (state.swapBackupActive || state.swapBackupStarting) return;
-  if (startIdx === 0 && Date.now() < state.swapBackupRetryAfter) return;
+  const failedKey = typeof opts === 'object' && opts ? String(opts.failedKey || '') : '';
+  const failedCode = typeof opts === 'object' && opts ? Number(opts.failedCode || 0) : 0;
+  const attempt = typeof opts === 'object' && opts ? Math.max(0, Number(opts.attempt) || 0) : Math.max(0, Number(opts) || 0);
+  const isFreshStart = !failedKey && attempt === 0;
+  if (isFreshStart && Date.now() < state.swapBackupRetryAfter) return;
 
   const gen = ++state.swapBackupGen;
   state.swapBackupStarting = true;
   state.swapHidingAd = true;
   state.swapReturning = false;
-  state.swapBackupCandidateIdx = Math.max(0, Number(startIdx) || 0);
+  state.swapBackupCandidateIdx = attempt;
+  state.swapBackupCandidateKey = '';
 
   const mainVideo = $('mainVideo');
   const backup = $('backupVideo');
@@ -5439,12 +5447,25 @@ async function startSwapBackupPlayer(startIdx = 0) {
   }
   const channel = state.activeStream.channel_login;
   const t0 = performance.now();
-  diagLog('SWAP', `[${channel}] Démarrage lecteur de secours #backupVideo (gen=${gen} · startIdx=${state.swapBackupCandidateIdx})`);
+  diagLog('SWAP', `[${channel}] Démarrage lecteur de secours #backupVideo (gen=${gen} · attempt=${attempt}${failedKey ? ` · skip=${failedKey}` : ''})`);
 
   try {
     const baseBackupUrl = await invoke('resolve_swap_backup_url', { channel });
-    const backupUrl = state.swapBackupCandidateIdx > 0
-      ? `${baseBackupUrl}${baseBackupUrl.includes('?') ? '&' : '?'}idx=${state.swapBackupCandidateIdx}`
+    const params = [];
+    if (isFreshStart) params.push('reset=1');
+    if (failedKey) params.push(`failed=${encodeURIComponent(failedKey)}`);
+    if (failedKey && failedCode > 0) params.push(`code=${Math.round(failedCode)}`);
+    // Respect manual quality cap on main player (exact Android 1.4.22 `pickClassicSwapVariantUrl(maxHeight)` parity)
+    if (state.hls && !state.hls.autoLevelEnabled && state.hls.loadLevel >= 0) {
+      const capH = Number(state.hls.levels?.[state.hls.loadLevel]?.height || 0);
+      if (capH >= 160) params.push(`max_h=${Math.round(capH)}`);
+    }
+    try {
+      const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+      if (tz) params.push(`tz=${encodeURIComponent(tz)}`);
+    } catch (_) {}
+    const backupUrl = params.length
+      ? `${baseBackupUrl}${baseBackupUrl.includes('?') ? '&' : '?'}${params.join('&')}`
       : baseBackupUrl;
     if (gen !== state.swapBackupGen || !state.activeStream || state.activeStream.channel_login !== channel) {
       state.swapBackupStarting = false;
@@ -5459,9 +5480,10 @@ async function startSwapBackupPlayer(startIdx = 0) {
     }
 
     const lowLatency = getLiveLatencyTargets().lowLatency;
-    // Exact XtraPlus Android parity: disable hls.js automatic manifest/level retry loops so
-    // HTTP 503 (all candidates exhausted) NEVER double-spams Twitch 1s later, and HTTP 410
-    // (ad detected on active backup) immediately triggers `nextVideoSwap`!
+    // Exact XtraPlus Android 1.4.22 parity:
+    // - Lock secondary Swap backup player strictly to steady `1.0x` (`maxLiveSyncPlaybackRate: 1.0`)
+    // - Disable hls.js manifest/level retry loops so HTTP 503 (all candidates exhausted) never spams,
+    //   and HTTP 410 (ad detected on active backup) immediately triggers next candidate!
     const hls = new window.Hls({
       lowLatencyMode: lowLatency,
       enableWorker: true,
@@ -5471,12 +5493,12 @@ async function startSwapBackupPlayer(startIdx = 0) {
       maxMaxBufferLength: lowLatency ? 16 : 24,
       liveSyncDuration: lowLatency ? 3.0 : 8.0,
       liveMaxLatencyDuration: lowLatency ? 12.0 : 18.0,
-      maxLiveSyncPlaybackRate: 1.03,
+      maxLiveSyncPlaybackRate: 1.0,
       manifestLoadingMaxRetry: 0,
       manifestLoadPolicy: {
         default: {
-          maxTimeToFirstByteMs: 12_000,
-          maxLoadTimeMs: 15_000,
+          maxTimeToFirstByteMs: 24_000,
+          maxLoadTimeMs: 28_000,
           timeoutRetry: null,
           errorRetry: null,
         },
@@ -5500,16 +5522,18 @@ async function startSwapBackupPlayer(startIdx = 0) {
       clearTimeout(state.swapBackupWatchdog);
       state.swapBackupWatchdog = setTimeout(() => {
         if (gen === state.swapBackupGen && state.swapBackupStarting && !state.swapBackupActive) {
-          diagLog('SWAP', `[${channel}] Watchdog ${Math.round(ms / 1000)}s expiré (idx=${state.swapBackupCandidateIdx} · readyState=${backup.readyState}) -> candidat suivant`, 'WARN');
+          const curKey = state.swapBackupCandidateKey || '';
+          diagLog('SWAP', `[${channel}] Watchdog ${Math.round(ms / 1000)}s expiré (key=${curKey || '?'} · readyState=${backup.readyState}) -> candidat suivant`, 'WARN');
           try { hls.destroy(); } catch (_) {}
           if (state.swapBackupHls === hls) state.swapBackupHls = null;
           state.swapBackupStarting = false;
-          const nextIdx = (state.swapBackupCandidateIdx || 0) + 1;
-          if (nextIdx < 6) {
-            startSwapBackupPlayer(nextIdx);
+          const nextAttempt = attempt + 1;
+          if (curKey && nextAttempt < 24) {
+            startSwapBackupPlayer({ failedKey: curKey, failedCode: 0, attempt: nextAttempt });
           } else {
             state.swapBackupCandidateIdx = 0;
-            state.swapBackupRetryAfter = Date.now() + 4000;
+            state.swapBackupCandidateKey = '';
+            state.swapBackupRetryAfter = Date.now() + 5000;
             if (loader) $('videoLoaderText').textContent = t('ad_break_loading');
           }
         }
@@ -5517,9 +5541,9 @@ async function startSwapBackupPlayer(startIdx = 0) {
     };
 
     hls.on(window.Hls.Events.MANIFEST_LOADED, (_ev, data) => {
-      const hdrIdx = data?.networkDetails?.getResponseHeader?.('X-Xtra-Swap-Idx');
-      if (hdrIdx != null && hdrIdx !== '' && Number.isFinite(Number(hdrIdx))) {
-        state.swapBackupCandidateIdx = Number(hdrIdx);
+      const hdrKey = data?.networkDetails?.getResponseHeader?.('X-Xtra-Swap-Key');
+      if (hdrKey) {
+        state.swapBackupCandidateKey = String(hdrKey).trim();
       }
       // Once manifest is resolved, tighten playback-start watchdog to 8s
       if (state.swapBackupStarting && !state.swapBackupActive) {
@@ -5527,34 +5551,38 @@ async function startSwapBackupPlayer(startIdx = 0) {
       }
     });
 
-    // Give sequential candidate probing up to 16s so slow candidates are never killed mid-probe!
-    armWatchdog(16000);
+    // Give hybrid pair probing (+ 5s regional last-resort proxies) up to 26s so slow relays are never killed mid-probe!
+    armWatchdog(26000);
 
     const revealBackup = () => {
       if (gen !== state.swapBackupGen || state.swapBackupHls !== hls) return;
       if (backup.videoWidth === 0 && backup.readyState < 2) return;
       const wasActive = state.swapBackupActive;
       clearTimeout(state.swapBackupWatchdog);
+      backup.playbackRate = 1.0;
       state.swapBackupActive = true;
       state.swapBackupStarting = false;
       state.swapBackupRetryAfter = 0;
+      state.swapBackupConsecutive503 = 0;
       backup.classList.remove('hidden');
       if (loader) loader.classList.add('hidden');
       applyAudioSettings();
       if (!wasActive) {
-        diagLog('SWAP', `[${channel}] #backupVideo affiché (idx=${state.swapBackupCandidateIdx} · ${backup.videoWidth}x${backup.videoHeight} en ${Math.round(performance.now() - t0)}ms)`);
+        diagLog('SWAP', `[${channel}] #backupVideo affiché (key=${state.swapBackupCandidateKey || '?'} · ${backup.videoWidth}x${backup.videoHeight} en ${Math.round(performance.now() - t0)}ms)`);
       }
     };
 
     backup.onplaying = revealBackup;
     backup.onloadeddata = () => {
       if (gen !== state.swapBackupGen) return;
+      backup.playbackRate = 1.0;
       backup.play().catch(() => {});
       revealBackup();
     };
     backup.ontimeupdate = revealBackup;
     backup.oncanplay = () => {
       if (gen !== state.swapBackupGen) return;
+      backup.playbackRate = 1.0;
       backup.play().catch(() => {});
       revealBackup();
     };
@@ -5562,7 +5590,8 @@ async function startSwapBackupPlayer(startIdx = 0) {
     hls.on(window.Hls.Events.MANIFEST_PARSED, (_ev, data) => {
       if (gen !== state.swapBackupGen) return;
       const lvls = (data?.levels || hls.levels || []).map((l) => `${l.height || 0}p`).join(',');
-      diagLog('SWAP', `[${channel}] Backup manifest chargé (idx=${state.swapBackupCandidateIdx} · ${lvls}) en ${Math.round(performance.now() - t0)}ms`);
+      diagLog('SWAP', `[${channel}] Backup manifest chargé (key=${state.swapBackupCandidateKey || '?'} · ${lvls}) en ${Math.round(performance.now() - t0)}ms`);
+      backup.playbackRate = 1.0;
       applyAudioSettings();
       backup.play().catch((err) => diagLog('SWAP', `[${channel}] backup.play() erreur: ${err}`, 'WARN'));
     });
@@ -5583,28 +5612,31 @@ async function startSwapBackupPlayer(startIdx = 0) {
         state.swapBackupStarting = false;
         state.swapBackupActive = false;
         backup.classList.add('hidden');
-        if (code !== 503) {
-          // Exact XtraPlus Android `onPlayerError -> nextVideoSwap()`:
-          // on HTTP 410 (ad on backup) OR any playback/network error on the current candidate,
-          // advance immediately to `idx + 1` instead of resetting back to `idx = 0`!
-          const nextIdx = (state.swapBackupCandidateIdx || 0) + 1;
-          if (nextIdx < 6) {
+        const curKey = state.swapBackupCandidateKey || data?.networkDetails?.getResponseHeader?.('X-Xtra-Swap-Key') || '';
+        if (code !== 503 && curKey) {
+          // Exact XtraPlus Android 1.4.22 `onPlayerError / onTimelineChanged -> nextVideoSwap()`:
+          // mark the active candidate failed for this break (classifying proxy HTTP error) and probe remaining candidates immediately!
+          const nextAttempt = attempt + 1;
+          if (nextAttempt < 24) {
             diagLog(
               'SWAP',
-              `[${channel}] ${isAdOnBackup ? 'Pub sur backup actif' : `Échec candidat idx=${state.swapBackupCandidateIdx}`} -> passage immédiat au candidat suivant (idx=${nextIdx})`,
+              `[${channel}] ${isAdOnBackup ? 'Pub sur backup actif' : `Échec candidat ${curKey}`} -> sondage des candidats restants (tentative #${nextAttempt})`,
               'INFO'
             );
             if (loader) {
               $('videoLoaderText').textContent = t('ad_break_finding_clean');
               loader.classList.remove('hidden');
             }
-            startSwapBackupPlayer(nextIdx);
+            startSwapBackupPlayer({ failedKey: curKey, failedCode: code, attempt: nextAttempt });
             return;
           }
         }
-        // Exact XtraPlus ExoPlayerService scheduleVideoSwapRetry(): 4s cooldown before cycling from idx=0
+        // All candidates exhausted (HTTP 503): back off cleanly (5s -> 10s) while keeping ad hidden until break ends
         state.swapBackupCandidateIdx = 0;
-        state.swapBackupRetryAfter = Date.now() + 4000;
+        state.swapBackupCandidateKey = '';
+        state.swapBackupConsecutive503 = Math.min(4, (state.swapBackupConsecutive503 || 0) + 1);
+        const retryDelayMs = state.swapBackupConsecutive503 >= 2 ? 10_000 : 5_000;
+        state.swapBackupRetryAfter = Date.now() + retryDelayMs;
         if (loader) {
           $('videoLoaderText').textContent = t('ad_break_loading');
           loader.classList.remove('hidden');
@@ -5620,7 +5652,8 @@ async function startSwapBackupPlayer(startIdx = 0) {
       clearTimeout(state.swapBackupWatchdog);
       state.swapBackupStarting = false;
       state.swapBackupCandidateIdx = 0;
-      state.swapBackupRetryAfter = Date.now() + 4000;
+      state.swapBackupCandidateKey = '';
+      state.swapBackupRetryAfter = Date.now() + 5000;
     }
   }
 }
@@ -5639,6 +5672,8 @@ async function stopSwapBackupPlayer(smoothReturn = true) {
     state.swapReturning = false;
     state.swapBackupRetryAfter = 0;
     state.swapBackupCandidateIdx = 0;
+    state.swapBackupCandidateKey = '';
+    state.swapBackupConsecutive503 = 0;
     if (state.swapBackupHls) {
       try { state.swapBackupHls.destroy(); } catch (_) {}
       state.swapBackupHls = null;
@@ -8412,28 +8447,16 @@ function stopMainPlayer() {
 function getAdblockModeMeta() {
   return [
     {
-      key: 'SwapPlus',
-      short: 'Swap+',
-      title: t('ab_swapplus_title'),
-      tone: 'tone-accent',
-      icon: () => Icons.zap(15),
-      popBadge: { text: `${t('ab_badge_max1080')} · +1s`, cls: 'warn' },
-      badges: [
-        { text: t('ab_badge_rec'), cls: '' },
-        { text: t('ab_badge_max1080'), cls: 'warn' },
-        { text: '+1s', cls: '' },
-      ],
-      shortDesc: t('ab_pop_sub_swapplus'),
-      desc: t('ab_swapplus_desc'),
-    },
-    {
       key: 'Swap',
       short: 'Swap',
       title: t('ab_swap_title'),
       tone: 'tone-green',
       icon: () => Icons.swap(15),
       popBadge: { text: t('ab_badge_1440'), cls: 'green' },
-      badges: [{ text: t('ab_badge_1440'), cls: 'green' }],
+      badges: [
+        { text: t('ab_badge_rec'), cls: '' },
+        { text: t('ab_badge_1440'), cls: 'green' },
+      ],
       shortDesc: t('ab_pop_sub_swap'),
       desc: t('ab_swap_desc'),
     },
@@ -8482,7 +8505,7 @@ function getAdblockModeMeta() {
 function updateWatchAdblockButton() {
   const btn = $('btnWatchAdblock');
   if (!btn) return;
-  const mode = state.config?.adblock_mode || 'SwapPlus';
+  const mode = state.config?.adblock_mode === 'SwapPlus' ? 'Swap' : (state.config?.adblock_mode || 'Swap');
   const list = getAdblockModeMeta();
   const meta = list.find((m) => m.key === mode) || list[0];
   const ico = mode === 'Off' ? Icons.shieldOff(14) : Icons.shield(14);
@@ -8529,7 +8552,7 @@ function positionWatchAdblockPopover() {
 function renderWatchAdblockPopover() {
   const pop = $('watchAdblockPopover');
   if (!pop) return;
-  const mode = state.config?.adblock_mode || 'SwapPlus';
+  const mode = state.config?.adblock_mode === 'SwapPlus' ? 'Swap' : (state.config?.adblock_mode || 'Swap');
   const metaList = getAdblockModeMeta();
   const proxies = state.config?.proxies || { hls_proxies: [], net_proxies: [], net_proxy_enabled: false, net_proxy_url: '' };
   const hlsList = proxies.hls_proxies || [];
@@ -9152,7 +9175,7 @@ function updateDvrHoverPreview(clientX) {
     const behind = Math.max(0, Math.floor(bounds.end - hoverSec));
     $('dvrPreviewTime').textContent = behind < 5 ? t('live_badge') : fmtRelativeBehind(behind);
     const wallTime = new Date(Date.now() - behind * 1000);
-    $('dvrPreviewClock').textContent = wallTime.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    $('dvrPreviewClock').textContent = wallTime.toLocaleTimeString(getAppLanguage() || undefined, { hour: '2-digit', minute: '2-digit' });
     $('dvrPreviewSep').classList.remove('hidden');
   }
 
@@ -12403,6 +12426,7 @@ function connectChatTo(login, channelId, displayName) {
   state.thirdPartyEmotes = {};
   state.chatBadges = {};
   state.chatBadgesLoaded = false;
+  state.chatCheermotes = {};
   state.chatRoomState = { followers_only: -1, slow: 0, subs_only: false, emote_only: false, r9k: false };
   state.chatUserState = { is_subscriber: false, is_mod: false, is_vip: false, is_broadcaster: false };
   state.lastLocalEcho = null;
@@ -12684,6 +12708,7 @@ function convertVodCommentToChatMessage(c) {
     badge_pairs: Array.isArray(c.badge_pairs) ? c.badge_pairs : [],
     text: c.text || '',
     twitch_emotes: Array.isArray(c.twitch_emotes) ? c.twitch_emotes : [],
+    bits: Number(c.bits) || 0,
     is_notice: false,
     is_first_msg: false,
     is_mod: Boolean(c.is_mod),
@@ -13009,6 +13034,7 @@ function startVodOrDvrChatReplay({ kind, videoId, channelLogin, channelId, displ
     state.thirdPartyEmotes = {};
     state.chatBadges = {};
     state.chatBadgesLoaded = false;
+    state.chatCheermotes = {};
   }
 
   const shownName = displayName || cleanLogin || 'VOD';
@@ -13038,6 +13064,7 @@ function startVodOrDvrChatReplay({ kind, videoId, channelLogin, channelId, displ
         state.chatBadges = assets.badges || {};
         state.chatBadgesLoaded = true;
         state.thirdPartyEmotes = assets.emotes || {};
+        state.chatCheermotes = assets.cheermotes || {};
         if (state.chatRecentMsgs?.length) rerenderChatMessagesInPlace();
       })
       .catch(() => {});
@@ -15077,7 +15104,7 @@ function renderWhispersPopover() {
             ? msgs
                 .map((m) => {
                   const mine = m.from_id === acc.user_id || (m.from_login && m.from_login.toLowerCase() === acc.login.toLowerCase());
-                  const tStr = m.sent_at ? new Date(m.sent_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
+                  const tStr = m.sent_at ? new Date(m.sent_at).toLocaleTimeString(getAppLanguage() || undefined, { hour: '2-digit', minute: '2-digit' }) : '';
                   return `<div class="whisper-msg ${mine ? 'mine' : ''}">
                     <div class="whisper-msg-meta">${escapeHtml(mine ? t('you_lbl') : m.from_name || active.peer_name)}${tStr ? ` · ${tStr}` : ''}</div>
                     <div>${escapeHtml(m.body)}</div>
@@ -15201,11 +15228,11 @@ function renderWhispersPopover() {
 }
 
 // ==================== TWITCH VIEWER CARD POPOVER (CLICK USERNAME IN CHAT) ====================
-function fmtFrenchDate(iso) {
+function fmtLocalizedDate(iso) {
   if (!iso) return '';
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return '';
-  return d.toLocaleDateString('fr-FR', { day: 'numeric', month: 'long', year: 'numeric' });
+  return d.toLocaleDateString(getAppLanguage() || undefined, { day: 'numeric', month: 'long', year: 'numeric' });
 }
 
 function positionViewerCard(preferredRelTop) {
@@ -15298,8 +15325,8 @@ function renderViewerCard(info, m, expandedBadges) {
     .sort((a, b) => (Number(a.timestamp_ms) || 0) - (Number(b.timestamp_ms) || 0))
     .slice(-20);
 
-  const followSince = info?.followed_channel_at ? t('vc_following_since', { date: fmtFrenchDate(info.followed_channel_at) }) : '';
-  const createdSince = info?.created_at ? `Twitch · ${fmtFrenchDate(info.created_at)}` : '';
+  const followSince = info?.followed_channel_at ? t('vc_following_since', { date: fmtLocalizedDate(info.followed_channel_at) }) : '';
+  const createdSince = info?.created_at ? `Twitch · ${fmtLocalizedDate(info.created_at)}` : '';
 
   card.innerHTML = `
     <div class="vc-header">
@@ -15812,6 +15839,49 @@ function handleChatClearUser(login) {
   });
 }
 
+const BUILTIN_CHEERMOTE_FALLBACK = {
+  cheer: {
+    prefix: 'Cheer',
+    scope: 'global',
+    tiers: [
+      { min_bits: 1, color: '#979797', image_url: 'https://d3aqoihi2n8ty8.cloudfront.net/actions/cheer/dark/animated/1/2.gif', hd_url: 'https://d3aqoihi2n8ty8.cloudfront.net/actions/cheer/dark/animated/1/4.gif' },
+      { min_bits: 100, color: '#9c3ee8', image_url: 'https://d3aqoihi2n8ty8.cloudfront.net/actions/cheer/dark/animated/100/2.gif', hd_url: 'https://d3aqoihi2n8ty8.cloudfront.net/actions/cheer/dark/animated/100/4.gif' },
+      { min_bits: 1000, color: '#1db2a5', image_url: 'https://d3aqoihi2n8ty8.cloudfront.net/actions/cheer/dark/animated/1000/2.gif', hd_url: 'https://d3aqoihi2n8ty8.cloudfront.net/actions/cheer/dark/animated/1000/4.gif' },
+      { min_bits: 5000, color: '#0099fe', image_url: 'https://d3aqoihi2n8ty8.cloudfront.net/actions/cheer/dark/animated/5000/2.gif', hd_url: 'https://d3aqoihi2n8ty8.cloudfront.net/actions/cheer/dark/animated/5000/4.gif' },
+      { min_bits: 10000, color: '#f43021', image_url: 'https://d3aqoihi2n8ty8.cloudfront.net/actions/cheer/dark/animated/10000/2.gif', hd_url: 'https://d3aqoihi2n8ty8.cloudfront.net/actions/cheer/dark/animated/10000/4.gif' },
+      { min_bits: 100000, color: '#f3a71a', image_url: 'https://d3aqoihi2n8ty8.cloudfront.net/actions/cheer/dark/animated/100000/2.gif', hd_url: 'https://d3aqoihi2n8ty8.cloudfront.net/actions/cheer/dark/animated/100000/4.gif' },
+    ],
+  },
+};
+
+function resolveCheermoteToken(part) {
+  if (!part || part.length < 2) return null;
+  const m = part.match(/^([a-zA-Z][a-zA-Z0-9]*?)([1-9]\d*)$/);
+  if (!m) return null;
+  const key = m[1].toLowerCase();
+  const amount = Number(m[2]);
+  if (!Number.isFinite(amount) || amount < 1) return null;
+  const cm = state.chatCheermotes?.[key] || BUILTIN_CHEERMOTE_FALLBACK[key];
+  if (!cm || !Array.isArray(cm.tiers) || !cm.tiers.length) return null;
+  let best = null;
+  for (const tier of cm.tiers) {
+    if (tier.min_bits <= amount) best = tier;
+    else break;
+  }
+  if (!best) return null;
+  const isLight = document.documentElement?.dataset?.theme === 'light';
+  const rawUrl = best.image_url || '';
+  const rawHd = best.hd_url || rawUrl;
+  return {
+    prefix: cm.prefix || m[1],
+    amount,
+    color: best.color || '#9c3ee8',
+    scope: cm.scope || 'global',
+    url: isLight ? rawUrl.replace('/dark/', '/light/') : rawUrl,
+    hdUrl: isLight ? rawHd.replace('/dark/', '/light/') : rawHd,
+  };
+}
+
 function renderReplySnippetWithEmotes(parentId, rawBody, maxChars = 80) {
   const full = String(rawBody || '');
   if (!full) return '';
@@ -15830,10 +15900,18 @@ function renderReplySnippetWithEmotes(parentId, rawBody, maxChars = 80) {
 
   let html = '';
   let buf = '';
+  const parentBits = Number(parentMsg?.bits) || 0;
   const flushBuf = () => {
     if (!buf) return;
     const parts = buf.split(/(\s+)/);
     for (const part of parts) {
+      if (parentBits > 0) {
+        const ch = resolveCheermoteToken(part);
+        if (ch) {
+          html += `<span class="chat-cheermote is-reply" style="color:${escapeHtml(ch.color)}"><img class="chat-reply-emote" src="${escapeHtml(ch.url)}" alt="${escapeHtml(part)}" title="${escapeHtml(ch.prefix + ch.amount)} (Bits)" loading="lazy" /><span class="chat-cheermote-amt">${ch.amount}</span></span>`;
+          continue;
+        }
+      }
       const em = state.thirdPartyEmotes[part];
       const allowed =
         em &&
@@ -15890,10 +15968,19 @@ function renderMessageTextWithEmotes(msg) {
     }
   }
 
+  const msgBits = Number(msg.bits) || 0;
   const flushBuf = () => {
     if (!buf) return;
     const parts = buf.split(/(\s+)/);
     for (const part of parts) {
+      if (msgBits > 0) {
+        const ch = resolveCheermoteToken(part);
+        if (ch) {
+          const code = `${ch.prefix}${ch.amount}`;
+          html += `<span class="chat-cheermote" style="color:${escapeHtml(ch.color)}"><img class="chat-emote chat-cheermote-img" src="${escapeHtml(ch.url)}" alt="${escapeHtml(part)}" data-emote-code="${escapeHtml(code)}" data-emote-provider="Bits" data-emote-scope="${escapeHtml(ch.scope)}" data-emote-hd="${escapeHtml(ch.hdUrl)}" loading="lazy" /><span class="chat-cheermote-amt">${ch.amount}</span></span>`;
+          continue;
+        }
+      }
       const em = state.thirdPartyEmotes[part];
       const allowed =
         em &&
@@ -16460,7 +16547,6 @@ function renderChatMessageBatch(batch, opts = {}) {
 }
 
 function formatChatBadgeTooltip(setId, ver, assetTitle, subMonths) {
-  const isFr = getAppLanguage() === 'fr';
   const rawTitle = (assetTitle || setId || '').trim();
   const months = Number(subMonths);
 
@@ -19130,7 +19216,7 @@ function renderSettingsPane() {
         ${settingsGroupHead(Icons.zap(14), escapeHtml(t('set_ab_engine_sec')))}
         <div class="ab-engine-list">
           ${getAdblockModeMeta().map(
-            (m) => `<div class="radio-card ${c.adblock_mode === m.key ? 'selected' : ''}" data-ab="${m.key}">
+            (m) => `<div class="radio-card ${(c.adblock_mode === 'SwapPlus' ? 'Swap' : (c.adblock_mode || 'Swap')) === m.key ? 'selected' : ''}" data-ab="${m.key}">
               <div class="radio-dot"></div>
               <span class="ab-pop-ico ${m.tone}">${m.icon()}</span>
               <div style="flex:1;min-width:0">
@@ -20495,7 +20581,7 @@ function stopAboutTelemetryPolling() {
   }
 }
 
-function buildSparklineSvg(values, color, gradId, minCeil = 25) {
+function computeSparklineGeometry(values, minCeil = 25) {
   const W = 220;
   const H = 54;
   const pts = values.length ? values : [0, 0];
@@ -20510,6 +20596,11 @@ function buildSparklineSvg(values, color, gradId, minCeil = 25) {
   const lineD = coords.map((p, i) => `${i === 0 ? 'M' : 'L'}${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(' ');
   const areaD = `${lineD} L${W},${H} L0,${H} Z`;
   const last = coords[coords.length - 1];
+  return { W, H, lineD, areaD, lastX: last[0].toFixed(1), lastY: last[1].toFixed(1) };
+}
+
+function buildSparklineSvg(values, color, gradId, minCeil = 25) {
+  const { W, H, lineD, areaD, lastX, lastY } = computeSparklineGeometry(values, minCeil);
   return `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-hidden="true">
     <defs>
       <linearGradient id="${gradId}" x1="0" y1="0" x2="0" y2="1">
@@ -20517,10 +20608,26 @@ function buildSparklineSvg(values, color, gradId, minCeil = 25) {
         <stop offset="100%" stop-color="${color}" stop-opacity="0.02"/>
       </linearGradient>
     </defs>
-    <path d="${areaD}" fill="url(#${gradId})"/>
-    <path d="${lineD}" fill="none" stroke="${color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-    <circle cx="${last[0].toFixed(1)}" cy="${last[1].toFixed(1)}" r="2.8" fill="${color}"/>
+    <path class="spk-area" d="${areaD}" fill="url(#${gradId})"/>
+    <path class="spk-line" d="${lineD}" fill="none" stroke="${color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle class="spk-dot" cx="${lastX}" cy="${lastY}" r="2.8" fill="${color}"/>
   </svg>`;
+}
+
+function updateSparklineSvg(container, values, color, gradId, minCeil = 25) {
+  if (!container) return;
+  const areaPath = container.querySelector('.spk-area');
+  const linePath = container.querySelector('.spk-line');
+  const dotEl = container.querySelector('.spk-dot');
+  if (areaPath && linePath && dotEl) {
+    const { lineD, areaD, lastX, lastY } = computeSparklineGeometry(values, minCeil);
+    areaPath.setAttribute('d', areaD);
+    linePath.setAttribute('d', lineD);
+    dotEl.setAttribute('cx', lastX);
+    dotEl.setAttribute('cy', lastY);
+  } else {
+    container.innerHTML = buildSparklineSvg(values, color, gradId, minCeil);
+  }
 }
 
 function fmtMbSize(mb) {
@@ -20539,35 +20646,39 @@ function updateAboutTelemetryDom(sample) {
   pushHist(state.telemHistory.ram, sample.ram_mb || 0);
   pushHist(state.telemHistory.gpu, sample.gpu_pct || 0);
 
-  if ($('aboutUptimePill')) {
+  const uptimePill = $('aboutUptimePill');
+  if (uptimePill) {
     const u = sample.uptime_secs || 0;
     const h = Math.floor(u / 3600);
     const m = Math.floor((u % 3600) / 60);
     const s = u % 60;
     const dur = `${h > 0 ? `${h}h ` : ''}${String(m).padStart(2, '0')}m ${String(s).padStart(2, '0')}s`;
-    $('aboutUptimePill').innerHTML = `${Icons.clock(12)}<span>${escapeHtml(t('about_session', { val: dur }))}</span>`;
+    const txt = t('about_session', { val: dur });
+    const span = uptimePill.querySelector('span');
+    if (span) span.textContent = txt;
+    else uptimePill.innerHTML = `${Icons.clock(12)}<span>${escapeHtml(txt)}</span>`;
   }
 
   if ($('telemCpuVal')) $('telemCpuVal').textContent = `${(sample.cpu_pct || 0).toFixed(1)} %`;
   if ($('telemCpuBar')) $('telemCpuBar').style.width = `${Math.min(100, Math.max(1, sample.cpu_pct || 0))}%`;
   if ($('telemCpuSubL')) $('telemCpuSubL').textContent = t('about_procs', { n: sample.process_count || 1 });
   if ($('telemCpuSubR')) $('telemCpuSubR').textContent = 'Rust + Chromium';
-  if ($('telemCpuSpark')) $('telemCpuSpark').innerHTML = buildSparklineSvg(state.telemHistory.cpu, '#60a5fa', 'spkCpuGrad', 20);
+  updateSparklineSvg($('telemCpuSpark'), state.telemHistory.cpu, '#60a5fa', 'spkCpuGrad', 20);
 
   if ($('telemRamVal')) $('telemRamVal').textContent = fmtMbSize(sample.ram_mb || 0);
   if ($('telemRamBar')) $('telemRamBar').style.width = `${Math.min(100, Math.max(1, sample.ram_pct || 0))}%`;
   if ($('telemRamSubL')) $('telemRamSubL').textContent = `Rust ${fmtMbSize(sample.ram_rust_mb)} · UI ${fmtMbSize(sample.ram_webview_mb)}`;
   if ($('telemRamSubR')) $('telemRamSubR').textContent = `${(sample.ram_pct || 0).toFixed(1)} % PC`;
-  if ($('telemRamSpark')) $('telemRamSpark').innerHTML = buildSparklineSvg(state.telemHistory.ram, '#c084fc', 'spkRamGrad', Math.max(256, Math.ceil((sample.ram_mb || 256) * 1.4)));
+  updateSparklineSvg($('telemRamSpark'), state.telemHistory.ram, '#c084fc', 'spkRamGrad', Math.max(256, Math.ceil((sample.ram_mb || 256) * 1.4)));
 
   if ($('telemGpuVal')) $('telemGpuVal').textContent = `${(sample.gpu_pct || 0).toFixed(1)} %`;
   if ($('telemGpuBar')) $('telemGpuBar').style.width = `${Math.min(100, Math.max(1, sample.gpu_pct || 0))}%`;
   if ($('telemGpuSubL')) $('telemGpuSubL').textContent = `${t('about_gpu_video')} ${(sample.gpu_video_pct || 0).toFixed(1)} % · 3D ${(sample.gpu_3d_pct || 0).toFixed(1)} %`;
   if ($('telemGpuSubR')) $('telemGpuSubR').textContent = t('about_hw_decode');
-  if ($('telemGpuSpark')) $('telemGpuSpark').innerHTML = buildSparklineSvg(state.telemHistory.gpu, '#34d399', 'spkGpuGrad', 25);
+  updateSparklineSvg($('telemGpuSpark'), state.telemHistory.gpu, '#34d399', 'spkGpuGrad', 25);
 }
 
-function scheduleAboutTelemetryTick(delayMs = 1200) {
+function scheduleAboutTelemetryTick(delayMs = 2000) {
   stopAboutTelemetryPolling();
   if (state.view !== 'settings' || state.settingsCat !== 'about') return;
   state.telemTimer = setTimeout(async () => {
@@ -20575,14 +20686,16 @@ function scheduleAboutTelemetryTick(delayMs = 1200) {
       stopAboutTelemetryPolling();
       return;
     }
-    try {
-      const sample = await invoke('sample_app_telemetry');
-      state.lastTelemSample = sample;
-      if (state.view === 'settings' && state.settingsCat === 'about') {
-        updateAboutTelemetryDom(sample);
-      }
-    } catch (_) {}
-    scheduleAboutTelemetryTick(1200);
+    if (!document.hidden) {
+      try {
+        const sample = await invoke('sample_app_telemetry');
+        state.lastTelemSample = sample;
+        if (state.view === 'settings' && state.settingsCat === 'about') {
+          updateAboutTelemetryDom(sample);
+        }
+      } catch (_) {}
+    }
+    scheduleAboutTelemetryTick(2000);
   }, delayMs);
 }
 
@@ -21403,7 +21516,7 @@ async function renderAboutSettingsPane(pane) {
     renderWithInfo(state.sysStaticInfo);
   }
 
-  // Prime first telemetry baseline immediately, then take first real delta sample 450ms later, then every 1.2s!
+  // Prime first telemetry baseline immediately, then take first real delta sample 650ms later, then every 2s.
   try {
     const first = await invoke('sample_app_telemetry');
     state.lastTelemSample = first;
@@ -21411,7 +21524,7 @@ async function renderAboutSettingsPane(pane) {
       updateAboutTelemetryDom(first);
     }
   } catch (_) {}
-  scheduleAboutTelemetryTick(450);
+  scheduleAboutTelemetryTick(650);
 }
 
 // ==================== UNIFIED REAL-TIME DIAGNOSTIC LOGS VIEW ====================
@@ -21958,7 +22071,7 @@ function renderStatsContent() {
   } else if (state.statsTab === 'adblock') {
     const engineCounts = {};
     for (const a of pStats.adBreaks) {
-      const eng = (a.engine || 'SwapPlus').trim();
+      const eng = (a.engine || 'Swap').trim();
       if (!engineCounts[eng]) engineCounts[eng] = { breaks: 0, pubs: 0, savedMs: 0 };
       engineCounts[eng].breaks += 1;
       engineCounts[eng].pubs += Number(a.pubs_count) || 0;
@@ -21986,7 +22099,7 @@ function renderStatsContent() {
         </div>
         <div class="tg-kpi-card" style="--kpi-glow:#f59e0b">
           <div class="tg-kpi-top"><span class="tg-kpi-label">${escapeHtml(t('st_ab_active_engine'))}</span><span class="tg-kpi-badge">${Icons.server(14)}</span></div>
-          <div class="tg-kpi-value" style="font-size:18px">${escapeHtml(state.config?.adblock_mode || 'SwapPlus')}</div>
+          <div class="tg-kpi-value" style="font-size:18px">${escapeHtml(state.config?.adblock_mode || 'Swap')}</div>
           <div class="tg-kpi-sub">${escapeHtml(t('st_sub_local_proxy'))}</div>
         </div>
       </div>
@@ -22456,7 +22569,7 @@ async function syncAdblockStatus(force = false) {
     if (ab.in_ad_break) {
       if (!state.activeAdBreakStartMs) {
         state.activeAdBreakStartMs = Date.now();
-        state.activeAdBreakEngine = ab.engine_name || state.config?.adblock_mode || 'Swap+';
+        state.activeAdBreakEngine = ab.engine_name || state.config?.adblock_mode || 'Swap';
         state.activeAdBreakQuality = ab.current_quality || '';
         state.activeAdBreakPubs = Math.max(1, Number(ab.total_ads_in_break) || 1);
       } else {
@@ -22465,7 +22578,7 @@ async function syncAdblockStatus(force = false) {
       }
     } else if (state.activeAdBreakStartMs) {
       const durMs = Math.max(5000, Date.now() - state.activeAdBreakStartMs);
-      const eng = state.activeAdBreakEngine || 'Swap+';
+      const eng = state.activeAdBreakEngine || 'Swap';
       const qual = state.activeAdBreakQuality || '';
       const pubs = Math.max(1, state.activeAdBreakPubs || 1);
       state.activeAdBreakStartMs = 0;
@@ -23420,6 +23533,11 @@ function bindTauriEvents() {
       state.chatBadges = payload.data || {};
       state.chatBadgesLoaded = true;
       if (state.chatRecentMsgs?.length) rerenderChatMessagesInPlace();
+    } else if (payload.kind === 'CheermotesLoaded') {
+      state.chatCheermotes = payload.data || {};
+      if (state.chatRecentMsgs?.some((m) => Number(m.bits) > 0)) {
+        rerenderChatMessagesInPlace();
+      }
     } else if (payload.kind === 'RoomState') {
       state.chatRoomState = payload.data || state.chatRoomState;
       renderChatRoomState();
@@ -26006,7 +26124,7 @@ function bindEvents() {
           game_name: s.game_name || '',
           is_vod: Boolean(state.isVod),
           is_live_vod: Boolean(state.liveVodActive),
-          adblock_mode: state.config?.adblock_mode || 'SwapPlus',
+          adblock_mode: state.config?.adblock_mode || 'Swap',
           low_latency: getLiveLatencyTargets().lowLatency,
           start_time: state.isVod ? video.currentTime || 0 : -1,
           volume_percent: vol,
@@ -27976,7 +28094,7 @@ function formatRecoverDate(epochSec) {
       timeStyle: 'short',
     }).format(new Date(ms));
   } catch (_) {
-    return new Date(ms).toLocaleString();
+    return new Date(ms).toLocaleString(getAppLanguage() || undefined);
   }
 }
 

@@ -22,7 +22,8 @@ use tokio::sync::{broadcast, mpsc};
 use tracing_subscriber::EnvFilter;
 
 use xtra_chat::{
-    fetch_third_party_emotes, fetch_twitch_badges, spawn_chat_session, ChatEvent, ChatHandle,
+    fetch_third_party_emotes, fetch_twitch_badges, fetch_twitch_cheermotes, spawn_chat_session,
+    ChatEvent, ChatHandle,
 };
 use xtra_core::*;
 use xtra_hls_proxy::HlsProxyServer;
@@ -1431,7 +1432,7 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
             let accounts = state.storage.list_accounts().unwrap_or_default();
             let cfg = state.config.read().clone();
             let (tok, cid, uid, _) = resolve_chat_auth(&cfg, &accounts, false);
-            let (badges_res, emotes_res) = tokio::join!(
+            let (badges_res, emotes_res, cheermotes_res) = tokio::join!(
                 fetch_twitch_badges(&channel_login),
                 fetch_third_party_emotes(
                     &channel_id,
@@ -1440,11 +1441,13 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
                     cid.as_deref(),
                     uid.as_deref(),
                 ),
+                fetch_twitch_cheermotes(&channel_login),
             );
             to_val(json!({
                 "channel_id": channel_id,
                 "badges": badges_res.unwrap_or_default(),
                 "emotes": emotes_res.unwrap_or_default(),
+                "cheermotes": cheermotes_res.unwrap_or_default(),
             }))
         }
 

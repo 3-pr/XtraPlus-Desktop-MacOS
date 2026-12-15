@@ -1,6 +1,8 @@
+use crate::backup_policy::{self, BackupCandidate, BackupEngine, PAIR_PRIORITY_GRACE_MS};
 use crate::m3u8::{
     classic_swap_playlist_has_ad, disable_delta_skipping, filter_master_portrait_and_variants,
-    format_iso_ms, lookup_stabilized_sn_url, parse_ad_pod_metadata, parse_media_playlist,
+    format_iso_ms, is_backup_media_playlist_clean, lookup_stabilized_sn_url,
+    parse_ad_pod_metadata, parse_media_playlist, pick_classic_swap_variant,
     promote_clean_twitch_prefetches, stabilize_media_sequence_urls, HlsSegment, MasterVariant,
     ParsedMediaPlaylist, PlaylistVerdict, SegmentClass,
 };
@@ -8,7 +10,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
-use xtra_core::AdblockMode;
+use xtra_core::{AdblockMode, HlsProxyEntry};
 use xtra_twitch::TwitchClient;
 
 const BASE_WINDOW_SIZE: usize = 14;
@@ -26,12 +28,121 @@ const SHADOW_HOT_WINDOW_MS: u64 = 90_000;
 const SHADOW_MAX_AGE_MS: u64 = 15_000;
 const SHADOW_MASTER_MAX_AGE_MS: u64 = 480_000;
 const SHADOW_REQUEST_TIMEOUT_MS: u64 = 4_000;
+/// Exact XtraPlus Android 1.4.22 `ExoPlayerService.kt` timeouts:
+/// - 3.0s for direct VAFT players
+/// - 5.0s for built-in last-resort public HLS proxies (prevents false timeouts from NA/AS/busy relays)
+const SWAP_DIRECT_TIMEOUT_MS: u64 = 3_000;
+const SWAP_LAST_RESORT_PROXY_TIMEOUT_MS: u64 = 5_000;
 const QUALITY_ALIGN_COOLDOWN_MS: u64 = 15_000;
 const CLEAN_STREAK_TO_RETURN: u8 = 3;
 const MAX_HOLD_PASSES: u8 = 3;
 
-/// Exact XtraPlus Android `TvShadowAdblock.SHADOW_PLAYER_TYPES` (`TvShadowAdblock.kt:68-74`):
-/// Tested STRICTLY sequentially 1-by-1 (no parallel burst!), stopping on the first `CLEAN` source.
+/// Exact XtraPlus Android 1.4.22 `TvProxyStatus.kt` cooldown durations:
+/// - Hard HTTP error: 10 minutes
+/// - Slow/timed-out/429/502/503/504 fallback proxy: 45 seconds
+pub const PROXY_FAIL_COOLDOWN: Duration = Duration::from_secs(10 * 60);
+pub const PROXY_TRANSIENT_FAIL_COOLDOWN: Duration = Duration::from_secs(45);
+
+/// Shared proxy/config context passed into unified Swap candidate probing.
+/// `failed_proxies` maps lowercase host -> expiry `Instant` (matching Android 1.4.22 `TvProxyStatus.failedUntil`).
+#[derive(Clone)]
+pub struct BackupProbeContext {
+    pub configured_proxies: Vec<HlsProxyEntry>,
+    pub failed_proxies: Arc<parking_lot::RwLock<HashMap<String, Instant>>>,
+    pub proxy_fail_cooldown: Duration,
+    pub transient_fail_cooldown: Duration,
+    pub low_latency: bool,
+    pub supported_codecs: String,
+    pub time_zone_id: Option<String>,
+}
+
+impl Default for BackupProbeContext {
+    fn default() -> Self {
+        Self {
+            configured_proxies: Vec::new(),
+            failed_proxies: Arc::new(parking_lot::RwLock::new(HashMap::new())),
+            proxy_fail_cooldown: PROXY_FAIL_COOLDOWN,
+            transient_fail_cooldown: PROXY_TRANSIENT_FAIL_COOLDOWN,
+            low_latency: true,
+            supported_codecs: "av1,h265,h264".to_string(),
+            time_zone_id: None,
+        }
+    }
+}
+
+impl BackupProbeContext {
+    pub fn is_proxy_failed(&self, host: &str) -> bool {
+        self.is_proxy_failed_at(host, Instant::now())
+    }
+
+    pub fn is_proxy_failed_at(&self, host: &str, now: Instant) -> bool {
+        let key = host.trim().to_ascii_lowercase();
+        let failed = self.failed_proxies.read();
+        failed.get(&key).map(|until| now < *until).unwrap_or(false)
+    }
+
+    pub fn mark_proxy_failed(&self, host: &str) {
+        self.mark_proxy_failed_at(host, Instant::now());
+    }
+
+    pub fn mark_proxy_failed_at(&self, host: &str, now: Instant) {
+        let key = host.trim().to_ascii_lowercase();
+        if !key.is_empty() {
+            self.failed_proxies
+                .write()
+                .insert(key, now + self.proxy_fail_cooldown);
+        }
+    }
+
+    pub fn mark_proxy_transient_failed(&self, host: &str) {
+        self.mark_proxy_transient_failed_at(host, Instant::now());
+    }
+
+    pub fn mark_proxy_transient_failed_at(&self, host: &str, now: Instant) {
+        let key = host.trim().to_ascii_lowercase();
+        if !key.is_empty() {
+            let expiry = now + self.transient_fail_cooldown;
+            let mut map = self.failed_proxies.write();
+            map.entry(key)
+                .and_modify(|existing| {
+                    if expiry > *existing {
+                        *existing = expiry;
+                    }
+                })
+                .or_insert(expiry);
+        }
+    }
+
+    /// Exact Android 1.4.22 `ExoPlayerService.recordFallbackProxyFailure`:
+    /// - HTTP 403 -> geo-blocked for this channel only (kept available for other channels)
+    /// - Timeout (0) / rate-limit (429) / gateway overload (502/503/504) -> 45s transient cooldown
+    /// - Other hard HTTP errors -> standard 10-minute cooldown
+    pub fn record_fallback_proxy_failure(
+        &self,
+        host: &str,
+        http_status: u16,
+        geo_blocked_out: &mut Vec<String>,
+    ) {
+        self.record_fallback_proxy_failure_at(host, http_status, geo_blocked_out, Instant::now());
+    }
+
+    pub fn record_fallback_proxy_failure_at(
+        &self,
+        host: &str,
+        http_status: u16,
+        geo_blocked_out: &mut Vec<String>,
+        now: Instant,
+    ) {
+        match http_status {
+            403 => geo_blocked_out.push(host.to_string()),
+            0 | 429 | 502 | 503 | 504 => self.mark_proxy_transient_failed_at(host, now),
+            _ => self.mark_proxy_failed_at(host, now),
+        }
+    }
+}
+
+/// Legacy constant retained for internal helper compatibility.
+#[allow(dead_code)]
 pub const SHADOW_PLAYER_TYPES: &[(&str, &str, bool)] = &[
     ("web", "frontpage", false),
     ("web", "embed", false),
@@ -42,77 +153,20 @@ pub const SHADOW_PLAYER_TYPES: &[(&str, &str, bool)] = &[
 
 /// Exact XtraPlus Android exponential warm backoff (`TvShadowAdblock.kt:1810-1813`):
 /// 1 failure -> 10s, 2 -> 20s, 3 -> 40s, 4+ -> 60s.
+#[allow(dead_code)]
 pub fn shadow_warm_backoff_ms(consecutive_failures: u32) -> u64 {
     let shift = consecutive_failures.saturating_sub(1).min(3);
     (10_000u64 << shift).min(60_000)
 }
-
-/// Exact XtraPlus Android Classic Swap candidate specification (`PlayerRepository.DEFAULT_VIDEO_SWAP`
-/// + `ExoPlayerService.ADBLOCK_PLAYER_TYPES`), tested STRICTLY sequentially 1-by-1 with a fresh random
-/// `X-Device-Id` and `supported_codecs=av1,h265,h264`!
-#[derive(Debug, Clone, Copy)]
-pub struct SwapBackupCandidate {
-    pub platform: &'static str,
-    pub player_type: &'static str,
-    pub use_android: bool,
-    pub client_id_override: Option<&'static str>,
-    pub cid_tag: &'static str,
-}
-
-pub const SWAP_BACKUP_CANDIDATES: &[SwapBackupCandidate] = &[
-    // 1. Primary Android mobile autoplay (`kd1unb...` + fresh random X-Device-Id -> +12h isolated token!)
-    SwapBackupCandidate {
-        platform: "android",
-        player_type: "autoplay",
-        use_android: true,
-        client_id_override: None,
-        cid_tag: "kd1unb",
-    },
-    // 2. Android TV autoplay (`ue6666...` + fresh random X-Device-Id — exact Android migrated GQL_CLIENT_ID2!)
-    SwapBackupCandidate {
-        platform: "android",
-        player_type: "autoplay",
-        use_android: true,
-        client_id_override: Some(xtra_twitch::DEVICE_AUTH_CLIENT_ID),
-        cid_tag: "ue6666",
-    },
-    // 3..6. Exact XtraPlus Android sequential fallback order (`ExoPlayerService.ADBLOCK_PLAYER_TYPES`):
-    SwapBackupCandidate {
-        platform: "web",
-        player_type: "picture-by-picture",
-        use_android: false,
-        client_id_override: None,
-        cid_tag: "kimne",
-    },
-    SwapBackupCandidate {
-        platform: "web",
-        player_type: "embed",
-        use_android: false,
-        client_id_override: None,
-        cid_tag: "kimne",
-    },
-    SwapBackupCandidate {
-        platform: "web",
-        player_type: "thunderdome",
-        use_android: false,
-        client_id_override: None,
-        cid_tag: "kimne",
-    },
-    SwapBackupCandidate {
-        platform: "web",
-        player_type: "popout",
-        use_android: false,
-        client_id_override: None,
-        cid_tag: "kimne",
-    },
-];
 
 pub struct ResolvedSwapBackup {
     pub master_url: String,
     pub filtered_master: String,
     pub best_variant: MasterVariant,
     pub source_label: String,
-    pub candidate_idx: usize,
+    pub candidate_key: String,
+    pub is_proxy: bool,
+    pub proxy_host: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -898,6 +952,11 @@ pub struct ChannelShadowState {
     pub checked_first_playlist: bool,
     pub continuity_floor: ContinuityFloor,
     pub swap_backup_locked: bool,
+    pub geo_blocked_proxies: HashSet<String>,
+    pub failed_candidates_this_break: HashSet<String>,
+    pub active_backup_candidate_key: Option<String>,
+    pub active_backup_is_proxy: bool,
+    pub active_backup_proxy_host: Option<String>,
 
     // Ad pod & UI telemetry
     pub ad_times_cache: HashMap<String, (i64, i64)>,
@@ -944,6 +1003,11 @@ impl ChannelShadowState {
             checked_first_playlist: false,
             continuity_floor: ContinuityFloor::default(),
             swap_backup_locked: false,
+            geo_blocked_proxies: HashSet::new(),
+            failed_candidates_this_break: HashSet::new(),
+            active_backup_candidate_key: None,
+            active_backup_is_proxy: false,
+            active_backup_proxy_host: None,
             ad_times_cache: HashMap::new(),
             ad_started_at: None,
             in_ad_break: false,
@@ -1041,6 +1105,10 @@ impl ChannelShadowState {
         self.in_ad_break = false;
         self.swap_needs_backup = false;
         self.swap_backup_locked = false;
+        self.failed_candidates_this_break.clear();
+        self.active_backup_candidate_key = None;
+        self.active_backup_is_proxy = false;
+        self.active_backup_proxy_host = None;
         self.ad_started_at = None;
         self.ad_times_cache.clear();
         self.current_ad_index = 0;
@@ -1386,7 +1454,7 @@ async fn warm_shadow_candidate(
                         use_android,
                         false,
                         None,
-                        true,
+                        Some(xtra_twitch::anonymous_backup_device_id()),
                     )
                     .await
                     .map_err(|e| format!("token_err({e})"))?;
@@ -1502,224 +1570,310 @@ async fn fetch_clean_shadow_variant(
 /// Tests candidates STRICTLY SEQUENTIALLY 1-by-1 starting at `start_idx` (no 5-way burst!),
 /// injecting a fresh random `X-Device-Id` (`PlayerRepository.kt:132`) and `supported_codecs=av1,h265,h264`
 /// (`ExoPlayerService.kt:3209`), returning on the very first clean candidate (`android/autoplay` first!).
+/// Exact Rust port of XtraPlus Android 1.4.22 unified Swap backup resolver (`ExoPlayerService.kt` +
+/// `TvAdblockBackupPolicy.kt`):
+/// - Builds interleaved candidates: top 5 direct VAFT players -> first 4 diverse regional last-resort
+///   proxies -> remaining 8 direct players -> remaining proxies, with 15-min session winner priority.
+/// - Probes #1 alone, then remaining candidates in pairs of 2 with 250ms priority grace.
+/// - Timeouts: 3.0s direct, 5.0s last-resort proxy.
+/// - Proxy failure classification: HTTP 403 -> channel-only geo-block; timeout/429/502/503/504 -> 45s
+///   transient cooldown; other hard HTTP errors -> 10 min cooldown.
 pub async fn resolve_clean_swap_backup_master(
     twitch: &TwitchClient,
     channel: &str,
-    start_idx: usize,
-) -> Option<ResolvedSwapBackup> {
-    if start_idx >= SWAP_BACKUP_CANDIDATES.len() {
-        return None;
+    probe_ctx: &BackupProbeContext,
+    failed_candidates_this_break: &HashSet<String>,
+    geo_blocked_proxies: &HashSet<String>,
+    max_height: Option<u32>,
+) -> (Option<ResolvedSwapBackup>, Vec<String>) {
+    let codecs_str = if probe_ctx.supported_codecs.trim().is_empty() {
+        "av1,h265,h264"
+    } else {
+        probe_ctx.supported_codecs.as_str()
+    };
+    let last_resort_proxies = backup_policy::build_last_resort_proxy_candidates(
+        channel,
+        Some(codecs_str),
+        probe_ctx.low_latency,
+        &probe_ctx.configured_proxies,
+        geo_blocked_proxies,
+        |h| probe_ctx.is_proxy_failed(h),
+        probe_ctx.time_zone_id.as_deref(),
+    );
+    let winner = backup_policy::current_winner(BackupEngine::ClassicSwap);
+    let candidates: Vec<BackupCandidate> = backup_policy::build_classic_swap_candidates(
+        &[],
+        &last_resort_proxies,
+        winner.as_ref().map(|(k, p)| (k.as_str(), *p)),
+    )
+    .into_iter()
+    .filter(|c| !failed_candidates_this_break.contains(&c.key()))
+    .collect();
+
+    if candidates.is_empty() {
+        return (None, Vec::new());
     }
-    for (idx, cand) in SWAP_BACKUP_CANDIDATES.iter().enumerate().skip(start_idx) {
-        if let Some((master_url, filtered_master, best_variant, source_label)) =
-            probe_single_swap_backup(twitch, channel, cand).await
-        {
-            return Some(ResolvedSwapBackup {
+
+    let anon_did = xtra_twitch::anonymous_backup_device_id();
+    let new_geo_blocked = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+
+    let ch_owned = channel.to_string();
+    let tw_owned = twitch.clone();
+    let ctx_owned = probe_ctx.clone();
+    let codecs_owned = codecs_str.to_string();
+    let geo_out = new_geo_blocked.clone();
+
+    let matched = backup_policy::probe_candidates(
+        candidates,
+        true,
+        PAIR_PRIORITY_GRACE_MS,
+        move |cand| {
+            let tw = tw_owned.clone();
+            let ch = ch_owned.clone();
+            let ctx = ctx_owned.clone();
+            let codecs = codecs_owned.clone();
+            let geo_acc = geo_out.clone();
+            async move {
+                let t_try = Instant::now();
+                let mode_tag = if cand.is_proxy {
+                    if cand.is_user_configured_proxy {
+                        "proxy/user"
+                    } else {
+                        "proxy/fallback"
+                    }
+                } else {
+                    "okhttp/anon"
+                };
+                let timeout_ms = if cand.is_proxy {
+                    SWAP_LAST_RESORT_PROXY_TIMEOUT_MS
+                } else {
+                    SWAP_DIRECT_TIMEOUT_MS
+                };
+
+                let res: Result<Option<(String, String, MasterVariant, String)>, _> =
+                    tokio::time::timeout(Duration::from_millis(timeout_ms), async {
+                        let master_url = if cand.is_proxy {
+                            cand.player_type.clone()
+                        } else {
+                            let tok = match tw
+                                .fetch_stream_playback_token_ex(
+                                    &ch,
+                                    &cand.platform,
+                                    &cand.player_type,
+                                    cand.use_android_client(),
+                                    false, // Strictly anonymous (Android 1.4.22 parity)
+                                    cand.client_id_override.as_deref(),
+                                    Some(anon_did),
+                                )
+                                .await
+                            {
+                                Ok(t) => t,
+                                Err(e) => {
+                                    xtra_core::diag::warn(
+                                        "SWAP",
+                                        format!(
+                                            "[{ch}] Skip [{} · {mode_tag} · {}ms]: token ({e})",
+                                            cand.log_label(),
+                                            t_try.elapsed().as_millis()
+                                        ),
+                                    );
+                                    return None;
+                                }
+                            };
+                            match TwitchClient::build_usher_live_url(&ch, &tok, &codecs, &cand.platform) {
+                                Ok(u) => u,
+                                Err(_) => return None,
+                            }
+                        };
+
+                        let m_resp = match tw.stream_http().get(&master_url).send().await {
+                            Ok(r) => r,
+                            Err(e) => {
+                                xtra_core::diag::warn(
+                                    "SWAP",
+                                    format!(
+                                        "[{ch}] Skip [{} · {mode_tag} · {}ms]: master ({e})",
+                                        cand.log_label(),
+                                        t_try.elapsed().as_millis()
+                                    ),
+                                );
+                                if cand.is_proxy {
+                                    if let Some(ref h) = cand.proxy_host {
+                                        ctx.mark_proxy_transient_failed(h);
+                                    }
+                                }
+                                return None;
+                            }
+                        };
+                        let m_status = m_resp.status().as_u16();
+                        if !m_resp.status().is_success() {
+                            xtra_core::diag::warn(
+                                "SWAP",
+                                format!(
+                                    "[{ch}] Skip [{} · {mode_tag} · {}ms]: master HTTP {m_status}",
+                                    cand.log_label(),
+                                    t_try.elapsed().as_millis()
+                                ),
+                            );
+                            if cand.is_proxy {
+                                if let Some(ref h) = cand.proxy_host {
+                                    let mut geo = geo_acc.lock();
+                                    ctx.record_fallback_proxy_failure(h, m_status, &mut geo);
+                                }
+                            }
+                            return None;
+                        }
+                        let Ok(m_text) = m_resp.text().await else {
+                            if cand.is_proxy {
+                                if let Some(ref h) = cand.proxy_host {
+                                    ctx.mark_proxy_transient_failed(h);
+                                }
+                            }
+                            return None;
+                        };
+                        let Some((filtered, best)) =
+                            pick_classic_swap_variant(&master_url, &m_text, max_height)
+                        else {
+                            xtra_core::diag::warn(
+                                "SWAP",
+                                format!(
+                                    "[{ch}] Skip [{} · {mode_tag} · {}ms]: aucune piste vidéo",
+                                    cand.log_label(),
+                                    t_try.elapsed().as_millis()
+                                ),
+                            );
+                            if cand.is_proxy {
+                                if let Some(ref h) = cand.proxy_host {
+                                    ctx.mark_proxy_transient_failed(h);
+                                }
+                            }
+                            return None;
+                        };
+
+                        let is_direct_media =
+                            best.url == master_url && !m_text.contains("#EXT-X-STREAM-INF:");
+                        let v_text = if is_direct_media {
+                            m_text
+                        } else {
+                            let v_resp = match tw.stream_http().get(&best.url).send().await {
+                                Ok(r) => r,
+                                Err(e) => {
+                                    xtra_core::diag::warn(
+                                        "SWAP",
+                                        format!(
+                                            "[{ch}] Skip [{} · {mode_tag} · {}ms]: media ({e})",
+                                            cand.log_label(),
+                                            t_try.elapsed().as_millis()
+                                        ),
+                                    );
+                                    if cand.is_proxy {
+                                        if let Some(ref h) = cand.proxy_host {
+                                            ctx.mark_proxy_transient_failed(h);
+                                        }
+                                    }
+                                    return None;
+                                }
+                            };
+                            let v_status = v_resp.status().as_u16();
+                            if !v_resp.status().is_success() {
+                                xtra_core::diag::warn(
+                                    "SWAP",
+                                    format!(
+                                        "[{ch}] Skip [{} · {mode_tag} · {}ms]: media HTTP {v_status}",
+                                        cand.log_label(),
+                                        t_try.elapsed().as_millis()
+                                    ),
+                                );
+                                if cand.is_proxy {
+                                    if let Some(ref h) = cand.proxy_host {
+                                        let mut geo = geo_acc.lock();
+                                        ctx.record_fallback_proxy_failure(h, v_status, &mut geo);
+                                    }
+                                }
+                                return None;
+                            }
+                            let Ok(t) = v_resp.text().await else {
+                                if cand.is_proxy {
+                                    if let Some(ref h) = cand.proxy_host {
+                                        ctx.mark_proxy_transient_failed(h);
+                                    }
+                                }
+                                return None;
+                            };
+                            t
+                        };
+
+                        if !is_backup_media_playlist_clean(&best.url, &v_text) {
+                            let parsed_b = parse_media_playlist(&best.url, &v_text);
+                            let trigger_b = describe_ad_trigger(&v_text, &parsed_b, true);
+                            xtra_core::diag::warn(
+                                "SWAP",
+                                format!(
+                                    "[{ch}] Skip [{} · {mode_tag} · {} · {}ms]: pub ({trigger_b})",
+                                    cand.log_label(),
+                                    best.label(),
+                                    t_try.elapsed().as_millis(),
+                                ),
+                            );
+                            return None;
+                        }
+
+                        xtra_core::diag::info(
+                            "SWAP",
+                            format!(
+                                "[{ch}] Sélectionné [{} · {mode_tag} · {} · {}ms]: backup propre prêt",
+                                cand.log_label(),
+                                best.label(),
+                                t_try.elapsed().as_millis(),
+                            ),
+                        );
+                        let q_lbl = best.label();
+                        let source_label = cand.badge_label(if q_lbl == "Source" {
+                            None
+                        } else {
+                            Some(&q_lbl)
+                        });
+                        Some((master_url, filtered, best, source_label))
+                    })
+                    .await;
+
+                match res {
+                    Ok(val) => val,
+                    Err(_) => {
+                        if cand.is_proxy {
+                            if let Some(ref h) = cand.proxy_host {
+                                ctx.mark_proxy_transient_failed(h);
+                            }
+                        }
+                        xtra_core::diag::warn(
+                            "SWAP",
+                            format!("[{ch}] Skip [{} · {mode_tag}]: timeout ({timeout_ms}ms)", cand.log_label()),
+                        );
+                        None
+                    }
+                }
+            }
+        },
+    )
+    .await;
+
+    let geo_list = std::mem::take(&mut *new_geo_blocked.lock());
+    if let Some((cand, (master_url, filtered_master, best_variant, source_label))) = matched {
+        backup_policy::record_winner(BackupEngine::ClassicSwap, &cand);
+        return (
+            Some(ResolvedSwapBackup {
                 master_url,
                 filtered_master,
                 best_variant,
                 source_label,
-                candidate_idx: idx,
-            });
-        }
-    }
-    None
-}
-
-async fn probe_single_swap_backup(
-    client: &TwitchClient,
-    channel: &str,
-    cand: &SwapBackupCandidate,
-) -> Option<(String, String, MasterVariant, String)> {
-    // Exact XtraPlus ExoPlayerService.kt:3221-3226 parity:
-    // 1. Strictly anonymous first with a fresh random `X-Device-Id` (`PlayerRepository.kt:132`)
-    // 2. Retry authenticated ONLY if anonymous GQL/Usher request failed (NEVER on ad!)
-    // Deduplicate authenticated android/autoplay: `kd1unb` stays anonymous-only while `ue6666` owns code_token auth.
-    let auth_modes: &[bool] = if cand.use_android && cand.client_id_override.is_none() {
-        &[false]
-    } else {
-        &[false, true]
-    };
-    for &include_auth in auth_modes {
-        let t_try = Instant::now();
-        let tok = match client
-            .fetch_stream_playback_token_ex(
-                channel,
-                cand.platform,
-                cand.player_type,
-                cand.use_android,
-                include_auth,
-                cand.client_id_override,
-                true, // fresh random X-Device-Id (exact PlayerRepository.kt:132 parity!)
-            )
-            .await
-        {
-            Ok(t) => t,
-            Err(e) => {
-                xtra_core::diag::warn(
-                    "SWAP",
-                    format!(
-                        "[{channel}] Candidat {}/{} (cid={} · auth={include_auth} · {}ms) échec token: {e}",
-                        cand.platform,
-                        cand.player_type,
-                        cand.cid_tag,
-                        t_try.elapsed().as_millis()
-                    ),
-                );
-                continue;
-            }
-        };
-        let has_dev_id = !tok.value.contains("\"device_id\":null");
-        // Exact XtraPlus ExoPlayerService.kt:3209 parity: `supported_codecs=av1,h265,h264`
-        let Ok(master_url) =
-            TwitchClient::build_usher_live_url(channel, &tok, "av1,h265,h264", cand.platform)
-        else {
-            continue;
-        };
-        let m_resp = match client
-            .stream_http()
-            .get(&master_url)
-            .timeout(Duration::from_secs(3))
-            .send()
-            .await
-        {
-            Ok(r) => r,
-            Err(e) => {
-                xtra_core::diag::warn(
-                    "SWAP",
-                    format!(
-                        "[{channel}] Candidat {}/{} (cid={} · auth={include_auth} · {}ms) échec Usher: {e}",
-                        cand.platform,
-                        cand.player_type,
-                        cand.cid_tag,
-                        t_try.elapsed().as_millis()
-                    ),
-                );
-                continue;
-            }
-        };
-        if !m_resp.status().is_success() {
-            xtra_core::diag::warn(
-                "SWAP",
-                format!(
-                    "[{channel}] Candidat {}/{} (cid={} · auth={include_auth} · {}ms) rejeté: Usher HTTP {}",
-                    cand.platform,
-                    cand.player_type,
-                    cand.cid_tag,
-                    t_try.elapsed().as_millis(),
-                    m_resp.status().as_u16()
-                ),
-            );
-            continue;
-        }
-        let Ok(m_text) = m_resp.text().await else {
-            continue;
-        };
-        let (filtered, variants) = filter_master_portrait_and_variants(&master_url, &m_text);
-        // Exact Android `ExoPlayerService.kt:3300-3314` variant priority:
-        // highest resolution -> highest frame rate -> highest bitrate (video-only).
-        let Some(best) = variants
-            .iter()
-            .filter(|v| v.height > 0)
-            .max_by(|a, b| {
-                a.height
-                    .cmp(&b.height)
-                    .then_with(|| {
-                        ((a.frame_rate * 10.0).round() as u32)
-                            .cmp(&((b.frame_rate * 10.0).round() as u32))
-                    })
-                    .then_with(|| a.bandwidth.cmp(&b.bandwidth))
-            })
-            .cloned()
-        else {
-            xtra_core::diag::warn(
-                "SWAP",
-                format!(
-                    "[{channel}] Candidat {}/{} (cid={} · auth={include_auth} · {}ms) rejeté: aucune piste vidéo",
-                    cand.platform,
-                    cand.player_type,
-                    cand.cid_tag,
-                    t_try.elapsed().as_millis()
-                ),
-            );
-            continue;
-        };
-        let v_resp = match client
-            .stream_http()
-            .get(&best.url)
-            .timeout(Duration::from_secs(3))
-            .send()
-            .await
-        {
-            Ok(r) => r,
-            Err(e) => {
-                xtra_core::diag::warn(
-                    "SWAP",
-                    format!(
-                        "[{channel}] Candidat {}/{} (cid={} · {} · {}ms) échec playlist: {e}",
-                        cand.platform,
-                        cand.player_type,
-                        cand.cid_tag,
-                        best.label(),
-                        t_try.elapsed().as_millis()
-                    ),
-                );
-                continue;
-            }
-        };
-        if !v_resp.status().is_success() {
-            xtra_core::diag::warn(
-                "SWAP",
-                format!(
-                    "[{channel}] Candidat {}/{} (cid={} · {} · {}ms) rejeté: playlist HTTP {}",
-                    cand.platform,
-                    cand.player_type,
-                    cand.cid_tag,
-                    best.label(),
-                    t_try.elapsed().as_millis(),
-                    v_resp.status().as_u16()
-                ),
-            );
-            continue;
-        }
-        let Ok(v_text) = v_resp.text().await else {
-            continue;
-        };
-        // Exact XtraPlus ExoPlayerService.kt:3099 (`checkFirstSecondaryPlaylist`):
-        // check ALL segments (including prefetch) using exact `isAdSegmentMeta` rules!
-        if classic_swap_playlist_has_ad(&best.url, &v_text, true) {
-            let parsed_b = parse_media_playlist(&best.url, &v_text);
-            let trigger_b = describe_ad_trigger(&v_text, &parsed_b, true);
-            xtra_core::diag::warn(
-                "SWAP",
-                format!(
-                    "[{channel}] Candidat {}/{} (cid={} · devId={} · auth={include_auth} · {} · {}ms) rejeté: pub ({trigger_b})",
-                    cand.platform,
-                    cand.player_type,
-                    cand.cid_tag,
-                    if has_dev_id { "ok" } else { "null" },
-                    best.label(),
-                    t_try.elapsed().as_millis(),
-                ),
-            );
-            return None;
-        }
-        xtra_core::diag::info(
-            "SWAP",
-            format!(
-                "[{channel}] Candidat {}/{} OK (cid={} · devId={} · auth={include_auth} · codecs=av1,h265,h264 · {} · {}ms)",
-                cand.platform,
-                cand.player_type,
-                cand.cid_tag,
-                if has_dev_id { "ok" } else { "null" },
-                best.label(),
-                t_try.elapsed().as_millis(),
-            ),
+                candidate_key: cand.key(),
+                is_proxy: cand.is_proxy,
+                proxy_host: cand.proxy_host,
+            }),
+            geo_list,
         );
-        let source_label = format!("{} · {}", cand.player_type, best.label());
-        return Some((master_url, filtered, best, source_label));
     }
-    None
+    (None, geo_list)
 }
 
 /// Core Swap+ request handler (exact port of `TvShadowAdblock.interceptPlaylistText` + `processMediaPlaylistDecision`).
@@ -2444,7 +2598,7 @@ fn short_player_type(pt: &str) -> String {
 }
 
 pub fn should_use_swap_observer(mode: AdblockMode) -> bool {
-    mode == AdblockMode::Swap
+    matches!(mode, AdblockMode::Swap | AdblockMode::Vod | AdblockMode::Proxy)
 }
 
 #[cfg(test)]
@@ -2585,30 +2739,29 @@ https://edge-a.hls.ttvnw.net/v1/segment/SEG_12.ts\n";
     }
 
     #[test]
-    fn shadow_player_types_order_and_exponential_backoff_match_android() {
-        assert_eq!(
-            SHADOW_PLAYER_TYPES,
-            &[
-                ("web", "frontpage", false),
-                ("web", "embed", false),
-                ("web", "thunderdome", false),
-                ("android", "autoplay", true),
-                ("web", "picture-by-picture", false),
-            ]
-        );
-        assert_eq!(shadow_warm_backoff_ms(1), 10_000);
-        assert_eq!(shadow_warm_backoff_ms(2), 20_000);
-        assert_eq!(shadow_warm_backoff_ms(3), 40_000);
-        assert_eq!(shadow_warm_backoff_ms(4), 60_000);
-        assert_eq!(shadow_warm_backoff_ms(5), 60_000);
+    fn fallback_proxy_failure_classification_and_cooldowns_match_android_1422() {
+        let ctx = BackupProbeContext::default();
+        let t0 = Instant::now();
+        let mut geo = Vec::new();
 
-        // Classic Swap candidate #0 and #1 are android/autoplay (kd1unb anon -> ue6666)
-        assert_eq!(SWAP_BACKUP_CANDIDATES[0].platform, "android");
-        assert_eq!(SWAP_BACKUP_CANDIDATES[0].player_type, "autoplay");
-        assert_eq!(SWAP_BACKUP_CANDIDATES[0].cid_tag, "kd1unb");
-        assert_eq!(SWAP_BACKUP_CANDIDATES[1].platform, "android");
-        assert_eq!(SWAP_BACKUP_CANDIDATES[1].player_type, "autoplay");
-        assert_eq!(SWAP_BACKUP_CANDIDATES[1].cid_tag, "ue6666");
+        // 1) HTTP 403 -> channel-only geo-block (NOT globally failed)
+        ctx.record_fallback_proxy_failure_at("eu.luminous.dev", 403, &mut geo, t0);
+        assert_eq!(geo, vec!["eu.luminous.dev".to_string()]);
+        assert!(!ctx.is_proxy_failed_at("eu.luminous.dev", t0));
+
+        // 2) Timeout / 429 / 502 / 503 / 504 -> 45s transient cooldown (recovers after 45s)
+        for status in [0u16, 429, 502, 503, 504] {
+            let host = format!("transient-{status}.example");
+            ctx.record_fallback_proxy_failure_at(&host, status, &mut geo, t0);
+            assert!(ctx.is_proxy_failed_at(&host, t0 + Duration::from_secs(44)));
+            assert!(!ctx.is_proxy_failed_at(&host, t0 + Duration::from_secs(46)));
+        }
+
+        // 3) Hard HTTP error (e.g. 500) -> 10-minute cooldown, never shortened by later transient failure
+        ctx.record_fallback_proxy_failure_at("hard.example", 500, &mut geo, t0);
+        ctx.mark_proxy_transient_failed_at("hard.example", t0 + Duration::from_secs(1));
+        assert!(ctx.is_proxy_failed_at("hard.example", t0 + Duration::from_secs(300)));
+        assert!(!ctx.is_proxy_failed_at("hard.example", t0 + Duration::from_secs(601)));
     }
 
     #[test]

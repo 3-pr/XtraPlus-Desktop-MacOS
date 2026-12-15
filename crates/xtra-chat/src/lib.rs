@@ -33,6 +33,22 @@ pub struct BadgeAsset {
     pub title: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheermoteTier {
+    pub min_bits: u32,
+    pub color: String,
+    pub image_url: String,
+    pub hd_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheermoteAsset {
+    pub prefix: String,
+    /// "global" | "channel"
+    pub scope: String,
+    pub tiers: Vec<CheermoteTier>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RoomStateInfo {
     /// -1 = off, 0 = any follower, >0 = follow duration in minutes
@@ -69,6 +85,9 @@ pub struct ChatMessage {
     pub sub_months: Option<u32>,
     pub text: String,
     pub twitch_emotes: Vec<TwitchEmoteRange>,
+    /// Total Bits cheered in this message (`bits` IRCv3 tag), or `0` for regular messages.
+    #[serde(default)]
+    pub bits: u32,
     pub is_notice: bool,
     #[serde(default)]
     pub notice_msg_id: Option<String>,
@@ -128,6 +147,7 @@ pub enum ChatEvent {
     ClearUser(String),
     EmotesLoaded(HashMap<String, ThirdPartyEmote>),
     BadgesLoaded(HashMap<String, BadgeAsset>),
+    CheermotesLoaded(HashMap<String, CheermoteAsset>),
     RoomState(RoomStateInfo),
     UserState(UserStateInfo),
     RaidUpdate(RaidInfo),
@@ -223,6 +243,17 @@ pub fn spawn_chat_session(
         bg_tasks.push(tokio::spawn(async move {
             if let Ok(badges) = fetch_twitch_badges(&ch_bg).await {
                 let _ = tx.send(ChatEvent::BadgesLoaded(badges));
+            }
+        }));
+    }
+
+    // Load global + custom partner Twitch Cheermotes in background (zero auth required!)
+    {
+        let ch_cm = ch.clone();
+        let tx = event_tx.clone();
+        bg_tasks.push(tokio::spawn(async move {
+            if let Ok(cheermotes) = fetch_twitch_cheermotes(&ch_cm).await {
+                let _ = tx.send(ChatEvent::CheermotesLoaded(cheermotes));
             }
         }));
     }
@@ -326,6 +357,7 @@ pub fn spawn_chat_session(
                                         sub_months: None,
                                         text: "You are banned from this chat.".into(),
                                         twitch_emotes: Vec::new(),
+                                        bits: 0,
                                         is_notice: true,
                                         notice_msg_id: Some("msg_banned".into()),
                                         notice_header: None,
@@ -1459,6 +1491,171 @@ pub async fn fetch_twitch_badges(channel_login: &str) -> Result<HashMap<String, 
     Ok(map)
 }
 
+fn default_cheermote_color(bits: u32) -> &'static str {
+    if bits >= 100_000 {
+        "#f3a71a"
+    } else if bits >= 10_000 {
+        "#f43021"
+    } else if bits >= 5_000 {
+        "#0099fe"
+    } else if bits >= 1_000 {
+        "#1db2a5"
+    } else if bits >= 100 {
+        "#9c3ee8"
+    } else {
+        "#979797"
+    }
+}
+
+fn resolve_cheermote_tier_color(bits: u32, palette: &[(u32, String)]) -> String {
+    let mut best: Option<&str> = None;
+    for (threshold, color) in palette {
+        if *threshold <= bits {
+            best = Some(color.as_str());
+        } else {
+            break;
+        }
+    }
+    best.map(str::to_string)
+        .unwrap_or_else(|| default_cheermote_color(bits).to_string())
+}
+
+fn expand_cheermote_url(template: &str, prefix_lower: &str, tier_bits: u32, scale: &str) -> String {
+    template
+        .replace("PREFIX", prefix_lower)
+        .replace("BACKGROUND", "dark")
+        .replace("ANIMATION", "animated")
+        .replace("TIER", &tier_bits.to_string())
+        .replace("SCALE", scale)
+        .replace("EXTENSION", "gif")
+}
+
+fn builtin_default_cheer_asset() -> CheermoteAsset {
+    const TPL: &str = "https://d3aqoihi2n8ty8.cloudfront.net/actions/PREFIX/BACKGROUND/ANIMATION/TIER/SCALE.EXTENSION";
+    let tiers = [1u32, 100, 1_000, 5_000, 10_000, 100_000]
+        .into_iter()
+        .map(|bits| CheermoteTier {
+            min_bits: bits,
+            color: default_cheermote_color(bits).to_string(),
+            image_url: expand_cheermote_url(TPL, "cheer", bits, "2"),
+            hd_url: expand_cheermote_url(TPL, "cheer", bits, "4"),
+        })
+        .collect();
+    CheermoteAsset {
+        prefix: "Cheer".to_string(),
+        scope: "global".to_string(),
+        tiers,
+    }
+}
+
+pub fn parse_twitch_cheermotes_gql(val: &serde_json::Value) -> HashMap<String, CheermoteAsset> {
+    let mut palette: Vec<(u32, String)> = Vec::new();
+    if let Some(colors) = val["data"]["cheerConfig"]["displayConfig"]["colors"].as_array() {
+        for c in colors {
+            let Some(bits) = c["bits"].as_u64().map(|v| v as u32) else {
+                continue;
+            };
+            let Some(col) = c["color"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            palette.push((bits, col.to_string()));
+        }
+        palette.sort_by_key(|(b, _)| *b);
+    }
+
+    let mut map: HashMap<String, CheermoteAsset> = HashMap::new();
+
+    let ingest_groups = |groups: &serde_json::Value,
+                         default_scope: &str,
+                         out: &mut HashMap<String, CheermoteAsset>| {
+        let Some(arr) = groups.as_array() else {
+            return;
+        };
+        for g in arr {
+            let Some(tpl) = g["templateURL"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let Some(nodes) = g["nodes"].as_array() else {
+                continue;
+            };
+            for node in nodes {
+                let Some(prefix) = node["prefix"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let prefix_lower = prefix.to_lowercase();
+                let scope = match node["type"].as_str() {
+                    Some("CUSTOM") => "channel",
+                    _ => default_scope,
+                };
+                let mut tiers: Vec<CheermoteTier> = Vec::new();
+                if let Some(t_arr) = node["tiers"].as_array() {
+                    for t in t_arr {
+                        let Some(bits) = t["bits"].as_u64().map(|v| v as u32) else {
+                            continue;
+                        };
+                        if bits == 0 {
+                            continue;
+                        }
+                        tiers.push(CheermoteTier {
+                            min_bits: bits,
+                            color: resolve_cheermote_tier_color(bits, &palette),
+                            image_url: expand_cheermote_url(tpl, &prefix_lower, bits, "2"),
+                            hd_url: expand_cheermote_url(tpl, &prefix_lower, bits, "4"),
+                        });
+                    }
+                }
+                if tiers.is_empty() {
+                    continue;
+                }
+                tiers.sort_by_key(|t| t.min_bits);
+                out.insert(
+                    prefix_lower,
+                    CheermoteAsset {
+                        prefix: prefix.to_string(),
+                        scope: scope.to_string(),
+                        tiers,
+                    },
+                );
+            }
+        }
+    };
+
+    ingest_groups(&val["data"]["cheerConfig"]["groups"], "global", &mut map);
+    ingest_groups(
+        &val["data"]["user"]["cheer"]["cheerGroups"],
+        "global",
+        &mut map,
+    );
+
+    map.entry("cheer".to_string())
+        .or_insert_with(builtin_default_cheer_asset);
+    map
+}
+
+pub async fn fetch_twitch_cheermotes(channel_login: &str) -> Result<HashMap<String, CheermoteAsset>> {
+    let client = shared_chat_http();
+    let gql_body = serde_json::json!({
+        "query": "query($login:String!){cheerConfig{displayConfig{colors{bits color}} groups{templateURL nodes{prefix type tiers{bits}}}} user(login:$login){cheer{cheerGroups{templateURL nodes{prefix type tiers{bits}}}}}}",
+        "variables": { "login": channel_login.trim().to_lowercase() }
+    });
+    let resp = client
+        .post("https://gql.twitch.tv/gql")
+        .header("Client-ID", "kimne78kx3ncx6brgo4mv6wki5h1ko")
+        .json(&gql_body)
+        .send()
+        .await?;
+    let val: serde_json::Value = resp.json().await?;
+    Ok(parse_twitch_cheermotes_gql(&val))
+}
+
 fn unescape_irc_tag(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars();
@@ -1655,6 +1852,11 @@ pub fn parse_irc_line(line: &str) -> Option<ChatMessage> {
     }
 
     let twitch_emotes = parse_twitch_emotes_tag(tags.get("emotes").copied().unwrap_or(""));
+    let bits = tags
+        .get("bits")
+        .copied()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
 
     let raw_color = tags.get("color").copied().unwrap_or("");
     let raw_color_rgb = parse_hex_color(raw_color).unwrap_or_else(|| deterministic_color(&sender_login));
@@ -1691,6 +1893,7 @@ pub fn parse_irc_line(line: &str) -> Option<ChatMessage> {
         sub_months,
         text,
         twitch_emotes,
+        bits,
         is_notice,
         notice_msg_id: effective_notice_msg_id(&tags).map(String::from),
         notice_header,
@@ -2115,5 +2318,74 @@ mod tests {
         assert_eq!(sm.notice_params.get("months").map(String::as_str), Some("83"));
         assert_eq!(sm.notice_params.get("streak").map(String::as_str), Some("31"));
         assert_eq!(sm.text, "Presque 7 ans de sub");
+    }
+
+    #[test]
+    fn parses_irc_privmsg_bits_tag_and_cheermote_gql_global_and_partner() {
+        let cheer_irc = "@badges=bits/100;bits=100;color=#1E90FF;display-name=Icy;id=msg-cheer-1;tmi-sent-ts=1797000000000 :icy!icy@icy.tmi.twitch.tv PRIVMSG #lirik :Cheer100 I looked into it";
+        let cm = parse_irc_line(cheer_irc).expect("cheer privmsg parses");
+        assert_eq!(cm.bits, 100);
+        assert_eq!(cm.text, "Cheer100 I looked into it");
+
+        let fake_irc = "@badges=subscriber/12;color=#1E90FF;display-name=Troll;id=msg-nocheer;tmi-sent-ts=1797000000001 :troll!troll@troll.tmi.twitch.tv PRIVMSG #lirik :Cheer10000 fake";
+        let fm = parse_irc_line(fake_irc).expect("non-cheer privmsg parses");
+        assert_eq!(fm.bits, 0);
+
+        let gql_sample = serde_json::json!({
+            "data": {
+                "cheerConfig": {
+                    "displayConfig": {
+                        "colors": [
+                            { "bits": 1, "color": "#979797" },
+                            { "bits": 100, "color": "#9c3ee8" },
+                            { "bits": 1000, "color": "#1db2a5" }
+                        ]
+                    },
+                    "groups": [{
+                        "templateURL": "https://d3aqoihi2n8ty8.cloudfront.net/actions/PREFIX/BACKGROUND/ANIMATION/TIER/SCALE.EXTENSION",
+                        "nodes": [{
+                            "prefix": "Cheer",
+                            "type": "GLOBAL_FIRST_PARTY",
+                            "tiers": [{ "bits": 1 }, { "bits": 100 }, { "bits": 1000 }]
+                        }]
+                    }]
+                },
+                "user": {
+                    "cheer": {
+                        "cheerGroups": [{
+                            "templateURL": "https://d3aqoihi2n8ty8.cloudfront.net/partner-actions/26301881/uuid-1/TIER/BACKGROUND/ANIMATION/SCALE.EXTENSION",
+                            "nodes": [{
+                                "prefix": "sodaCheer",
+                                "type": "CUSTOM",
+                                "tiers": [{ "bits": 1 }, { "bits": 100 }]
+                            }]
+                        }]
+                    }
+                }
+            }
+        });
+        let map = parse_twitch_cheermotes_gql(&gql_sample);
+        let cheer = &map["cheer"];
+        assert_eq!(cheer.prefix, "Cheer");
+        assert_eq!(cheer.scope, "global");
+        assert_eq!(cheer.tiers.len(), 3);
+        assert_eq!(cheer.tiers[1].min_bits, 100);
+        assert_eq!(cheer.tiers[1].color, "#9c3ee8");
+        assert_eq!(
+            cheer.tiers[1].image_url,
+            "https://d3aqoihi2n8ty8.cloudfront.net/actions/cheer/dark/animated/100/2.gif"
+        );
+        assert_eq!(
+            cheer.tiers[1].hd_url,
+            "https://d3aqoihi2n8ty8.cloudfront.net/actions/cheer/dark/animated/100/4.gif"
+        );
+
+        let partner = &map["sodacheer"];
+        assert_eq!(partner.prefix, "sodaCheer");
+        assert_eq!(partner.scope, "channel");
+        assert_eq!(
+            partner.tiers[1].image_url,
+            "https://d3aqoihi2n8ty8.cloudfront.net/partner-actions/26301881/uuid-1/100/dark/animated/2.gif"
+        );
     }
 }

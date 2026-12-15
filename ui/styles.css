@@ -4928,6 +4928,23 @@ html[data-theme="light"] .chat-badge-tooltip.below::after {
   display: inline-block;
   cursor: pointer;
 }
+.chat-cheermote {
+  display: inline;
+  white-space: nowrap;
+  font-weight: 700;
+}
+.chat-cheermote-img {
+  height: var(--chat-emote-h, 26px);
+  margin: -4px 1px 0 2px;
+}
+.chat-cheermote-amt {
+  font-weight: 700;
+  margin-right: 2px;
+}
+.chat-cheermote.is-reply .chat-cheermote-amt {
+  font-size: 11px;
+  margin-left: 1px;
+}
 .chat-emote-tooltip {
   position: fixed;
   z-index: 9998;
@@ -5026,11 +5043,13 @@ html[data-theme="light"] .chat-emote-tooltip.below::after {
 .cet-prov-pill.prov-bttv { background: rgba(225, 29, 72, 0.24); color: #fda4af; }
 .cet-prov-pill.prov-ffz { background: rgba(34, 197, 94, 0.24); color: #86efac; }
 .cet-prov-pill.prov-zw { background: rgba(250, 204, 21, 0.2); color: #fde047; }
+.cet-prov-pill.prov-bits { background: rgba(156, 62, 232, 0.28); color: #d8b4fe; }
 html[data-theme="light"] .cet-prov-pill.prov-twitch { background: rgba(145, 70, 255, 0.14); color: #6d28d9; }
 html[data-theme="light"] .cet-prov-pill.prov-7tv { background: rgba(2, 132, 199, 0.14); color: #0369a1; }
 html[data-theme="light"] .cet-prov-pill.prov-bttv { background: rgba(225, 29, 72, 0.14); color: #be123c; }
 html[data-theme="light"] .cet-prov-pill.prov-ffz { background: rgba(22, 163, 74, 0.14); color: #15803d; }
 html[data-theme="light"] .cet-prov-pill.prov-zw { background: rgba(202, 138, 4, 0.14); color: #a16207; }
+html[data-theme="light"] .cet-prov-pill.prov-bits { background: rgba(156, 62, 232, 0.14); color: #7e22ce; }
 .cet-author {
   font-size: 11px;
   color: var(--muted);

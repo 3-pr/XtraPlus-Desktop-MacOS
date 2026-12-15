@@ -14,6 +14,22 @@ pub const WEB_CLIENT_ID: &str = "kimne78kx3ncx6brgo4mv6wki5h1ko";
 pub const ANDROID_CLIENT_ID: &str = "kd1unb4b3q4t58fwlpcbzcbnm76a8fp";
 pub const DEVICE_AUTH_CLIENT_ID: &str = "ue6666qo983tsx6so1t0vnawi233wa";
 
+static ANONYMOUS_BACKUP_DEVICE_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Stable session-scoped anonymous `X-Device-Id` for signed-out backup probes (exact Android
+/// `TwitchApiHelper.getAnonymousBackupDeviceId()` / VAFT `SignedOutDeviceID` parity): created once
+/// per app session instead of sending a brand-new unknown device ID on every probe.
+pub fn anonymous_backup_device_id() -> &'static str {
+    ANONYMOUS_BACKUP_DEVICE_ID.get_or_init(|| Uuid::new_v4().simple().to_string())
+}
+
+/// Exact Android `TwitchApiHelper.usesWebClientIdForPlatform(platform)` parity:
+/// `web`, `ios`, `ps5`, and empty/other non-Android platforms use the Web Client-ID (`kimne78...`),
+/// while `android` uses an Android Client-ID (`kd1unb...` or explicit `ue6666...` override).
+pub fn uses_web_client_id_for_platform(platform: &str) -> bool {
+    !platform.trim().eq_ignore_ascii_case("android")
+}
+
 #[derive(Debug, Clone)]
 pub enum TwitchTarget {
     Channel(String),
@@ -78,6 +94,8 @@ pub struct VodChatComment {
     pub badge_pairs: Vec<(String, String)>,
     pub text: String,
     pub twitch_emotes: Vec<VodCommentEmote>,
+    #[serde(default)]
+    pub bits: u32,
     pub is_mod: bool,
     pub is_vip: bool,
     pub is_broadcaster: bool,
@@ -257,6 +275,13 @@ impl TwitchClient {
 
     pub fn web_client_id(&self) -> &str {
         &self.web_client_id
+    }
+
+    pub fn has_web_token(&self) -> bool {
+        self.web_token
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
     }
 
     pub fn android_client_id(&self) -> &str {
@@ -1770,15 +1795,16 @@ impl TwitchClient {
             use_android_client,
             include_account_token,
             None,
-            false,
+            None,
         )
         .await
     }
 
     /// Extended PlaybackAccessToken fetcher supporting:
-    /// - Exact `TwitchApiHelper.kt` Client-ID <-> OAuth token separation (NEVER sends `code_token` with `kimne78...` or `web_token` with `ue6666...`/`kd1unb...`!)
-    /// - Explicit `client_id_override` (e.g. `DEVICE_AUTH_CLIENT_ID` `ue6666...` for Android TV `android/autoplay` parity)
-    /// - `with_random_device_id`: injects a fresh random 32-hex `X-Device-Id` (exact `PlayerRepository.kt:132` parity for Classic Swap backup isolation!)
+    /// - Exact `TwitchApiHelper.kt` Client-ID <-> platform & OAuth separation
+    /// - Explicit `client_id_override` (e.g. `ANDROID_CLIENT_ID` `kd1unb...` or `DEVICE_AUTH_CLIENT_ID` `ue6666...`)
+    /// - `device_id_override`: `None` on primary streams (no random `X-Device-Id`), `Some(anonymous_backup_device_id())`
+    ///   on anonymous backup probes (VAFT `SignedOutDeviceID` parity).
     pub async fn fetch_stream_playback_token_ex(
         &self,
         channel_login: &str,
@@ -1787,12 +1813,13 @@ impl TwitchClient {
         use_android_client: bool,
         include_account_token: bool,
         client_id_override: Option<&str>,
-        with_random_device_id: bool,
+        device_id_override: Option<&str>,
     ) -> Result<PlaybackToken> {
+        let is_android = use_android_client || !uses_web_client_id_for_platform(platform);
         let mut effective_client_id = client_id_override
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or(if use_android_client {
+            .unwrap_or(if is_android {
                 self.android_client_id.as_str()
             } else {
                 self.web_client_id.as_str()
@@ -1802,7 +1829,7 @@ impl TwitchClient {
         // - Web client (`kimne78...`): ONLY `web_token` (NEVER `code_token`, which belongs to `ue6666...` -> HTTP 401!)
         // - Android client: ONLY `code_token` paired with `DEVICE_AUTH_CLIENT_ID` (`ue6666...`) — NEVER `web_token`!
         let tok = if include_account_token {
-            if use_android_client || effective_client_id == DEVICE_AUTH_CLIENT_ID {
+            if is_android || effective_client_id == DEVICE_AUTH_CLIENT_ID {
                 let code = self.code_token.as_deref().filter(|s| !s.is_empty());
                 if code.is_some() && effective_client_id != DEVICE_AUTH_CLIENT_ID {
                     effective_client_id = DEVICE_AUTH_CLIENT_ID;
@@ -1822,7 +1849,7 @@ impl TwitchClient {
                 player_type,
                 effective_client_id,
                 tok,
-                with_random_device_id,
+                device_id_override,
             )
             .await?;
 
@@ -1831,7 +1858,7 @@ impl TwitchClient {
             let anon_cid = client_id_override
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .unwrap_or(if use_android_client {
+                .unwrap_or(if is_android {
                     self.android_client_id.as_str()
                 } else {
                     self.web_client_id.as_str()
@@ -1843,7 +1870,7 @@ impl TwitchClient {
                     player_type,
                     anon_cid,
                     None,
-                    with_random_device_id,
+                    device_id_override,
                 )
                 .await
             {
@@ -1860,14 +1887,10 @@ impl TwitchClient {
         player_type: &str,
         client_id: &str,
         auth_token: Option<&str>,
-        with_random_device_id: bool,
+        device_id_override: Option<&str>,
     ) -> Result<PlaybackToken> {
         let login = channel_login.trim().to_lowercase();
-        let random_device_id = if with_random_device_id {
-            Some(Uuid::new_v4().simple().to_string())
-        } else {
-            None
-        };
+        let effective_device_id = device_id_override.map(str::trim).filter(|s| !s.is_empty());
 
         // 1. Primary path: exact XtraPlus persistedQuery (`PlaybackAccessToken`)
         let persisted_body = json!({
@@ -1893,7 +1916,7 @@ impl TwitchClient {
             .post(GQL_URL)
             .header("Client-Id", client_id)
             .json(&persisted_body);
-        if let Some(ref did) = random_device_id {
+        if let Some(did) = effective_device_id {
             req = req.header("X-Device-Id", did);
         }
         if let Some(t) = auth_token.filter(|s| !s.is_empty()) {
@@ -1941,7 +1964,7 @@ impl TwitchClient {
             .post(GQL_URL)
             .header("Client-Id", client_id)
             .json(&fallback_body);
-        if let Some(ref did) = random_device_id {
+        if let Some(did) = effective_device_id {
             req2 = req2.header("X-Device-Id", did);
         }
         if let Some(t) = auth_token.filter(|s| !s.is_empty()) {
@@ -5994,6 +6017,7 @@ pub fn parse_vod_comments_page(data: &Value) -> VodCommentsPage {
                 }
             }
 
+            let bits = msg["bitsSpent"].as_u64().unwrap_or(0) as u32;
             let raw_rgb = parse_vod_hex_rgb(msg["userColor"].as_str(), &sender_login);
             comments.push(VodChatComment {
                 id,
@@ -6008,6 +6032,7 @@ pub fn parse_vod_comments_page(data: &Value) -> VodCommentsPage {
                 badge_pairs,
                 text,
                 twitch_emotes,
+                bits,
                 is_mod,
                 is_vip,
                 is_broadcaster,
@@ -6117,5 +6142,21 @@ mod tests {
         assert_eq!(c.twitch_emotes[0].id, "25");
         assert_eq!(c.twitch_emotes[0].start, 5);
         assert_eq!(c.twitch_emotes[0].end, 9);
+    }
+
+    #[test]
+    fn android_session_device_id_and_platform_client_id_rules() {
+        let id1 = anonymous_backup_device_id();
+        let id2 = anonymous_backup_device_id();
+        assert_eq!(id1.len(), 32);
+        assert!(id1.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(id1, id2);
+
+        assert!(uses_web_client_id_for_platform("web"));
+        assert!(uses_web_client_id_for_platform("ios"));
+        assert!(uses_web_client_id_for_platform("ps5"));
+        assert!(uses_web_client_id_for_platform(""));
+        assert!(!uses_web_client_id_for_platform("android"));
+        assert!(!uses_web_client_id_for_platform("ANDROID"));
     }
 }

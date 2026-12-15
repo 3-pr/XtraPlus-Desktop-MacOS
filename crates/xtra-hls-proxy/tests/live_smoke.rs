@@ -16,8 +16,8 @@ async fn live_verify_all_three_adblock_modes() {
     let ch = &streams[0].channel_login;
     println!("\n=== LIVE VERIFICATION ON: {ch} ({} viewers) ===", streams[0].viewer_count);
 
-    // 1. Test ALL 3 MODES end-to-end via HlsProxyServer
-    for mode in [AdblockMode::SwapPlus, AdblockMode::Swap, AdblockMode::Vod] {
+    // 1. Test unified Swap + VOD modes end-to-end via HlsProxyServer
+    for mode in [AdblockMode::Swap, AdblockMode::Vod] {
         cfg.adblock_mode = mode;
         let proxy = HlsProxyServer::start(twitch.clone(), cfg.clone()).await.unwrap();
         let master_url = proxy.live_url(ch, false);
@@ -48,7 +48,7 @@ async fn live_verify_all_three_adblock_modes() {
             st.shadow_source_label,
             st.current_quality
         );
-        if mode == AdblockMode::SwapPlus || mode == AdblockMode::Vod {
+        if mode == AdblockMode::Vod {
             assert_eq!(p.verdict, PlaylistVerdict::Clean, "Mode {mode:?} MUST be Clean!");
             assert!(!p.has_active_ad_at_live_edge, "Mode {mode:?} MUST NOT leak ads!");
         }

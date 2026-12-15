@@ -3,9 +3,9 @@ use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AdblockMode {
-    /// Continuous shadow HLS stream splicing (H.264 1080p60 smooth, zero reloads)
-    SwapPlus,
-    /// Classic backup player swap (VAFT-style, preserves 1440p/4K HEVC on main)
+    /// Unified Swap ad blocker (VAFT 2026 + automatic regional HLS proxy fallback, preserves 1440p/4K HEVC/AV1).
+    /// Retired `SwapPlus` configs automatically migrate to `Swap` on load (XtraPlus 1.4.22 parity).
+    #[serde(alias = "SwapPlus")]
     Swap,
     /// Ongoing live CDN VOD (`index-dvr.m3u8`, ~30s behind live, zero server ads, 1440p/4K)
     Vod,
@@ -24,7 +24,6 @@ impl Default for AdblockMode {
 impl AdblockMode {
     pub fn label(&self) -> &'static str {
         match self {
-            Self::SwapPlus => "Swap+ (Shadow HLS)",
             Self::Swap => "Swap / VAFT",
             Self::Vod => "Adblock (VOD)",
             Self::Proxy => "Proxy",
@@ -34,7 +33,6 @@ impl AdblockMode {
 
     pub fn short_label(&self) -> &'static str {
         match self {
-            Self::SwapPlus => "Swap+",
             Self::Swap => "Swap",
             Self::Vod => "VOD",
             Self::Proxy => "Proxy",
@@ -43,7 +41,7 @@ impl AdblockMode {
     }
 
     pub fn all() -> &'static [Self] {
-        &[Self::SwapPlus, Self::Swap, Self::Vod, Self::Proxy, Self::Off]
+        &[Self::Swap, Self::Vod, Self::Proxy, Self::Off]
     }
 }
 
@@ -1110,5 +1108,26 @@ mod tests {
         assert_eq!(parsed.player.multistream_custom_caps, [0, 720, 720, 480, 480]);
         assert!(!parsed.chat.auto_claim_drops_enabled);
         assert!(!parsed.discord_rpc.enabled);
+    }
+
+    #[test]
+    fn retired_swap_plus_config_auto_migrates_to_swap_without_affecting_other_modes() {
+        let mut val = serde_json::to_value(AppConfig::default()).expect("serialize");
+        val["adblock_mode"] = serde_json::Value::String("SwapPlus".to_string());
+        let migrated: AppConfig = serde_json::from_value(val).expect("deserialize SwapPlus");
+        assert_eq!(migrated.adblock_mode, AdblockMode::Swap);
+        let reserialized = serde_json::to_value(&migrated).expect("re-serialize");
+        assert_eq!(reserialized["adblock_mode"], "Swap");
+
+        for (raw, expected) in [
+            ("Swap", AdblockMode::Swap),
+            ("Vod", AdblockMode::Vod),
+            ("Proxy", AdblockMode::Proxy),
+            ("Off", AdblockMode::Off),
+        ] {
+            let mode: AdblockMode = serde_json::from_str(&format!("\"{raw}\"")).expect("mode");
+            assert_eq!(mode, expected);
+        }
+        assert_eq!(AdblockMode::all(), &[AdblockMode::Swap, AdblockMode::Vod, AdblockMode::Proxy, AdblockMode::Off]);
     }
 }

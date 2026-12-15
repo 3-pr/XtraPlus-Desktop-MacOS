@@ -42,7 +42,7 @@ A fast, lightweight, feature-rich native Windows desktop client for Twitch, buil
 
 Grab the ready-to-use Windows installer from the **[Releases](https://github.com/razeNFR/XtraPlus-Desktop/releases/latest)** page:
 
-- **`XtraPlus-Desktop-Setup-0.2.8.exe`** — standard Windows installer (custom install folder, optional Desktop & Start Menu shortcuts, live install progress log).
+- **`XtraPlus-Desktop-Setup-0.2.11.exe`** — standard Windows installer (custom install folder, optional Desktop & Start Menu shortcuts, live install progress log).
 - **Built-in auto-updater:** automatically checks GitHub Releases on startup (or manually in **Settings → About**), verifies download integrity (SHA-256), and launches the installer seamlessly while preserving your Twitch account, settings, and local watch statistics.
 
 > [!NOTE]
@@ -55,16 +55,16 @@ Grab the ready-to-use Windows installer from the **[Releases](https://github.com
 ### Playback & Video Engine
 - **Hardware-Accelerated Decoding:** Native **H.264**, **HEVC (H.265)**, and **AV1** up to **1440p60 / 4K60** via Chromium GPU acceleration, plus automatic NVIDIA DRS G-SYNC Fix profile for stutter-free 60 fps playback.
 - **Built-in Local Rust HLS Proxy & Ad-Blocking:**
-  - **Swap** — Full 1440p/4K HEVC/AV1 support with clean backup stream failover during ad breaks.
-  - **Swap+** — Seamless 1080p60 continuous shadow stream splicing.
-  - Optional custom **HLS Proxy** (Luminous / Nadeko / custom) and **HTTP / SOCKS** network proxy support.
+  - **Swap** — Full 1440p/4K HEVC/AV1 support with clean backup stream failover and automatic regional proxy fallback during ad breaks.
+  - **Live VOD** — Plays the live CDN archive with zero server ads when channel VODs are enabled.
+  - Optional custom **HLS Proxy** (Luminous / Nadeko / PerfProd / custom) and **HTTP / SOCKS** network proxy support.
 - **Audio-Only Mode (0% GPU Video Decode):** Native Twitch `audio_only` AAC track with a dedicated frosted Audio stage screen and a compact Spotify-style floating mini-bar when browsing the app.
 - **Live DVR & 160p Hover Previews:** Rewind live broadcasts directly on the timeline with decoded 160p thumbnail previews on hover.
 - **VOD Enhancements:** Subscriber-only VOD playback via CloudFront, automatic DMCA muted-audio segment recovery, playback speed control, and optional Twitch resume sync.
 - **Audio Processing:** Calibrated audio normalization (compressor) and per-streamer saved volume levels.
 
 ### Multi-Tasking
-- **Multi-Window Popout (Multi-Monitor):** Open any live stream in its own independent Windows window (via the **New window** button, right-click menu, hover button, or middle-click) with the full XtraPlus player, audio normalization, Swap/Swap+ ad-blocking, Always-on-Top pin, collapsible independent chat, and smooth zero-gap handoff back and forth.
+- **Multi-Window Popout (Multi-Monitor):** Open any live stream in its own independent Windows window (via the **New window** button, right-click menu, hover button, or middle-click) with the full XtraPlus player, audio normalization, Swap ad-blocking, Always-on-Top pin, collapsible independent chat, and smooth zero-gap handoff back and forth.
 - **Multi-Stream:** Watch up to 6 live streams simultaneously in flexible layouts (Auto Grid, Focus, Cinema, Side-by-Side, Stacked) with Smart Auto quality, saved channel groups, double-click expand/swap, and instant chat switching.
 - **Overlay PiP & Frameless Windows PiP:** Pin 1–2 draggable/resizable overlay streams directly on top of the main player (double-click to swap), or pop out a frameless Always-On-Top Windows PiP window.
 - **Floating Cinema Mini-Player:** Draggable, corner-snapping mini-player while browsing Home, Categories, or Following.
@@ -114,7 +114,7 @@ npm run dist:installer
 |---|---|---|
 | Desktop Shell & UI | Electron 45 (Chromium 156) + Vanilla JS/CSS + `hls.js` | Hardware video decoding, player HUD, chat, Multi-Stream, PiP |
 | Native Backend | Rust (`xtra-backend`) | Local JSON-RPC IPC, SQLite storage, NVIDIA DRS profile |
-| HLS Proxy | Rust (`xtra-hls-proxy`) | Local playlist interception, Swap / Swap+ ad-blocking, Live DVR, Audio-Only, DMCA recovery |
+| HLS Proxy | Rust (`xtra-hls-proxy`) | Local playlist interception, Swap ad-blocking, Live DVR, Audio-Only, DMCA recovery |
 | Twitch Client | Rust (`xtra-twitch`) | GraphQL, Usher v2, Drops, Channel Points, Polls/Predictions, Hype Train |
 | Chat Engine | Rust (`xtra-chat`) | IRCv3 WebSocket, PubSub events, 7TV / BTTV / FFZ / Twitch emotes & badges |
 
