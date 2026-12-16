@@ -252,6 +252,8 @@ export default {
   set_boost200_desc: 'Libera o controle deslizante e a roda do mouse até 200% (ganho WebAudio).',
   set_per_vol: 'Lembrar volume por streamer',
   set_per_vol_desc: 'Salva automaticamente seu nível de volume preferido para cada canal.',
+  set_wheel_vol: 'Ajustar volume com a roda do mouse',
+  set_wheel_vol_desc: 'Permite alterar o volume usando a roda do mouse sobre os reprodutores de vídeo. Desative para rolar a página normalmente sem alterar o volume.',
   set_wheel_step: 'Passo de volume na roda do mouse',
   set_wheel_step_desc: 'Incremento de volume por giro da roda (reprodutor solo, mini-reprodutor e Multi-Stream).',
   set_hud_qual: 'Mostrar selo de qualidade ao vivo no HUD',
@@ -923,6 +925,10 @@ export default {
   set_adapt_max_desc: "Velocidade máxima de reprodução para diminuir o atraso ao vivo (1.03×–1.05×)",
   set_adapt_min: "Velocidade mínima de recuperação",
   set_adapt_min_desc: "Velocidade mínima de reprodução para reencher um buffer baixo (0.95×–0.97×)",
+  set_custom_buf_entry: "Buffer mínimo inicial",
+  set_custom_buf_entry_desc: "Reserva mínima de vídeo carregada antes de iniciar a transmissão ao vivo (1.00s–5.00s).",
+  set_custom_buf_target: "Buffer mínimo alvo",
+  set_custom_buf_target_desc: "Piso de buffer mantido durante a reprodução pela velocidade adaptativa e pelo botão Ao vivo (1.00s–5.00s).",
 
   // Discord Rich Presence
   set_cat_discord: "Discord",

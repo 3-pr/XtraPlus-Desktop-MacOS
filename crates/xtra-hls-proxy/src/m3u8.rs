@@ -950,7 +950,9 @@ fn classify_segment(
         }
     }
     let ul = uri.to_ascii_lowercase();
+    let tl_seg = title.to_ascii_lowercase();
     let medium_ad = NUMERIC_AD_TITLE_RE.is_match(title)
+        || tl_seg.contains("slate")
         || ul.contains("/stitched/")
         || ul.contains("amazon-adsystem")
         || ul.contains("/ad/")
@@ -1237,12 +1239,36 @@ const KNOWN_AD_BRANDS: &[&str] = &[
     "vast",
 ];
 
-/// Exact port of XtraPlus Android `ExoPlayerService.isAdSegmentMeta` (`ExoPlayerService.kt:6224-6257`).
+/// Exact port of XtraPlus Android 1.4.23 `ExoPlayerService.isPlaylistStreamSourceNonLive`:
+/// Returns `true` when the latest `X-TV-TWITCH-STREAM-SOURCE` tag marks the playlist as non-live
+/// (e.g. Twitch's purple "Commercial break in progress" `slate` or `ad` stream), while ignoring stale
+/// earlier non-live tags once a newer `X-TV-TWITCH-STREAM-SOURCE="live"` tag appears.
+pub fn is_playlist_stream_source_non_live(playlist_text: &str) -> bool {
+    let mut non_live = false;
+    for raw in playlist_text.lines() {
+        let trimmed = raw.trim();
+        if trimmed
+            .to_ascii_lowercase()
+            .contains("x-tv-twitch-stream-source")
+        {
+            let lower = trimmed.to_ascii_lowercase();
+            let is_live = lower.contains("x-tv-twitch-stream-source=\"live\"")
+                || lower.contains("x-tv-twitch-stream-source=live");
+            non_live = !is_live;
+        }
+    }
+    non_live
+}
+
+/// Exact port of XtraPlus Android 1.4.23 `ExoPlayerService.isAdSegmentMeta`:
+/// classifies stitched URLs, 19 ad brands, `slate` titles, non-live `stream_source_not_live` playlists,
+/// and open or bounded ad DATERANGE windows.
 pub fn is_classic_swap_ad_segment(
     segment_title: &str,
     segment_url: &str,
     segment_start_ms: Option<i64>,
     ad_ranges: &[(i64, Option<i64>)],
+    stream_source_not_live: bool,
 ) -> bool {
     let url = segment_url.to_ascii_lowercase();
     if url.contains("/stitched/") || url.contains("stitched-ad") || url.contains("twitch-stitched-ad") {
@@ -1259,9 +1285,13 @@ pub fn is_classic_swap_ad_segment(
             || lower_title.contains("commercial")
             || lower_title.contains("preroll")
             || lower_title.contains("midroll")
+            || lower_title.contains("slate")
         {
             return true;
         }
+    }
+    if stream_source_not_live && !is_explicit_live_title {
+        return true;
     }
     if let Some(start_ms) = segment_start_ms {
         for &(range_start, range_end) in ad_ranges {
@@ -1343,6 +1373,7 @@ pub fn classic_swap_playlist_has_ad(
     check_all_segments: bool,
 ) -> bool {
     let lines: Vec<&str> = playlist_text.lines().collect();
+    let stream_source_not_live = is_playlist_stream_source_non_live(playlist_text);
     let mut ad_ranges: Vec<(i64, Option<i64>)> = Vec::with_capacity(4);
     for raw in &lines {
         let trimmed = raw.trim();
@@ -1372,7 +1403,13 @@ pub fn classic_swap_playlist_has_ad(
                 let abs = resolve_url(base_url, pref_uri);
                 let seg_pdt = last_pdt_ms.map(|b| b + elapsed_since_pdt_ms.round() as i64);
                 elapsed_since_pdt_ms += 2000.0;
-                let is_ad = is_classic_swap_ad_segment("", &abs, seg_pdt, &ad_ranges);
+                let is_ad = is_classic_swap_ad_segment(
+                    "",
+                    &abs,
+                    seg_pdt,
+                    &ad_ranges,
+                    stream_source_not_live,
+                );
                 saw_any_segment = true;
                 last_segment_is_ad = is_ad;
                 if check_all_segments && is_ad {
@@ -1417,7 +1454,13 @@ pub fn classic_swap_playlist_has_ad(
         let seg_pdt =
             cur_pdt_ms.or_else(|| last_pdt_ms.map(|b| b + elapsed_since_pdt_ms.round() as i64));
         elapsed_since_pdt_ms += cur_dur_ms;
-        let is_ad = is_classic_swap_ad_segment(&cur_title, &abs, seg_pdt, &ad_ranges);
+        let is_ad = is_classic_swap_ad_segment(
+            &cur_title,
+            &abs,
+            seg_pdt,
+            &ad_ranges,
+            stream_source_not_live,
+        );
         saw_any_segment = true;
         last_segment_is_ad = is_ad;
         cur_title.clear();
@@ -1503,20 +1546,54 @@ pub fn pick_classic_swap_variant(
     Some((filtered, chosen.clone()))
 }
 
-/// Exact Rust port of XtraPlus Android `ExoPlayerService.isBackupMediaPlaylistClean`:
-/// Verifies in the background that a candidate media playlist contains playable live segments
-/// and zero ad segments (including stitched ads, brand titles, ad date-range windows, prefetch ads,
-/// and open-ended/unbounded ad `EXT-X-DATERANGE` tags lacking `END-DATE` / `DURATION` / `PLANNED-DURATION`).
-pub fn is_backup_media_playlist_clean(media_url: &str, media_text: &str) -> bool {
+/// Exact Rust port of XtraPlus Android 1.4.23 `ExoPlayerService.inspectBackupMediaPlaylistCleanReason`:
+/// Returns `None` when clean, or a compact diagnostic reason string (`empty_text`, `no_segments`,
+/// `verdict=... segs=... adSegs=... lastIsAd=... prefetchAds=... titles=[...]`, or `unboundedAdRange`).
+pub fn inspect_backup_media_playlist_clean_reason(
+    media_url: &str,
+    media_text: &str,
+) -> Option<String> {
     if media_text.trim().is_empty() {
-        return false;
+        return Some("empty_text".to_string());
     }
     let parsed = parse_media_playlist(media_url, media_text);
-    if parsed.verdict != PlaylistVerdict::Clean
-        || parsed.prefetch_ad_count > 0
-        || parsed.segments.is_empty()
-    {
-        return false;
+    if parsed.segments.is_empty() {
+        return Some("no_segments".to_string());
+    }
+    if parsed.verdict != PlaylistVerdict::Clean || parsed.prefetch_ad_count > 0 {
+        let ad_segs = parsed
+            .segments
+            .iter()
+            .filter(|s| s.class == SegmentClass::Ad)
+            .count();
+        let last_is_ad = parsed
+            .segments
+            .last()
+            .map(|s| s.class == SegmentClass::Ad)
+            .unwrap_or(false);
+        let mut distinct_titles: Vec<&str> = Vec::new();
+        for seg in &parsed.segments {
+            let t = seg.title.trim();
+            if !t.is_empty() && !distinct_titles.contains(&t) {
+                distinct_titles.push(t);
+                if distinct_titles.len() >= 3 {
+                    break;
+                }
+            }
+        }
+        let verdict_lbl = match parsed.verdict {
+            PlaylistVerdict::Clean => "CLEAN",
+            PlaylistVerdict::PartialAd => "PARTIAL_AD",
+            PlaylistVerdict::FullAd => "FULL_AD",
+            PlaylistVerdict::Empty => "EMPTY",
+            PlaylistVerdict::Master => "MASTER",
+        };
+        return Some(format!(
+            "verdict={verdict_lbl} segs={} adSegs={ad_segs} lastIsAd={last_is_ad} prefetchAds={} titles=[{}]",
+            parsed.segments.len(),
+            parsed.prefetch_ad_count,
+            distinct_titles.join(",")
+        ));
     }
     let has_unbounded_ad_range = media_text.lines().any(|raw| {
         let t = raw.trim();
@@ -1532,7 +1609,19 @@ pub fn is_backup_media_playlist_clean(media_url: &str, media_text: &str) -> bool
             || lower.contains("planned-duration=");
         is_ad && !has_bound
     });
-    !has_unbounded_ad_range
+    if has_unbounded_ad_range {
+        Some("unboundedAdRange".to_string())
+    } else {
+        None
+    }
+}
+
+/// Exact Rust port of XtraPlus Android 1.4.23 `ExoPlayerService.isBackupMediaPlaylistClean`:
+/// Verifies in the background that a candidate media playlist contains playable live segments
+/// and zero ad segments (including stitched ads, brand titles, slate/purple screens, ad date-range
+/// windows, prefetch ads, and open-ended/unbounded ad `EXT-X-DATERANGE` tags).
+pub fn is_backup_media_playlist_clean(media_url: &str, media_text: &str) -> bool {
+    inspect_backup_media_playlist_clean_reason(media_url, media_text).is_none()
 }
 
 #[cfg(test)]
@@ -1693,12 +1782,26 @@ https://cdn.ttvnw.net/v1/segment/CvgC_PREFETCH_102.mp4\n";
     #[test]
     fn classic_swap_ad_detection_matches_android_is_ad_segment_meta() {
         let open_range = vec![(10_000i64, None)];
-        assert!(is_classic_swap_ad_segment("", "https://edge/seg.ts", Some(12_000), &open_range));
-        assert!(!is_classic_swap_ad_segment("live", "https://edge/seg.ts", Some(14_000), &open_range));
+        assert!(is_classic_swap_ad_segment("", "https://edge/seg.ts", Some(12_000), &open_range, false));
+        assert!(!is_classic_swap_ad_segment("live", "https://edge/seg.ts", Some(14_000), &open_range, false));
 
         let bounded = vec![(10_000i64, Some(20_000))];
-        assert!(is_classic_swap_ad_segment("live", "https://edge/seg.ts", Some(15_000), &bounded));
-        assert!(!is_classic_swap_ad_segment("live", "https://edge/seg.ts", Some(20_000), &bounded));
+        assert!(is_classic_swap_ad_segment("live", "https://edge/seg.ts", Some(15_000), &bounded, false));
+        assert!(!is_classic_swap_ad_segment("live", "https://edge/seg.ts", Some(20_000), &bounded, false));
+
+        // Android 1.4.23 purple screen (`slate` / `X-TV-TWITCH-STREAM-SOURCE`) detection
+        assert!(is_playlist_stream_source_non_live(
+            "#EXT-X-VERSION:3\n#EXT-X-DATERANGE:ID=\"twitch-stream-source\",CLASS=\"twitch-stream-source\",X-TV-TWITCH-STREAM-SOURCE=\"slate\"\n"
+        ));
+        assert!(!is_playlist_stream_source_non_live(
+            "#EXT-X-DATERANGE:ID=\"s1\",X-TV-TWITCH-STREAM-SOURCE=\"slate\"\n#EXT-X-DATERANGE:ID=\"s2\",X-TV-TWITCH-STREAM-SOURCE=\"live\"\n"
+        ));
+        assert!(is_classic_swap_ad_segment("", "https://edge/seg_slate.ts", Some(1_000), &[], true));
+        assert!(!is_classic_swap_ad_segment("live", "https://edge/seg_live.ts", Some(1_000), &[], true));
+        assert!(is_classic_swap_ad_segment("Twitch Slate", "https://edge/seg_001.ts", Some(1_000), &[], false));
+
+        let slate_pl = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-DATERANGE:ID=\"twitch-stream-source\",X-TV-TWITCH-STREAM-SOURCE=\"slate\"\n#EXTINF:2.000,\nhttps://edge.hls.ttvnw.net/v1/segment/slate.ts\n";
+        assert!(classic_swap_playlist_has_ad("https://edge.hls.ttvnw.net/p.m3u8", slate_pl, false));
 
         let clean_pl = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-PROGRAM-DATE-TIME:2026-12-10T17:32:00.000Z\n#EXTINF:2.000,live\nhttps://edge.hls.ttvnw.net/v1/segment/a.ts\n";
         assert!(!classic_swap_playlist_has_ad("https://edge.hls.ttvnw.net/p.m3u8", clean_pl, true));
@@ -1754,17 +1857,35 @@ https://edge.ttvnw.net/1440p60_hevc.m3u8
 https://video-edge-abc.cdg02.abs.hls.ttvnw.net/v1/segment/seg1.ts
 #EXT-X-TWITCH-PREFETCH:https://video-edge-abc.cdg02.abs.hls.ttvnw.net/v1/segment/seg3.ts
 ";
+        assert!(inspect_backup_media_playlist_clean_reason(url, clean).is_none());
         assert!(is_backup_media_playlist_clean(url, clean));
 
-        let with_stitched = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.000,Amazon\nhttps://video-edge-abc.cdg02.abs.hls.ttvnw.net/v1/segment/stitched/ad1.ts\n";
+        let with_stitched = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.000,Amazon|998877\nhttps://video-edge-abc.cdg02.abs.hls.ttvnw.net/v1/segment/stitched/ad1.ts\n#EXTINF:2.000,Amazon|998877\nhttps://video-edge-abc.cdg02.abs.hls.ttvnw.net/v1/segment/stitched/ad2.ts\n";
+        let reason = inspect_backup_media_playlist_clean_reason(url, with_stitched).unwrap();
+        assert!(reason.contains("verdict=FULL_AD"));
+        assert!(reason.contains("adSegs=2"));
+        assert!(reason.contains("lastIsAd=true"));
+        assert!(reason.contains("Amazon|998877"));
         assert!(!is_backup_media_playlist_clean(url, with_stitched));
 
         let with_prefetch_ad = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-PROGRAM-DATE-TIME:2026-12-11T18:00:00.000Z\n#EXTINF:2.000,live\nhttps://video-edge-abc.cdg02.abs.hls.ttvnw.net/v1/segment/seg1.ts\n#EXT-X-TWITCH-PREFETCH:https://video-edge-abc.cdg02.abs.hls.ttvnw.net/stitched/ad_next.ts\n";
         assert!(!is_backup_media_playlist_clean(url, with_prefetch_ad));
 
         let with_open_daterange = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-DATERANGE:ID=\"stitched-ad-99\",CLASS=\"twitch-stitched-ad\",START-DATE=\"2026-12-11T18:00:00.000Z\"\n#EXTINF:2.000,live\nhttps://video-edge-abc.cdg02.abs.hls.ttvnw.net/v1/segment/seg1.ts\n";
+        assert_eq!(
+            inspect_backup_media_playlist_clean_reason(url, with_open_daterange).as_deref(),
+            Some("unboundedAdRange")
+        );
         assert!(!is_backup_media_playlist_clean(url, with_open_daterange));
 
+        assert_eq!(
+            inspect_backup_media_playlist_clean_reason(url, "   ").as_deref(),
+            Some("empty_text")
+        );
+        assert_eq!(
+            inspect_backup_media_playlist_clean_reason(url, "#EXTM3U\n#EXT-X-TARGETDURATION:2").as_deref(),
+            Some("no_segments")
+        );
         assert!(!is_backup_media_playlist_clean(url, "#EXTM3U\n#EXT-X-TARGETDURATION:2"));
     }
 }

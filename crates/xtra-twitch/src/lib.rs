@@ -284,6 +284,27 @@ impl TwitchClient {
             .unwrap_or(false)
     }
 
+    pub fn has_code_token(&self) -> bool {
+        self.code_token
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+    }
+
+    pub fn has_any_account_token(&self) -> bool {
+        self.has_web_token() || self.has_code_token()
+    }
+
+    /// Exact Android `getStreamTokenHeaders(platform, includeAccountToken = true)` parity:
+    /// `android` requires `code_token` (`DEVICE_AUTH_CLIENT_ID`), while non-Android (`web`, `ps4`, `ps5`, `ios`) requires `web_token`.
+    pub fn has_account_token_for_platform(&self, platform: &str) -> bool {
+        if uses_web_client_id_for_platform(platform) {
+            self.has_web_token()
+        } else {
+            self.has_code_token()
+        }
+    }
+
     pub fn android_client_id(&self) -> &str {
         &self.android_client_id
     }

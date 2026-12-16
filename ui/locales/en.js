@@ -576,6 +576,10 @@ export default {
   set_adapt_max_desc: "Maximum playback speed to trim live delay (1.03×–1.05×)",
   set_adapt_min: "Min recovery speed",
   set_adapt_min_desc: "Minimum playback speed to refill a low buffer (0.95×–0.97×)",
+  set_custom_buf_entry: "Minimum startup buffer",
+  set_custom_buf_entry_desc: "Minimum video buffer loaded before live playback starts (1.00s–5.00s).",
+  set_custom_buf_target: "Target minimum buffer",
+  set_custom_buf_target_desc: "Target buffer floor maintained during playback by adaptive speed and the Live button (1.00s–5.00s).",
 
   // Discord Rich Presence
   set_cat_discord: "Discord",

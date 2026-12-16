@@ -254,6 +254,8 @@ export default {
   set_boost200_desc: '解鎖音量滑桿與滑鼠滾輪上限至 200%（WebAudio 增益）。',
   set_per_vol: '依實況主記住音量',
   set_per_vol_desc: '自動為每個頻道儲存你偏好的音量大小。',
+  set_wheel_vol: '使用滑鼠滾輪調整音量',
+  set_wheel_vol_desc: '允許在影片播放器上滾動滑鼠滾輪來調整音量。關閉後即可正常捲動頁面而不會誤觸音量。',
   set_wheel_step: '滑鼠滾輪音量幅度',
   set_wheel_step_desc: '每次滾動滾輪調整的音量刻度（單一播放器、迷你播放器與多畫面皆適用）。',
   set_hud_qual: '在 HUD 顯示即時畫質標籤',
@@ -925,6 +927,10 @@ export default {
   set_adapt_max_desc: "用於縮短直播延遲的最高播放速度（1.03×–1.05×）",
   set_adapt_min: "最低恢復速度",
   set_adapt_min_desc: "用於重新填充低緩衝區的最低播放速度（0.95×–0.97×）",
+  set_custom_buf_entry: "起播最小緩衝",
+  set_custom_buf_entry_desc: "直播開始播放前需要預先載入的最小影片緩衝（1.00s–5.00s）。",
+  set_custom_buf_target: "目標最小緩衝",
+  set_custom_buf_target_desc: "播放期間由自適應倍速與回到直播按鈕維持的目標緩衝下限（1.00s–5.00s）。",
 
   // Discord Rich Presence
   set_cat_discord: "Discord",

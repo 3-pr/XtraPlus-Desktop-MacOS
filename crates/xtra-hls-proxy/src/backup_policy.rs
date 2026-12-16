@@ -5,21 +5,19 @@ use std::future::Future;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use xtra_core::HlsProxyEntry;
 
-/// Exact Rust port of XtraPlus Android 1.4.22 `TvAdblockBackupPolicy`:
-/// - Unified Classic Swap backup engine (Swap+ retired in 1.4.22).
-/// - 13 direct VAFT 2026 + dual Android candidates (`android/autoplay [kd1unb]`, `web/frontpage`,
-///   `web/site`, `ios/site`, `ps5/site`, `android/autoplay [ue6666]`, `web/channel_home_live`,
-///   `web/dashboard`, `web/mobile_web`, `web/picture-by-picture`, `web/embed`, `web/popout`, `web/thunderdome`).
-/// - Early interleaved regional HLS proxy fallback right after the top 5 direct players
-///   (`FAST_DIRECT_HEAD_COUNT = 5`, `EARLY_PROXY_BATCH_SIZE = 4`) so IP-targeted midrolls recover
-///   in ~2–4s instead of waiting through 8 niche web players, while normal breaks stay 100% direct.
-/// - Regional proximity sorting (`EU / NA / SA / AS` detected from user IANA timezone) + provider-family
-///   round-robin (`luminous`, `nadeko`, `perfprod`), automatically including matching built-in regional
-///   fallback hosts (`lb-na`, `lb-sa`, `lb-as`, `as.luminous`) even when seeded disabled in config.
-/// - 15-minute session winner memory that never bans direct players (direct winner -> #1; proxy winner ->
-///   keeps #1 direct first and puts winning proxy #2 for <1s fallback).
-/// - Hybrid probing cadence: probes candidate #1 alone, then remaining candidates in pairs of 2 with
-///   `250ms` priority grace.
+/// Exact Rust port of XtraPlus Android 1.4.23 `TvAdblockBackupPolicy` + `TvProxyStatus` prewarm:
+/// - Unified Classic Swap backup engine with 16 direct profiles, Source-quality first:
+///   `ps4/site`, `android/site`, `web/frontpage`, `web/site`, `ios/site`, `ps5/site`,
+///   `android/autoplay [kd1unb]`, `android/autoplay [ue6666]`, `android/picture-by-picture`,
+///   and the remaining 7 web fallback player types.
+/// - When signed in (`include_signed_in_fallback = true`), the 7 core direct profiles alternate
+///   **signed-in -> anonymous** in place so clean full-quality tokens are discovered in <1 s.
+/// - Reachable built-in regional HLS proxies (`EU / NA / SA / AS` + provider diversity) sit
+///   strictly at the end as last-resort fallback (user-configured ads-only proxies stay first).
+/// - Background `/ping` reachability pre-warming (`PREWARM_INTERVAL_MS = 10 min`, `3 s` timeout)
+///   filters out dead fallback proxies before a mid-roll arrives.
+/// - 15-minute session winner memory that never bans direct players (direct winner -> #1; proxy
+///   winner -> keeps #1 direct first and puts winning proxy #2 for <1 s fallback).
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BackupEngine {
@@ -29,12 +27,8 @@ pub enum BackupEngine {
 pub const PROXY_PLATFORM: &str = "xtra_custom_proxy";
 pub const WINNER_TTL_MS: u64 = 15 * 60 * 1000;
 pub const PAIR_PRIORITY_GRACE_MS: u64 = 250;
-
-/// Number of top direct players probed before trying the first batch of diverse last-resort proxies.
-pub const FAST_DIRECT_HEAD_COUNT: usize = 5;
-
-/// Number of diverse last-resort proxies tried right after the top direct players (before niche web players).
-pub const EARLY_PROXY_BATCH_SIZE: usize = 4;
+pub const PREWARM_INTERVAL_MS: u64 = 10 * 60 * 1000;
+pub const REACHABLE_TIMEOUT_MS: u64 = 3_000;
 
 /// Built-in public HLS proxy templates (exact Android 1.4.22 `DEFAULT_LAST_RESORT_HLS_PROXIES` parity),
 /// used only as last-resort fallback when top direct players carry ads or fail.
@@ -78,6 +72,7 @@ pub struct BackupCandidate {
     pub is_user_configured_proxy: bool,
     pub proxy_host: Option<String>,
     pub proxy_name: Option<String>,
+    pub use_auth_token: bool,
 }
 
 impl BackupCandidate {
@@ -90,6 +85,7 @@ impl BackupCandidate {
             is_user_configured_proxy: false,
             proxy_host: None,
             proxy_name: None,
+            use_auth_token: false,
         }
     }
 
@@ -102,7 +98,14 @@ impl BackupCandidate {
             is_user_configured_proxy: false,
             proxy_host: None,
             proxy_name: None,
+            use_auth_token: false,
         }
+    }
+
+    pub fn with_auth_token(&self, use_auth_token: bool) -> Self {
+        let mut copy = self.clone();
+        copy.use_auth_token = use_auth_token;
+        copy
     }
 
     pub fn proxy(
@@ -119,6 +122,7 @@ impl BackupCandidate {
             is_user_configured_proxy: is_user_configured,
             proxy_host: Some(host),
             proxy_name: display_name,
+            use_auth_token: false,
         }
     }
 
@@ -144,8 +148,9 @@ impl BackupCandidate {
                 .unwrap_or_else(|| self.player_type.clone());
             format!("proxy:{}", h.to_ascii_lowercase())
         } else {
+            let auth_suffix = if self.use_auth_token { ":auth" } else { "" };
             format!(
-                "{}/{}:{}",
+                "{}/{}:{}{auth_suffix}",
                 self.platform,
                 self.player_type,
                 self.client_id_override.as_deref().unwrap_or("default")
@@ -171,21 +176,24 @@ impl BackupCandidate {
 
     pub fn source_display_name(&self) -> String {
         if self.is_proxy {
-            if let Some(ref name) = self.proxy_name {
-                let t = name.trim();
-                if !t.is_empty() {
-                    return t.to_string();
-                }
-            }
-            if let Some(host) = self
-                .proxy_host
+            let label = self
+                .proxy_name
                 .as_deref()
-                .map(|s| s.to_string())
-                .or_else(|| extract_host(&self.player_type))
-            {
-                return display_proxy_host(&host);
-            }
-            return "Proxy".to_string();
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    self.proxy_host
+                        .as_deref()
+                        .map(|s| s.to_string())
+                        .or_else(|| extract_host(&self.player_type))
+                        .map(|h| display_proxy_host(&h))
+                });
+            return match label {
+                Some(l) if l.to_ascii_lowercase().starts_with("proxy ") => l,
+                Some(l) => format!("Proxy {l}"),
+                None => "Proxy".to_string(),
+            };
         }
         format_direct_source_name(&self.platform, &self.player_type)
     }
@@ -197,14 +205,31 @@ impl BackupCandidate {
             None => base,
         }
     }
+
+    /// Live probing label shown in the adblock HUD badge while this candidate is actively tested
+    /// (exact Android 1.4.23 parity: `ps4…`, `android…`, `android pbp…`, `Proxy EU Luminous…`).
+    pub fn probing_badge_label(&self) -> String {
+        format!("{}…", self.badge_label(None))
+    }
 }
 
 pub fn format_direct_source_name(platform: &str, player_type: &str) -> String {
     if platform.eq_ignore_ascii_case("ios") && player_type.eq_ignore_ascii_case("site") {
         return "ios".to_string();
     }
+    if platform.eq_ignore_ascii_case("ps4") && player_type.eq_ignore_ascii_case("site") {
+        return "ps4".to_string();
+    }
     if platform.eq_ignore_ascii_case("ps5") && player_type.eq_ignore_ascii_case("site") {
         return "ps5".to_string();
+    }
+    if platform.eq_ignore_ascii_case("android") && player_type.eq_ignore_ascii_case("site") {
+        return "android".to_string();
+    }
+    if platform.eq_ignore_ascii_case("android")
+        && player_type.eq_ignore_ascii_case("picture-by-picture")
+    {
+        return "android pbp".to_string();
     }
     let tail = player_type.rsplit('/').next().unwrap_or(player_type).trim();
     if tail.is_empty() {
@@ -235,16 +260,25 @@ pub fn display_proxy_host(host: &str) -> String {
     }
 }
 
-/// Default Classic Swap direct candidates (exact Android 1.4.22 `CLASSIC_SWAP_DEFAULT_DIRECT_CANDIDATES`, 13 items):
-/// Top 5 multi-platform direct players first, then 8 secondary players.
+/// Default Classic Swap direct candidates (exact Android 1.4.23 `CLASSIC_SWAP_DEFAULT_DIRECT_CANDIDATES`, 16 items):
+/// Full Source-quality profiles first (`ps4/site`, `android/site`, `web/frontpage`, `web/site`,
+/// `ios/site`, `ps5/site`), followed by `android/autoplay` (mobile then TV), `android/picture-by-picture`,
+/// and the remaining 7 web fallback player types.
 pub fn classic_swap_default_direct_candidates() -> Vec<BackupCandidate> {
     vec![
-        BackupCandidate::direct_with_cid("android", "autoplay", xtra_twitch::ANDROID_CLIENT_ID),
+        BackupCandidate::direct("ps4", "site"),
+        BackupCandidate::direct_with_cid("android", "site", xtra_twitch::ANDROID_CLIENT_ID),
         BackupCandidate::direct("web", "frontpage"),
         BackupCandidate::direct("web", "site"),
         BackupCandidate::direct("ios", "site"),
         BackupCandidate::direct("ps5", "site"),
+        BackupCandidate::direct_with_cid("android", "autoplay", xtra_twitch::ANDROID_CLIENT_ID),
         BackupCandidate::direct_with_cid("android", "autoplay", xtra_twitch::DEVICE_AUTH_CLIENT_ID),
+        BackupCandidate::direct_with_cid(
+            "android",
+            "picture-by-picture",
+            xtra_twitch::ANDROID_CLIENT_ID,
+        ),
         BackupCandidate::direct("web", "channel_home_live"),
         BackupCandidate::direct("web", "dashboard"),
         BackupCandidate::direct("web", "mobile_web"),
@@ -253,6 +287,53 @@ pub fn classic_swap_default_direct_candidates() -> Vec<BackupCandidate> {
         BackupCandidate::direct("web", "popout"),
         BackupCandidate::direct("web", "thunderdome"),
     ]
+}
+
+/// Core direct profiles that alternate **signed-in -> anonymous** in place when signed in
+/// (exact Android 1.4.23 `CLASSIC_SWAP_SIGNED_IN_PAIRED_KEYS` parity, 7 profiles).
+pub fn classic_swap_signed_in_paired_keys() -> HashSet<String> {
+    [
+        BackupCandidate::direct("ps4", "site").key(),
+        BackupCandidate::direct_with_cid("android", "site", xtra_twitch::ANDROID_CLIENT_ID).key(),
+        BackupCandidate::direct("web", "frontpage").key(),
+        BackupCandidate::direct("web", "site").key(),
+        BackupCandidate::direct("ios", "site").key(),
+        BackupCandidate::direct("ps5", "site").key(),
+        BackupCandidate::direct_with_cid("android", "autoplay", xtra_twitch::ANDROID_CLIENT_ID)
+            .key(),
+    ]
+    .into_iter()
+    .collect()
+}
+
+static LAST_PREWARM_AT: Lazy<Mutex<HashMap<String, u64>>> =
+    Lazy::new(|| Mutex::new(HashMap::with_capacity(16)));
+
+/// Exact Android 1.4.23 `TvProxyStatus.shouldPrewarmHost` parity:
+/// Returns `true` at most once per `PREWARM_INTERVAL_MS` (10 min) for a normalized host that is
+/// not currently marked failed, claiming the slot so rapid channel zapping never spams `/ping`.
+pub fn should_prewarm_host(host: &str, is_failed: bool) -> bool {
+    should_prewarm_host_at(host, is_failed, now_epoch_ms())
+}
+
+pub fn should_prewarm_host_at(host: &str, is_failed: bool, now_ms: u64) -> bool {
+    let normalized = host.trim().to_ascii_lowercase();
+    if normalized.is_empty() || is_failed {
+        return false;
+    }
+    let mut map = LAST_PREWARM_AT.lock();
+    if let Some(&prev) = map.get(&normalized) {
+        if now_ms.saturating_sub(prev) < PREWARM_INTERVAL_MS {
+            return false;
+        }
+    }
+    map.insert(normalized, now_ms);
+    true
+}
+
+#[cfg(test)]
+pub fn clear_prewarm_for_test() {
+    LAST_PREWARM_AT.lock().clear();
 }
 
 /// Compact direct-only anonymous candidates for live hover previews (5 items).
@@ -625,20 +706,36 @@ where
     diversify_last_resort_proxies(raw, time_zone_id)
 }
 
-/// Exact Android 1.4.22 `TvAdblockBackupPolicy.buildClassicSwapCandidates`:
+/// Exact Android 1.4.23 `TvAdblockBackupPolicy.buildClassicSwapCandidates`:
 /// 1. User-configured ads-only proxies first (if any).
-/// 2. Top `FAST_DIRECT_HEAD_COUNT` (5) strongest multi-platform direct players so normal ad breaks
-///    recover directly without ever touching a proxy.
-/// 3. Top `EARLY_PROXY_BATCH_SIZE` (4) diverse regional last-resort proxies right after the top 5
-///    direct players so IP-targeted midrolls recover in ~2–4s.
-/// 4. Remaining 8 direct players, followed by any remaining last-resort proxies.
-/// 5. Applies 15-min session winner priority without ever banning any direct player.
+/// 2. Source-quality direct profiles first (`ps4/site`, `android/site`, `web/frontpage`, `web/site`,
+///    `ios/site`, `ps5/site`), then `android/autoplay`, `android/picture-by-picture`, and remaining web
+///    fallbacks. When `include_signed_in_fallback` is true, each of the 7 core profiles alternates
+///    **signed-in -> anonymous** right in place.
+/// 3. Reachable built-in regional last-resort HLS proxies strictly at the end (only touched if every
+///    direct candidate fails or carries ads).
+/// 4. Applies 15-min session winner priority without ever banning any direct player.
 pub fn build_classic_swap_candidates(
     user_ads_only_proxies: &[BackupCandidate],
     last_resort_proxies: &[BackupCandidate],
     winner: Option<(&str, bool)>,
+    include_signed_in_fallback: bool,
 ) -> Vec<BackupCandidate> {
     let direct = classic_swap_default_direct_candidates();
+    let direct_expanded = if include_signed_in_fallback {
+        let paired_keys = classic_swap_signed_in_paired_keys();
+        let mut out = Vec::with_capacity(direct.len() + paired_keys.len());
+        for cand in direct {
+            if !cand.is_proxy && !cand.use_auth_token && paired_keys.contains(&cand.key()) {
+                out.push(cand.with_auth_token(true));
+            }
+            out.push(cand);
+        }
+        out
+    } else {
+        direct
+    };
+
     let user_keys: HashSet<String> = user_ads_only_proxies.iter().map(|c| c.key()).collect();
     let deduped_last_resort: Vec<BackupCandidate> = last_resort_proxies
         .iter()
@@ -646,20 +743,12 @@ pub fn build_classic_swap_candidates(
         .cloned()
         .collect();
 
-    let mut combined =
-        Vec::with_capacity(user_ads_only_proxies.len() + direct.len() + deduped_last_resort.len());
+    let mut combined = Vec::with_capacity(
+        user_ads_only_proxies.len() + direct_expanded.len() + deduped_last_resort.len(),
+    );
     combined.extend(user_ads_only_proxies.iter().cloned());
-
-    if deduped_last_resort.is_empty() {
-        combined.extend(direct);
-    } else {
-        let head_direct_end = FAST_DIRECT_HEAD_COUNT.min(direct.len());
-        let early_proxy_end = EARLY_PROXY_BATCH_SIZE.min(deduped_last_resort.len());
-        combined.extend(direct[..head_direct_end].iter().cloned());
-        combined.extend(deduped_last_resort[..early_proxy_end].iter().cloned());
-        combined.extend(direct[head_direct_end..].iter().cloned());
-        combined.extend(deduped_last_resort[early_proxy_end..].iter().cloned());
-    }
+    combined.extend(direct_expanded);
+    combined.extend(deduped_last_resort);
 
     apply_winner_priority(combined, winner)
 }
@@ -813,9 +902,12 @@ mod tests {
     static TEST_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
 
     #[test]
-    fn classic_swap_interleaves_early_proxy_batch_after_top_five_direct_players() {
+    fn classic_swap_keeps_source_direct_players_first_alternates_auth_and_keeps_proxies_last() {
+        assert!(xtra_twitch::uses_web_client_id_for_platform("ps4"));
+        assert!(!xtra_twitch::uses_web_client_id_for_platform("android"));
+
         let last_resort = build_last_resort_proxy_candidates(
-            "zerator",
+            "cauettv",
             Some("av1,h265,h264"),
             true,
             &[],
@@ -823,22 +915,101 @@ mod tests {
             |_| false,
             Some("Europe/Paris"),
         );
-        let cands = build_classic_swap_candidates(&[], &last_resort, None);
-        // First 5 must be pure direct players
-        assert!(cands.iter().take(5).all(|c| !c.is_proxy));
-        assert_eq!(format!("{}/{}", cands[0].platform, cands[0].player_type), "android/autoplay");
-        assert_eq!(format!("{}/{}", cands[1].platform, cands[1].player_type), "web/frontpage");
-        assert_eq!(format!("{}/{}", cands[2].platform, cands[2].player_type), "web/site");
-        assert_eq!(format!("{}/{}", cands[3].platform, cands[3].player_type), "ios/site");
-        assert_eq!(format!("{}/{}", cands[4].platform, cands[4].player_type), "ps5/site");
 
-        // Positions 5..9 must be the first 4 diverse last-resort proxies
-        assert!(cands[5..9].iter().all(|c| c.is_proxy && !c.is_user_configured_proxy));
-        // Remaining direct players follow right after early proxy batch
-        assert!(!cands[9].is_proxy);
-        assert!(cands[9..].iter().any(|c| c.platform == "web" && c.player_type == "dashboard"));
-        // Remaining tail proxies follow after tail direct players
-        assert!(cands.last().unwrap().is_proxy);
+        // Logged-out order: 6 source-quality direct players first, all 16 directs strictly before proxies
+        let logged_out = build_classic_swap_candidates(&[], &last_resort, None, false);
+        assert!(logged_out.iter().all(|c| !c.use_auth_token));
+        assert!(logged_out.iter().take(6).all(|c| !c.is_proxy));
+        assert_eq!(format!("{}/{}", logged_out[0].platform, logged_out[0].player_type), "ps4/site");
+        assert_eq!(format!("{}/{}", logged_out[1].platform, logged_out[1].player_type), "android/site");
+        assert_eq!(format!("{}/{}", logged_out[2].platform, logged_out[2].player_type), "web/frontpage");
+        assert_eq!(format!("{}/{}", logged_out[3].platform, logged_out[3].player_type), "web/site");
+        assert_eq!(format!("{}/{}", logged_out[4].platform, logged_out[4].player_type), "ios/site");
+        assert_eq!(format!("{}/{}", logged_out[5].platform, logged_out[5].player_type), "ps5/site");
+        assert_eq!(format!("{}/{}", logged_out[6].platform, logged_out[6].player_type), "android/autoplay");
+        assert!(logged_out.iter().any(|c| c.platform == "android" && c.player_type == "picture-by-picture"));
+        let first_proxy_idx = logged_out.iter().position(|c| c.is_proxy).unwrap();
+        assert_eq!(first_proxy_idx, classic_swap_default_direct_candidates().len());
+        assert!(logged_out[first_proxy_idx..].iter().all(|c| c.is_proxy && !c.is_user_configured_proxy));
+
+        // Signed-in order: top 7 core profiles alternate auth -> anon in place, proxies strictly last
+        let signed_in = build_classic_swap_candidates(&[], &last_resort, None, true);
+        let expected_pairs = [
+            "ps4/site",
+            "android/site",
+            "web/frontpage",
+            "web/site",
+            "ios/site",
+            "ps5/site",
+            "android/autoplay",
+        ];
+        for (i, expected) in expected_pairs.iter().enumerate() {
+            let auth_c = &signed_in[i * 2];
+            let anon_c = &signed_in[i * 2 + 1];
+            assert_eq!(format!("{}/{}", auth_c.platform, auth_c.player_type), *expected);
+            assert!(auth_c.use_auth_token, "Expected auth candidate at index {}", i * 2);
+            assert_eq!(format!("{}/{}", anon_c.platform, anon_c.player_type), *expected);
+            assert!(!anon_c.use_auth_token, "Expected anon candidate at index {}", i * 2 + 1);
+            assert_ne!(auth_c.key(), anon_c.key());
+        }
+        let first_proxy_signed = signed_in.iter().position(|c| c.is_proxy).unwrap();
+        assert!(first_proxy_signed >= expected_pairs.len() * 2);
+        assert!(signed_in[..first_proxy_signed].iter().all(|c| !c.is_proxy));
+        assert!(signed_in[first_proxy_signed..].iter().all(|c| c.is_proxy && !c.is_user_configured_proxy));
+    }
+
+    #[test]
+    fn backup_candidate_badge_and_probing_labels_match_android_1423() {
+        let ps4 = BackupCandidate::direct("ps4", "site");
+        assert_eq!(ps4.badge_label(Some("1080p")), "ps4 · 1080p");
+        assert_eq!(ps4.probing_badge_label(), "ps4…");
+
+        assert_eq!(BackupCandidate::direct("ps5", "site").badge_label(Some("720p")), "ps5 · 720p");
+        assert_eq!(BackupCandidate::direct("ios", "site").badge_label(None), "ios");
+
+        let android_site = BackupCandidate::direct_with_cid("android", "site", xtra_twitch::ANDROID_CLIENT_ID);
+        assert_eq!(android_site.badge_label(Some("1080p")), "android · 1080p");
+        assert_eq!(android_site.probing_badge_label(), "android…");
+
+        let android_pbp = BackupCandidate::direct_with_cid(
+            "android",
+            "picture-by-picture",
+            xtra_twitch::ANDROID_CLIENT_ID,
+        );
+        assert_eq!(android_pbp.badge_label(Some("360p")), "android pbp · 360p");
+        assert_eq!(android_pbp.probing_badge_label(), "android pbp…");
+
+        let proxy = BackupCandidate::proxy(
+            "https://eu.luminous.dev/live/test".to_string(),
+            "eu.luminous.dev".to_string(),
+            None,
+            false,
+        );
+        assert_eq!(proxy.probing_badge_label(), "Proxy EU Luminous…");
+        assert_eq!(proxy.badge_label(Some("1080p")), "Proxy EU Luminous · 1080p");
+    }
+
+    #[test]
+    fn proxy_prewarm_rate_limits_per_host_and_skips_already_failed() {
+        let _g = TEST_LOCK.lock();
+        clear_prewarm_for_test();
+        let t0 = 5_000_000u64;
+        assert!(should_prewarm_host_at("lb-eu.cdn-perfprod.com", false, t0));
+        assert!(!should_prewarm_host_at("lb-eu.cdn-perfprod.com", false, t0 + 60_000));
+        assert!(!should_prewarm_host_at(
+            "LB-EU.CDN-PERFPROD.COM",
+            false,
+            t0 + PREWARM_INTERVAL_MS - 1
+        ));
+        assert!(should_prewarm_host_at(
+            "lb-eu.cdn-perfprod.com",
+            false,
+            t0 + PREWARM_INTERVAL_MS
+        ));
+        // Already-failed host is skipped
+        assert!(!should_prewarm_host_at("eu3.luminous.dev", true, t0 + 1_000));
+        assert!(should_prewarm_host_at("eu3.luminous.dev", false, t0 + 10 * 60_000 + 1));
+        clear_prewarm_for_test();
     }
 
     #[test]
@@ -930,8 +1101,10 @@ mod tests {
             &[],
             &last_resort,
             winner.as_ref().map(|(k, p)| (k.as_str(), *p)),
+            false,
         );
         assert!(!ordered[0].is_proxy, "Direct #1 must stay first to return to direct asap");
+        assert_eq!(format!("{}/{}", ordered[0].platform, ordered[0].player_type), "ps4/site");
         assert_eq!(ordered[1].key(), winning_proxy.key(), "Winning proxy must be #2");
         clear_winners_for_test();
     }

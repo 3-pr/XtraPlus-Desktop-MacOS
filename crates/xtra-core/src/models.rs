@@ -170,6 +170,10 @@ pub struct AdblockLiveStatus {
     #[serde(default)]
     pub shadow_source_label: String,
     #[serde(default)]
+    pub probing_source_label: String,
+    #[serde(default)]
+    pub is_probing: bool,
+    #[serde(default)]
     pub swap_needs_backup: bool,
     #[serde(default)]
     pub live_vod_active: bool,

@@ -5413,6 +5413,25 @@ function applyAudioSettings() {
   }
 }
 
+function releaseTaintedBackupPlayer() {
+  const backup = $('backupVideo');
+  state.swapBackupActive = false;
+  state.swapBackupStarting = false;
+  clearTimeout(state.swapBackupWatchdog);
+  if (state.swapBackupHls) {
+    try { state.swapBackupHls.destroy(); } catch (_) {}
+    state.swapBackupHls = null;
+  }
+  if (backup) {
+    try { backup.pause(); } catch (_) {}
+    backup.muted = true;
+    backup.volume = 0;
+    backup.classList.add('hidden');
+    backup.removeAttribute('src');
+    try { backup.load(); } catch (_) {}
+  }
+}
+
 async function startSwapBackupPlayer(opts = {}) {
   if (!state.activeStream || state.isVod || state.isInLiveDvrPlayback || state.msActive) return;
   if (state.swapBackupActive || state.swapBackupStarting) return;
@@ -5497,8 +5516,8 @@ async function startSwapBackupPlayer(opts = {}) {
       manifestLoadingMaxRetry: 0,
       manifestLoadPolicy: {
         default: {
-          maxTimeToFirstByteMs: 24_000,
-          maxLoadTimeMs: 28_000,
+          maxTimeToFirstByteMs: 42_000,
+          maxLoadTimeMs: 46_000,
           timeoutRetry: null,
           errorRetry: null,
         },
@@ -5524,9 +5543,7 @@ async function startSwapBackupPlayer(opts = {}) {
         if (gen === state.swapBackupGen && state.swapBackupStarting && !state.swapBackupActive) {
           const curKey = state.swapBackupCandidateKey || '';
           diagLog('SWAP', `[${channel}] Watchdog ${Math.round(ms / 1000)}s expiré (key=${curKey || '?'} · readyState=${backup.readyState}) -> candidat suivant`, 'WARN');
-          try { hls.destroy(); } catch (_) {}
-          if (state.swapBackupHls === hls) state.swapBackupHls = null;
-          state.swapBackupStarting = false;
+          releaseTaintedBackupPlayer();
           const nextAttempt = attempt + 1;
           if (curKey && nextAttempt < 24) {
             startSwapBackupPlayer({ failedKey: curKey, failedCode: 0, attempt: nextAttempt });
@@ -5551,8 +5568,8 @@ async function startSwapBackupPlayer(opts = {}) {
       }
     });
 
-    // Give hybrid pair probing (+ 5s regional last-resort proxies) up to 26s so slow relays are never killed mid-probe!
-    armWatchdog(26000);
+    // Allow sequential 1.4.23 direct (auth/anon) + last-resort proxy probing up to 45s before watchdog fires
+    armWatchdog(45000);
 
     const revealBackup = () => {
       if (gen !== state.swapBackupGen || state.swapBackupHls !== hls) return;
@@ -5606,21 +5623,16 @@ async function startSwapBackupPlayer(opts = {}) {
         isAdOnBackup ? 'WARN' : data.fatal ? 'ERROR' : 'WARN'
       );
       if ((data.fatal || isAdOnBackup) && gen === state.swapBackupGen) {
-        clearTimeout(state.swapBackupWatchdog);
-        try { hls.destroy(); } catch (_) {}
-        if (state.swapBackupHls === hls) state.swapBackupHls = null;
-        state.swapBackupStarting = false;
-        state.swapBackupActive = false;
-        backup.classList.add('hidden');
         const curKey = state.swapBackupCandidateKey || data?.networkDetails?.getResponseHeader?.('X-Xtra-Swap-Key') || '';
+        // Exact XtraPlus Android 1.4.23 `releaseTaintedSecondaryPlayerForNextSwap`:
+        // immediately silence, pause, unload & hide tainted backup so purple screens NEVER linger on screen!
+        releaseTaintedBackupPlayer();
         if (code !== 503 && curKey) {
-          // Exact XtraPlus Android 1.4.22 `onPlayerError / onTimelineChanged -> nextVideoSwap()`:
-          // mark the active candidate failed for this break (classifying proxy HTTP error) and probe remaining candidates immediately!
           const nextAttempt = attempt + 1;
           if (nextAttempt < 24) {
             diagLog(
               'SWAP',
-              `[${channel}] ${isAdOnBackup ? 'Pub sur backup actif' : `Échec candidat ${curKey}`} -> sondage des candidats restants (tentative #${nextAttempt})`,
+              `[${channel}] ${isAdOnBackup ? 'Pub/écran violet sur backup actif' : `Échec candidat ${curKey}`} -> coupure immédiate + candidat suivant (#${nextAttempt})`,
               'INFO'
             );
             if (loader) {
@@ -6035,7 +6047,9 @@ async function refreshActiveStreamMeta() {
     state.activeStream.started_at = fresh.started_at || state.activeStream.started_at;
     if (Array.isArray(fresh.tags)) state.activeStream.tags = fresh.tags;
     if (fresh.avatar_url) state.activeStream.avatar_url = fresh.avatar_url;
-    $('watchTitle').textContent = state.activeStream.title || t('live_now');
+    const freshTitle = state.activeStream.title || t('live_now');
+    $('watchTitle').textContent = freshTitle;
+    $('watchTitle').title = freshTitle;
     renderWatchCategoryButton(state.activeStream.game_name || '');
     renderWatchTags(state.activeStream.tags || []);
     renderActiveCoStreamUi();
@@ -6164,7 +6178,9 @@ async function openStream(stream, opts = {}) {
   syncPipOverlaysForActiveStream();
 
   $('watchStreamerName').textContent = stream.channel_name || stream.channel_login;
-  $('watchTitle').textContent = stream.title || (stream.is_live === false ? t('offline') : t('live_now'));
+  const initTitle = stream.title || (stream.is_live === false ? t('offline') : t('live_now'));
+  $('watchTitle').textContent = initTitle;
+  $('watchTitle').title = initTitle;
   renderWatchCategoryButton(stream.game_name || '');
   renderWatchTags(stream.tags || []);
   $('watchViewers').innerHTML = stream.viewer_count ? `${Icons.user(16)} ${fmtLocaleNumber(stream.viewer_count)}` : '';
@@ -6316,6 +6332,7 @@ async function openVod(vod) {
   syncDiscordRichPresence(true);
   $('watchStreamerName').textContent = `${vod.channel_name || vod.channel_login}`;
   $('watchTitle').textContent = vod.title;
+  $('watchTitle').title = vod.title || '';
   renderWatchCategoryButton(vod.game_name || '', t('vod_fallback'));
   renderWatchTags([]);
   $('watchViewers').textContent = 'VOD';
@@ -6543,6 +6560,12 @@ function getEffectiveBufferPreset() {
   return 'default';
 }
 
+function clampCustomBufferSec(raw, fallback = 2.0) {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.round(Math.min(5.0, Math.max(1.0, n)) * 4) / 4;
+}
+
 function applyBufferPresetToConfig(preset) {
   const p = state.config?.player;
   if (!p) return;
@@ -6563,6 +6586,10 @@ function applyBufferPresetToConfig(preset) {
   } else if (norm === 'stability') {
     p.low_latency_mode = false;
     p.adaptive_live_speed = false;
+  } else if (norm === 'custom') {
+    const fallbackBuf = p.low_latency_mode === false ? 4.0 : 2.0;
+    p.custom_startup_buffer_sec = clampCustomBufferSec(p.custom_startup_buffer_sec, fallbackBuf);
+    p.custom_target_buffer_sec = clampCustomBufferSec(p.custom_target_buffer_sec, fallbackBuf);
   }
 }
 
@@ -6650,6 +6677,35 @@ function getLiveLatencyTargets() {
       : Number.isFinite(rawMin)
         ? Math.round(Math.min(0.97, Math.max(0.95, rawMin)) * 100) / 100
         : 0.97;
+  if (preset === 'custom') {
+    const fallbackBuf = lowLatency ? 2.0 : 4.0;
+    const customStartup = clampCustomBufferSec(state.config?.player?.custom_startup_buffer_sec, fallbackBuf);
+    const customTarget = clampCustomBufferSec(state.config?.player?.custom_target_buffer_sec, fallbackBuf);
+    const startupMinBuffer = Math.max(0.95, Math.round((customStartup - 0.05) * 100) / 100);
+    const startupGateMs = customStartup <= 2.0 ? 1400 : Math.round(1400 + (customStartup - 2.0) * 700);
+    const liveSyncDuration = lowLatency
+      ? Math.max(5.0, Math.round((customStartup + 2.5) * 10) / 10)
+      : Math.max(8.0, Math.round((customStartup + 3.5) * 10) / 10);
+    const urgentLowBuffer = Math.round(Math.max(0.45, Math.min(2.0, customTarget * 0.5)) * 100) / 100;
+    const urgentReleaseBuffer = Math.round(Math.min(customTarget + 0.15, urgentLowBuffer + 0.6) * 100) / 100;
+    return {
+      preset,
+      enabled,
+      lowLatency,
+      isSwapPlus,
+      targetLatency: customTarget,
+      minBuffer: customTarget,
+      startupMinBuffer,
+      startupAlignBuffer: Math.round((customStartup + 0.35) * 100) / 100,
+      startupAlignMargin: 0.75,
+      startupGateMs,
+      liveSyncDuration,
+      urgentLowBuffer,
+      urgentReleaseBuffer,
+      minSpeed,
+      maxSpeed,
+    };
+  }
   if (!lowLatency) {
     return {
       preset,
@@ -6659,6 +6715,8 @@ function getLiveLatencyTargets() {
       targetLatency: 8.0,
       minBuffer: 4.0,
       startupMinBuffer: 3.8,
+      startupAlignBuffer: 4.85,
+      startupAlignMargin: 1.1,
       startupGateMs: 2200,
       liveSyncDuration: 8.0,
       urgentLowBuffer: 2.0,
@@ -6676,6 +6734,8 @@ function getLiveLatencyTargets() {
       targetLatency: 3.0,
       minBuffer: 3.0,
       startupMinBuffer: 2.95,
+      startupAlignBuffer: 3.85,
+      startupAlignMargin: 1.1,
       startupGateMs: 1400,
       liveSyncDuration: 6.0,
       urgentLowBuffer: 1.5,
@@ -6692,6 +6752,8 @@ function getLiveLatencyTargets() {
     targetLatency: 2.0,
     minBuffer: 2.0,
     startupMinBuffer: 1.95,
+    startupAlignBuffer: 2.85,
+    startupAlignMargin: 1.1,
     startupGateMs: 1400,
     liveSyncDuration: 5.0,
     urgentLowBuffer: 1.0,
@@ -6844,9 +6906,10 @@ function setupSecondaryLivePlayback({ item, hls, video, url, channelLogin, getWi
       const targets = getLiveLatencyTargets();
       const bufEnd = video.buffered.end(video.buffered.length - 1);
       const bufStart = video.buffered.start(video.buffered.length - 1);
-      const desiredBuf = targets.minBuffer + 0.85;
+      const desiredBuf = Number.isFinite(targets.startupAlignBuffer) ? targets.startupAlignBuffer : targets.minBuffer + 0.85;
+      const alignMargin = Number.isFinite(targets.startupAlignMargin) ? targets.startupAlignMargin : 1.1;
       const ahead = bufEnd - (video.currentTime || 0);
-      if (ahead > desiredBuf + 1.1) {
+      if (ahead > desiredBuf + alignMargin) {
         const alignTo = Math.max(bufStart, bufEnd - desiredBuf);
         if (alignTo > (video.currentTime || 0) + 0.4) {
           try { video.currentTime = alignTo; } catch (_) {}
@@ -7375,12 +7438,13 @@ function tickLiveLatencyController() {
   ctrl.diagBufSum += bufSec;
   ctrl.diagBufCount += 1;
 
-  // Immediate low-buffer warning (< 0.80s outside first 3s of playback and ad breaks)
+  // Immediate low-buffer warning (outside first 3s of playback and ad breaks)
+  const lowAlertThreshold = Math.min(0.80, targets.urgentLowBuffer || 0.80);
   if (
     state.config?.ui?.debug_logs_enabled &&
     (video.currentTime || 0) > 3.0 &&
     !state.lastAdInBreak &&
-    bufSec < 0.80 &&
+    bufSec < lowAlertThreshold &&
     nowMs - (ctrl.diagLastLowAlertMs || 0) >= 3000
   ) {
     ctrl.diagLastLowAlertMs = nowMs;
@@ -7571,7 +7635,15 @@ async function returnToLiveEdge() {
   if (video.seekable && video.seekable.length > 0) {
     const targets = getLiveLatencyTargets();
     const isVodAdblock = Boolean(state.liveVodActive || state.config?.adblock_mode === 'Vod');
-    const targetBuf = isVodAdblock ? 22 : !targets.lowLatency ? 4.5 : targets.isSwapPlus ? 3.2 : 2.2;
+    const targetBuf = isVodAdblock
+      ? 22
+      : targets.preset === 'custom'
+        ? targets.minBuffer + 0.2
+        : !targets.lowLatency
+          ? 4.5
+          : targets.isSwapPlus
+            ? 3.2
+            : 2.2;
     let edgeEnd = video.seekable.end(video.seekable.length - 1);
     if (!isVodAdblock && video.buffered && video.buffered.length > 0) {
       // Anchor jump on the REAL downloaded buffer edge so clicking DIRECT NEVER drops buffer to 0.5s!
@@ -7927,9 +7999,10 @@ function startHlsPlayback(playlistUrl, isVod) {
       const targets = getLiveLatencyTargets();
       const bufEnd = video.buffered.end(video.buffered.length - 1);
       const bufStart = video.buffered.start(video.buffered.length - 1);
-      const desiredBuf = targets.minBuffer + 0.85;
+      const desiredBuf = Number.isFinite(targets.startupAlignBuffer) ? targets.startupAlignBuffer : targets.minBuffer + 0.85;
+      const alignMargin = Number.isFinite(targets.startupAlignMargin) ? targets.startupAlignMargin : 1.1;
       const ahead = bufEnd - (video.currentTime || 0);
-      if (ahead > desiredBuf + 1.1) {
+      if (ahead > desiredBuf + alignMargin) {
         const alignTo = Math.max(bufStart, bufEnd - desiredBuf);
         if (alignTo > (video.currentTime || 0) + 0.4) {
           try { video.currentTime = alignTo; } catch (_) {}
@@ -9415,6 +9488,7 @@ async function openClip(clip) {
     };
     $('watchStreamerName').textContent = clip.broadcaster_name || clip.broadcaster_login;
     $('watchTitle').textContent = clip.title;
+    $('watchTitle').title = clip.title || '';
     renderWatchCategoryButton(clip.game_name || '', 'Clip');
     renderWatchTags([]);
     $('watchViewers').textContent = t('views_count', { n: fmtCompact(clip.view_count) });
@@ -10287,6 +10361,7 @@ function buildMultiTileElement(t, i) {
   tileEl.addEventListener(
     'wheel',
     (e) => {
+      if (state.config?.player?.wheel_volume_enabled === false) return;
       e.preventDefault();
       e.stopPropagation();
       const wheelStep = Math.max(1, Number(state.config?.player?.wheel_volume_step) || 5);
@@ -11568,6 +11643,7 @@ async function addPipOverlayStream(stream, initialRect = null) {
   card.addEventListener(
     'wheel',
     (e) => {
+      if (state.config?.player?.wheel_volume_enabled === false) return;
       e.preventDefault();
       e.stopPropagation();
       const step = (e.deltaY < 0 ? 1 : -1) * (Math.max(1, Number(state.config?.player?.wheel_volume_step) || 5));
@@ -12715,6 +12791,7 @@ function convertVodCommentToChatMessage(c) {
     is_vip: Boolean(c.is_vip),
     is_broadcaster: Boolean(c.is_broadcaster),
     is_historical: true,
+    _isVodReplay: true,
     repeat_count: 1,
   };
 }
@@ -15901,11 +15978,12 @@ function renderReplySnippetWithEmotes(parentId, rawBody, maxChars = 80) {
   let html = '';
   let buf = '';
   const parentBits = Number(parentMsg?.bits) || 0;
+  const parentAllowCheer = parentBits > 0 || Boolean(parentMsg?._isVodReplay);
   const flushBuf = () => {
     if (!buf) return;
     const parts = buf.split(/(\s+)/);
     for (const part of parts) {
-      if (parentBits > 0) {
+      if (parentAllowCheer) {
         const ch = resolveCheermoteToken(part);
         if (ch) {
           html += `<span class="chat-cheermote is-reply" style="color:${escapeHtml(ch.color)}"><img class="chat-reply-emote" src="${escapeHtml(ch.url)}" alt="${escapeHtml(part)}" title="${escapeHtml(ch.prefix + ch.amount)} (Bits)" loading="lazy" /><span class="chat-cheermote-amt">${ch.amount}</span></span>`;
@@ -15969,11 +16047,12 @@ function renderMessageTextWithEmotes(msg) {
   }
 
   const msgBits = Number(msg.bits) || 0;
+  const allowCheer = msgBits > 0 || Boolean(msg._isVodReplay);
   const flushBuf = () => {
     if (!buf) return;
     const parts = buf.split(/(\s+)/);
     for (const part of parts) {
-      if (msgBits > 0) {
+      if (allowCheer) {
         const ch = resolveCheermoteToken(part);
         if (ch) {
           const code = `${ch.prefix}${ch.amount}`;
@@ -18540,6 +18619,7 @@ function buildSettingsSearchIndex() {
     { key: 'norm', cat: 'player', sub: 'audio', title: t('set_norm'), desc: t('set_norm_desc'), crumb: crumb('player', 'set_sub_audio') },
     { key: 'boost200', cat: 'player', sub: 'audio', title: t('set_boost200'), desc: t('set_boost200_desc'), crumb: crumb('player', 'set_sub_audio') },
     { key: 'per_vol', cat: 'player', sub: 'audio', title: t('set_per_vol'), desc: t('set_per_vol_desc'), crumb: crumb('player', 'set_sub_audio') },
+    { key: 'wheel_vol', cat: 'player', sub: 'audio', title: t('set_wheel_vol'), desc: t('set_wheel_vol_desc'), crumb: crumb('player', 'set_sub_audio') },
     { key: 'wheel_step', cat: 'player', sub: 'audio', title: t('set_wheel_step'), desc: t('set_wheel_step_desc'), crumb: crumb('player', 'set_sub_audio') },
     // Player - HUD
     { key: 'hud_qual', cat: 'player', sub: 'hud', title: t('set_hud_qual'), desc: t('set_hud_qual_desc'), crumb: crumb('player', 'set_sub_hud') },
@@ -18551,6 +18631,8 @@ function buildSettingsSearchIndex() {
     { key: 'hud_theatre', cat: 'player', sub: 'hud', title: t('set_hud_theatre'), desc: t('set_pl_sec_hud'), crumb: crumb('player', 'set_sub_hud') },
     // Player - Advanced
     { key: 'buf_preset', cat: 'player', sub: 'advanced', title: t('set_buf_preset'), desc: t('set_buf_preset_ll_desc'), crumb: crumb('player', 'set_sub_advanced') },
+    { key: 'buf_preset', cat: 'player', sub: 'advanced', title: t('set_custom_buf_entry'), desc: t('set_custom_buf_entry_desc'), crumb: crumb('player', 'set_sub_advanced') },
+    { key: 'buf_preset', cat: 'player', sub: 'advanced', title: t('set_custom_buf_target'), desc: t('set_custom_buf_target_desc'), crumb: crumb('player', 'set_sub_advanced') },
     { key: 'native_fs', cat: 'player', sub: 'advanced', title: t('set_native_fs'), desc: t('set_native_fs_desc'), crumb: crumb('player', 'set_sub_advanced') },
     { key: 'compat_render', cat: 'player', sub: 'advanced', title: t('set_compat_render'), desc: t('set_compat_render_desc'), crumb: crumb('player', 'set_sub_advanced') },
     { key: 'codecs', cat: 'player', sub: 'advanced', title: t('set_pl_codecs_title'), desc: t('set_pl_codecs_desc'), crumb: crumb('player', 'set_sub_advanced') },
@@ -19800,6 +19882,7 @@ function renderSettingsPane() {
         ${settingRow(Icons.sliders(15), 'tone-green', escapeHtml(t('set_norm')), escapeHtml(t('set_norm_desc')), `<button class="switch ${c.player.audio_compressor ? 'on' : ''}" data-toggle="audio_compressor"></button>`, 'norm')}
         ${settingRow(Icons.volume(15), 'tone-amber', escapeHtml(t('set_boost200')), escapeHtml(t('set_boost200_desc')), `<button class="switch ${c.player.audio_boost_200 ? 'on' : ''}" data-toggle="audio_boost_200"></button>`, 'boost200')}
         ${settingRow(Icons.bookmark(15), 'tone-accent', escapeHtml(t('set_per_vol')), escapeHtml(t('set_per_vol_desc')), `<button class="switch ${c.player.per_streamer_volume ? 'on' : ''}" data-toggle="per_streamer_volume"></button>`, 'per_vol')}
+        ${settingRow(Icons.volume(15), 'tone-accent', escapeHtml(t('set_wheel_vol')), escapeHtml(t('set_wheel_vol_desc')), `<button class="switch ${c.player.wheel_volume_enabled !== false ? 'on' : ''}" data-toggle="wheel_volume_enabled"></button>`, 'wheel_vol')}
         ${settingRow(
           Icons.speed(15),
           '',
@@ -19872,13 +19955,37 @@ function renderSettingsPane() {
         })()}
         ${
           getEffectiveBufferPreset() === 'custom'
-            ? `<div class="adaptive-speed-box">
+            ? (() => {
+                const fallbackBuf = c.player.low_latency_mode === false ? 4.0 : 2.0;
+                const entryBuf = clampCustomBufferSec(c.player.custom_startup_buffer_sec, fallbackBuf);
+                const targetBuf = clampCustomBufferSec(c.player.custom_target_buffer_sec, fallbackBuf);
+                return `<div class="adaptive-speed-box">
                 <div class="adaptive-speed-row">
                   <div class="adaptive-speed-meta">
                     <span class="adaptive-speed-lbl">${escapeHtml(t('set_low_lat'))}</span>
                     <span class="adaptive-speed-sub">${escapeHtml(t('set_low_lat_desc'))}</span>
                   </div>
                   <button class="switch ${c.player.low_latency_mode !== false ? 'on' : ''}" data-toggle="low_latency_mode"></button>
+                </div>
+                <div class="adaptive-speed-row">
+                  <div class="adaptive-speed-meta">
+                    <span class="adaptive-speed-lbl">${escapeHtml(t('set_custom_buf_entry'))}</span>
+                    <span class="adaptive-speed-sub">${escapeHtml(t('set_custom_buf_entry_desc'))}</span>
+                  </div>
+                  <div class="adaptive-speed-ctrl">
+                    <input type="range" id="setCustomBufEntry" min="1.00" max="5.00" step="0.25" value="${entryBuf.toFixed(2)}" />
+                    <span id="setCustomBufEntryVal" class="adaptive-speed-pill">${entryBuf.toFixed(2)}s</span>
+                  </div>
+                </div>
+                <div class="adaptive-speed-row">
+                  <div class="adaptive-speed-meta">
+                    <span class="adaptive-speed-lbl">${escapeHtml(t('set_custom_buf_target'))}</span>
+                    <span class="adaptive-speed-sub">${escapeHtml(t('set_custom_buf_target_desc'))}</span>
+                  </div>
+                  <div class="adaptive-speed-ctrl">
+                    <input type="range" id="setCustomBufTarget" min="1.00" max="5.00" step="0.25" value="${targetBuf.toFixed(2)}" />
+                    <span id="setCustomBufTargetVal" class="adaptive-speed-pill">${targetBuf.toFixed(2)}s</span>
+                  </div>
                 </div>
                 <div class="adaptive-speed-row">
                   <div class="adaptive-speed-meta">
@@ -19911,7 +20018,8 @@ function renderSettingsPane() {
                       </div>`
                     : ''
                 }
-              </div>`
+              </div>`;
+              })()
             : ''
         }
         ${settingRow(
@@ -20013,6 +20121,26 @@ function renderSettingsPane() {
       c.player.wheel_volume_step = Number(e.target.value) || 5;
       await persistConfig();
     };
+    const customBufEntryEl = $('setCustomBufEntry');
+    if (customBufEntryEl) {
+      customBufEntryEl.oninput = () => {
+        const v = clampCustomBufferSec(customBufEntryEl.value, c.player.low_latency_mode === false ? 4.0 : 2.0);
+        c.player.custom_startup_buffer_sec = v;
+        const lbl = $('setCustomBufEntryVal');
+        if (lbl) lbl.textContent = `${v.toFixed(2)}s`;
+      };
+      customBufEntryEl.onchange = () => persistConfig();
+    }
+    const customBufTargetEl = $('setCustomBufTarget');
+    if (customBufTargetEl) {
+      customBufTargetEl.oninput = () => {
+        const v = clampCustomBufferSec(customBufTargetEl.value, c.player.low_latency_mode === false ? 4.0 : 2.0);
+        c.player.custom_target_buffer_sec = v;
+        const lbl = $('setCustomBufTargetVal');
+        if (lbl) lbl.textContent = `${v.toFixed(2)}s`;
+      };
+      customBufTargetEl.onchange = () => persistConfig();
+    }
     const adaptMaxEl = $('setAdaptMax');
     if (adaptMaxEl) {
       adaptMaxEl.oninput = () => {
@@ -22634,8 +22762,15 @@ async function syncAdblockStatus(force = false) {
       const adIdx = ab.current_ad_index || 0;
       const adTotal = ab.total_ads_in_break || 0;
       const title = adTotal > 0 ? t('ad_overlay_count', { idx: Math.max(1, adIdx), total: adTotal }) : t('ad_overlay_blocked');
+      const probingLabel =
+        waitingSwapBackup && ab.is_probing && ab.probing_source_label
+          ? String(ab.probing_source_label).trim()
+          : '';
+      if (waitingSwapBackup && probingLabel && $('videoLoader') && !$('videoLoader').classList.contains('hidden')) {
+        $('videoLoaderText').textContent = `${t('ad_break_finding_clean')} (${probingLabel})`;
+      }
       const srcLabel = waitingSwapBackup
-        ? (ab.engine_name || 'Swap')
+        ? (probingLabel || ab.engine_name || 'Swap')
         : (ab.shadow_source_label || ab.engine_name || '').split('·')[0].trim();
       const metaParts = [qual, srcLabel].filter(Boolean).join(' · ');
       const startMs = Number(ab.ad_start_wall_ms) || 0;
@@ -25317,6 +25452,7 @@ function bindEvents() {
         state.loupeZoom = Math.max(1.6, Math.min(5.0, state.loupeZoom + (e.deltaY < 0 ? 0.3 : -0.3)));
         return;
       }
+      if (state.config?.player?.wheel_volume_enabled === false) return;
       e.preventDefault();
       const wheelStep = Math.max(1, Number(state.config?.player?.wheel_volume_step) || 5);
       const maxVol = state.config?.player?.audio_boost_200 ? 200 : 100;
@@ -26037,6 +26173,7 @@ function bindEvents() {
     pipRoot.addEventListener(
       'wheel',
       (e) => {
+        if (state.config?.player?.wheel_volume_enabled === false) return;
         e.preventDefault();
         const maxVol = state.config?.player?.audio_boost_200 ? 200 : 100;
         const cur = state.userMuted ? 0 : safeVolume(state.config.player.volume_percent);
@@ -26129,6 +26266,7 @@ function bindEvents() {
           start_time: state.isVod ? video.currentTime || 0 : -1,
           volume_percent: vol,
           muted: Boolean(state.userMuted),
+          wheel_volume_enabled: state.config?.player?.wheel_volume_enabled !== false,
           wheel_step: Math.max(1, Number(state.config?.player?.wheel_volume_step) || 5),
           accent,
           lang: getAppLanguage(),
@@ -26261,6 +26399,7 @@ function bindEvents() {
     'wheel',
     (e) => {
       if (!state.inMiniPlayer) return;
+      if (state.config?.player?.wheel_volume_enabled === false) return;
       e.preventDefault();
       e.stopPropagation();
       const wheelStep = Math.max(1, Number(state.config?.player?.wheel_volume_step) || 5);
@@ -28813,7 +28952,9 @@ function showStreamParkedInPopout(stream) {
     stopProxyChannelIfUnused(prevLogin);
   }
   $('watchStreamerName').textContent = stream.channel_name || stream.channel_login;
-  $('watchTitle').textContent = stream.title || t('live_now');
+  const parkedTitle = stream.title || t('live_now');
+  $('watchTitle').textContent = parkedTitle;
+  $('watchTitle').title = parkedTitle;
   renderWatchCategoryButton(stream.game_name || '');
   renderWatchTags(stream.tags || []);
   $('watchViewers').innerHTML = stream.viewer_count ? `${Icons.user(16)} ${fmtLocaleNumber(stream.viewer_count)}` : '';

@@ -270,6 +270,8 @@ export default {
   set_boost200_desc: 'Membuka penggeser volume dan roda gulir hingga 200% (penguatan WebAudio).',
   set_per_vol: 'Ingat volume per streamer',
   set_per_vol_desc: 'Otomatis menyimpan tingkat volume pilihan Anda untuk setiap saluran.',
+  set_wheel_vol: 'Atur volume dengan roda mouse',
+  set_wheel_vol_desc: 'Izinkan guliran roda mouse di atas pemutar video untuk mengubah volume. Nonaktifkan agar halaman dapat digulir normal tanpa mengubah volume.',
   set_wheel_step: 'Langkah volume roda mouse',
   set_wheel_step_desc: 'Kenaikan volume per putaran roda (pemutar tunggal, pemutar mini, dan Multi-Stream).',
   set_hud_qual: 'Tampilkan lencana kualitas langsung di HUD',
@@ -950,6 +952,10 @@ export default {
   set_adapt_max_desc: "Kecepatan pemutaran maksimal untuk memangkas jeda live (1.03×–1.05×)",
   set_adapt_min: "Kecepatan pemulihan minimal",
   set_adapt_min_desc: "Kecepatan pemutaran minimal untuk mengisi kembali buffer yang rendah (0.95×–0.97×)",
+  set_custom_buf_entry: "Buffer awal minimal",
+  set_custom_buf_entry_desc: "Cadangan video minimal yang dimuat sebelum siaran langsung dimulai (1.00s–5.00s).",
+  set_custom_buf_target: "Target buffer minimal",
+  set_custom_buf_target_desc: "Batas buffer target yang dijaga selama pemutaran oleh kecepatan adaptif dan tombol Langsung (1.00s–5.00s).",
 
   // Discord Rich Presence
   set_cat_discord: "Discord",

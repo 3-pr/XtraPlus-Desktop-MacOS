@@ -42,7 +42,7 @@ A fast, lightweight, feature-rich native Windows desktop client for Twitch, buil
 
 Grab the ready-to-use Windows installer from the **[Releases](https://github.com/razeNFR/XtraPlus-Desktop/releases/latest)** page:
 
-- **`XtraPlus-Desktop-Setup-0.2.11.exe`** — standard Windows installer (custom install folder, optional Desktop & Start Menu shortcuts, live install progress log).
+- **`XtraPlus-Desktop-Setup-0.2.12.exe`** — standard Windows installer (custom install folder, optional Desktop & Start Menu shortcuts, live install progress log).
 - **Built-in auto-updater:** automatically checks GitHub Releases on startup (or manually in **Settings → About**), verifies download integrity (SHA-256), and launches the installer seamlessly while preserving your Twitch account, settings, and local watch statistics.
 
 > [!NOTE]

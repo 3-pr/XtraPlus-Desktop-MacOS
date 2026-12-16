@@ -1,7 +1,7 @@
-use crate::backup_policy::{self, BackupCandidate, BackupEngine, PAIR_PRIORITY_GRACE_MS};
+use crate::backup_policy::{self, BackupCandidate, BackupEngine};
 use crate::m3u8::{
     classic_swap_playlist_has_ad, disable_delta_skipping, filter_master_portrait_and_variants,
-    format_iso_ms, is_backup_media_playlist_clean, lookup_stabilized_sn_url,
+    format_iso_ms, inspect_backup_media_playlist_clean_reason, lookup_stabilized_sn_url,
     parse_ad_pod_metadata, parse_media_playlist, pick_classic_swap_variant,
     promote_clean_twitch_prefetches, stabilize_media_sequence_urls, HlsSegment, MasterVariant,
     ParsedMediaPlaylist, PlaylistVerdict, SegmentClass,
@@ -44,7 +44,7 @@ pub const PROXY_FAIL_COOLDOWN: Duration = Duration::from_secs(10 * 60);
 pub const PROXY_TRANSIENT_FAIL_COOLDOWN: Duration = Duration::from_secs(45);
 
 /// Shared proxy/config context passed into unified Swap candidate probing.
-/// `failed_proxies` maps lowercase host -> expiry `Instant` (matching Android 1.4.22 `TvProxyStatus.failedUntil`).
+/// `failed_proxies` maps lowercase host -> expiry `Instant` (matching Android 1.4.23 `TvProxyStatus.failedUntil`).
 #[derive(Clone)]
 pub struct BackupProbeContext {
     pub configured_proxies: Vec<HlsProxyEntry>,
@@ -54,10 +54,18 @@ pub struct BackupProbeContext {
     pub low_latency: bool,
     pub supported_codecs: String,
     pub time_zone_id: Option<String>,
+    pub include_signed_in_fallback: bool,
+    /// Isolated HTTP client / connection pool for HLS proxies so direct Twitch sockets never mix with proxies.
+    pub proxy_http: reqwest::Client,
 }
 
 impl Default for BackupProbeContext {
     fn default() -> Self {
+        let proxy_http = reqwest::Client::builder()
+            .pool_max_idle_per_host(4)
+            .pool_idle_timeout(Duration::from_secs(120))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             configured_proxies: Vec::new(),
             failed_proxies: Arc::new(parking_lot::RwLock::new(HashMap::new())),
@@ -66,6 +74,8 @@ impl Default for BackupProbeContext {
             low_latency: true,
             supported_codecs: "av1,h265,h264".to_string(),
             time_zone_id: None,
+            include_signed_in_fallback: false,
+            proxy_http,
         }
     }
 }
@@ -1566,26 +1576,27 @@ async fn fetch_clean_shadow_variant(
     }
 }
 
-/// Exact XtraPlus Android Classic Swap backup resolver (`ExoPlayerService.kt:3197-3315` + `3565-3602`):
-/// Tests candidates STRICTLY SEQUENTIALLY 1-by-1 starting at `start_idx` (no 5-way burst!),
-/// injecting a fresh random `X-Device-Id` (`PlayerRepository.kt:132`) and `supported_codecs=av1,h265,h264`
-/// (`ExoPlayerService.kt:3209`), returning on the very first clean candidate (`android/autoplay` first!).
-/// Exact Rust port of XtraPlus Android 1.4.22 unified Swap backup resolver (`ExoPlayerService.kt` +
+/// Exact Rust port of XtraPlus Android 1.4.23 unified Swap backup resolver (`ExoPlayerService.kt` +
 /// `TvAdblockBackupPolicy.kt`):
-/// - Builds interleaved candidates: top 5 direct VAFT players -> first 4 diverse regional last-resort
-///   proxies -> remaining 8 direct players -> remaining proxies, with 15-min session winner priority.
-/// - Probes #1 alone, then remaining candidates in pairs of 2 with 250ms priority grace.
-/// - Timeouts: 3.0s direct, 5.0s last-resort proxy.
-/// - Proxy failure classification: HTTP 403 -> channel-only geo-block; timeout/429/502/503/504 -> 45s
-///   transient cooldown; other hard HTTP errors -> 10 min cooldown.
-pub async fn resolve_clean_swap_backup_master(
+/// - Source-quality direct profiles first (`ps4/site`, `android/site`, `web/frontpage`, `web/site`,
+///   `ios/site`, `ps5/site`), then `android/autoplay`, `android/picture-by-picture`, and remaining web
+///   profiles — alternating signed-in -> anonymous in place on the 7 core profiles when logged in.
+/// - Reachable built-in regional HLS proxies strictly last, using an isolated HTTP connection pool.
+/// - Strictly sequential probing (`use_pairs_after_first = false`) with real-time `on_probing` HUD badge
+///   callback (`ps4…`, `android…`, `Proxy EU Luminous…`).
+/// - Timeouts: 3.0s direct, 5.0s last-resort proxy; 403 channel-only geo-block, 45s transient, 10m hard.
+pub async fn resolve_clean_swap_backup_master<F>(
     twitch: &TwitchClient,
     channel: &str,
     probe_ctx: &BackupProbeContext,
     failed_candidates_this_break: &HashSet<String>,
     geo_blocked_proxies: &HashSet<String>,
     max_height: Option<u32>,
-) -> (Option<ResolvedSwapBackup>, Vec<String>) {
+    on_probing: F,
+) -> (Option<ResolvedSwapBackup>, Vec<String>)
+where
+    F: Fn(Option<&str>) + Send + Sync + 'static,
+{
     let codecs_str = if probe_ctx.supported_codecs.trim().is_empty() {
         "av1,h265,h264"
     } else {
@@ -1601,16 +1612,20 @@ pub async fn resolve_clean_swap_backup_master(
         probe_ctx.time_zone_id.as_deref(),
     );
     let winner = backup_policy::current_winner(BackupEngine::ClassicSwap);
+    let include_signed_in =
+        probe_ctx.include_signed_in_fallback && twitch.has_any_account_token();
     let candidates: Vec<BackupCandidate> = backup_policy::build_classic_swap_candidates(
         &[],
         &last_resort_proxies,
         winner.as_ref().map(|(k, p)| (k.as_str(), *p)),
+        include_signed_in,
     )
     .into_iter()
     .filter(|c| !failed_candidates_this_break.contains(&c.key()))
     .collect();
 
     if candidates.is_empty() {
+        on_probing(None);
         return (None, Vec::new());
     }
 
@@ -1622,18 +1637,33 @@ pub async fn resolve_clean_swap_backup_master(
     let ctx_owned = probe_ctx.clone();
     let codecs_owned = codecs_str.to_string();
     let geo_out = new_geo_blocked.clone();
+    let probe_cb = Arc::new(on_probing);
+    let probe_cb_inner = probe_cb.clone();
 
     let matched = backup_policy::probe_candidates(
         candidates,
-        true,
-        PAIR_PRIORITY_GRACE_MS,
+        false,
+        0,
         move |cand| {
             let tw = tw_owned.clone();
             let ch = ch_owned.clone();
             let ctx = ctx_owned.clone();
             let codecs = codecs_owned.clone();
             let geo_acc = geo_out.clone();
+            let cb = probe_cb_inner.clone();
             async move {
+                // Exact Android 1.4.23 parity: skip signed-in candidate immediately if we lack an account
+                // token for that platform (e.g. web_token without code_token on android/*).
+                if !cand.is_proxy
+                    && cand.use_auth_token
+                    && !tw.has_account_token_for_platform(&cand.platform)
+                {
+                    return None;
+                }
+
+                let probing_lbl = cand.probing_badge_label();
+                cb(Some(&probing_lbl));
+
                 let t_try = Instant::now();
                 let mode_tag = if cand.is_proxy {
                     if cand.is_user_configured_proxy {
@@ -1641,6 +1671,8 @@ pub async fn resolve_clean_swap_backup_master(
                     } else {
                         "proxy/fallback"
                     }
+                } else if cand.use_auth_token {
+                    "okhttp/auth"
                 } else {
                     "okhttp/anon"
                 };
@@ -1648,6 +1680,11 @@ pub async fn resolve_clean_swap_backup_master(
                     SWAP_LAST_RESORT_PROXY_TIMEOUT_MS
                 } else {
                     SWAP_DIRECT_TIMEOUT_MS
+                };
+                let http_client = if cand.is_proxy {
+                    &ctx.proxy_http
+                } else {
+                    tw.stream_http()
                 };
 
                 let res: Result<Option<(String, String, MasterVariant, String)>, _> =
@@ -1661,9 +1698,13 @@ pub async fn resolve_clean_swap_backup_master(
                                     &cand.platform,
                                     &cand.player_type,
                                     cand.use_android_client(),
-                                    false, // Strictly anonymous (Android 1.4.22 parity)
+                                    cand.use_auth_token,
                                     cand.client_id_override.as_deref(),
-                                    Some(anon_did),
+                                    if cand.use_auth_token {
+                                        None
+                                    } else {
+                                        Some(anon_did)
+                                    },
                                 )
                                 .await
                             {
@@ -1686,7 +1727,7 @@ pub async fn resolve_clean_swap_backup_master(
                             }
                         };
 
-                        let m_resp = match tw.stream_http().get(&master_url).send().await {
+                        let m_resp = match http_client.get(&master_url).send().await {
                             Ok(r) => r,
                             Err(e) => {
                                 xtra_core::diag::warn(
@@ -1755,7 +1796,7 @@ pub async fn resolve_clean_swap_backup_master(
                         let v_text = if is_direct_media {
                             m_text
                         } else {
-                            let v_resp = match tw.stream_http().get(&best.url).send().await {
+                            let v_resp = match http_client.get(&best.url).send().await {
                                 Ok(r) => r,
                                 Err(e) => {
                                     xtra_core::diag::warn(
@@ -1803,13 +1844,13 @@ pub async fn resolve_clean_swap_backup_master(
                             t
                         };
 
-                        if !is_backup_media_playlist_clean(&best.url, &v_text) {
-                            let parsed_b = parse_media_playlist(&best.url, &v_text);
-                            let trigger_b = describe_ad_trigger(&v_text, &parsed_b, true);
+                        if let Some(reject_reason) =
+                            inspect_backup_media_playlist_clean_reason(&best.url, &v_text)
+                        {
                             xtra_core::diag::warn(
                                 "SWAP",
                                 format!(
-                                    "[{ch}] Skip [{} · {mode_tag} · {} · {}ms]: pub ({trigger_b})",
+                                    "[{ch}] Skip [{} · {mode_tag} · {} · {}ms]: pub ({reject_reason})",
                                     cand.log_label(),
                                     best.label(),
                                     t_try.elapsed().as_millis(),
@@ -1857,6 +1898,7 @@ pub async fn resolve_clean_swap_backup_master(
     )
     .await;
 
+    probe_cb(None);
     let geo_list = std::mem::take(&mut *new_geo_blocked.lock());
     if let Some((cand, (master_url, filtered_master, best_variant, source_label))) = matched {
         backup_policy::record_winner(BackupEngine::ClassicSwap, &cand);

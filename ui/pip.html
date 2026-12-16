@@ -175,6 +175,7 @@
       let maxVol = 100;
       let muted = false;
       let audioCompressor = false;
+      let wheelVolumeEnabled = true;
       let wheelStep = 5;
       let osdTimer = null;
       let awaitingHandoff = true;
@@ -388,6 +389,7 @@
         audioCompressor = Boolean(sess.audio_compressor);
         vol = Number.isFinite(sess.volume_percent) ? Math.max(0, Math.min(200, sess.volume_percent)) : 80;
         muted = Boolean(sess.muted);
+        wheelVolumeEnabled = sess.wheel_volume_enabled !== false;
         wheelStep = Math.max(1, Number(sess.wheel_step) || 5);
         awaitingHandoff = true;
         paintVolume();
@@ -492,6 +494,7 @@
       };
 
       root.addEventListener('wheel', (e) => {
+        if (!wheelVolumeEnabled) return;
         e.preventDefault();
         const cur = muted ? 0 : vol;
         vol = Math.max(0, Math.min(maxVol, cur + (e.deltaY < 0 ? wheelStep : -wheelStep)));

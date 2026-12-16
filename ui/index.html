@@ -525,14 +525,14 @@
                 </div>
               </div>
 
-              <!-- Pro Twitch-Grade Channel Bar with Unified Continuous Action Group -->
+              <!-- Pro Twitch-Grade Channel Bar with Full-Width Wrapping Title & Unified Action Group -->
               <div id="watchChannelBar" class="channel-bar">
-                <div class="channel-bar-left">
-                  <div class="channel-avatar-wrap">
-                    <img id="watchAvatar" class="channel-avatar" alt="" />
-                    <span id="watchAvatarLive" class="avatar-live-tag">LIVE</span>
-                  </div>
-                  <div class="channel-meta">
+                <div class="channel-avatar-wrap">
+                  <img id="watchAvatar" class="channel-avatar" alt="" />
+                  <span id="watchAvatarLive" class="avatar-live-tag">LIVE</span>
+                </div>
+                <div class="channel-bar-body">
+                  <div class="channel-row-top">
                     <div class="channel-name-row">
                       <span id="watchStreamerName" class="channel-name">—</span>
                       <span id="watchCollabInline" class="ch-collab-inline hidden"></span>
@@ -542,29 +542,29 @@
                         <button id="btnWatchFavorite" class="ch-icon-btn" data-i18n-title="tt_fav_pin" title="Pin as favorite"></button>
                       </div>
                     </div>
-                    <div id="watchTitle" class="channel-title">—</div>
-                    <div class="channel-sub-links">
-                      <span id="watchTogetherTag" class="ch-together-badge hidden"></span>
-                      <button id="watchCategoryBtn" class="channel-category-link"></button>
-                      <div id="watchTags" class="watch-tags hidden"></div>
+                    <div class="channel-action-group">
+                      <button id="btnWatchAdblock" class="cag-btn" data-i18n-title="ab_pop_title" title="Ad Blocker & Proxies"></button>
+                      <button id="btnWatchMulti" class="cag-btn"></button>
+                      <button id="btnWatchPipOverlay" class="cag-btn" data-i18n-title="tt_pip_overlay" title="Add floating PiP stream over player (max 2)"></button>
+                      <button id="btnWatchPopout" class="cag-btn" data-i18n-title="tt_popout_window" title="Open stream in a separate window"></button>
                     </div>
+                  </div>
+                  <div class="channel-row-mid">
+                    <div id="watchTitle" class="channel-title">—</div>
+                    <div class="channel-live-metrics">
+                      <span id="watchViewers" class="meta-badge"></span>
+                      <span id="watchUptime" class="meta-badge muted"></span>
+                    </div>
+                  </div>
+                  <div class="channel-sub-links">
+                    <span id="watchTogetherTag" class="ch-together-badge hidden"></span>
+                    <button id="watchCategoryBtn" class="channel-category-link"></button>
+                    <div id="watchTags" class="watch-tags hidden"></div>
                   </div>
                 </div>
                 <div id="watchCollabPopover" class="ch-collab-popover hidden"></div>
-                <div class="channel-bar-right">
-                  <div class="channel-action-group">
-                    <button id="btnWatchAdblock" class="cag-btn" data-i18n-title="ab_pop_title" title="Ad Blocker & Proxies"></button>
-                    <button id="btnWatchMulti" class="cag-btn"></button>
-                    <button id="btnWatchPipOverlay" class="cag-btn" data-i18n-title="tt_pip_overlay" title="Add floating PiP stream over player (max 2)"></button>
-                    <button id="btnWatchPopout" class="cag-btn" data-i18n-title="tt_popout_window" title="Open stream in a separate window"></button>
-                  </div>
-                  <div id="watchAdblockPopover" class="ab-popover hidden"></div>
-                  <div class="channel-live-metrics">
-                    <span id="watchViewers" class="meta-badge"></span>
-                    <span id="watchUptime" class="meta-badge muted"></span>
-                  </div>
-                  <div id="watchViewersPopover" class="ch-collab-popover hidden"></div>
-                </div>
+                <div id="watchAdblockPopover" class="ab-popover hidden"></div>
+                <div id="watchViewersPopover" class="ch-collab-popover hidden"></div>
               </div>
 
               <!-- Twitch-Style Always-Integrated Channel Tabs (À propos first, then Rediffusions / Temps forts / Clips — ZERO scroll jump!) -->

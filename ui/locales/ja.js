@@ -254,6 +254,8 @@ export default {
   set_boost200_desc: '音量スライダーとマウスホイールの上限を200%まで拡張します（WebAudioゲイン）。',
   set_per_vol: '配信者ごとに音量を記憶',
   set_per_vol_desc: 'チャンネルごとに好みの音量レベルを自動で保存します。',
+  set_wheel_vol: 'マウスホイールで音量を調整',
+  set_wheel_vol_desc: '動画プレーヤー上でホイールを回して音量を変更できるようにします。オフにすると音量を変えずにページをスクロールできます。',
   set_wheel_step: 'マウスホイールの音量刻み幅',
   set_wheel_step_desc: 'ホイール1ノッチあたりの音量変化量を設定します（ソロ、ミニプレーヤー、マルチストリーム共通）。',
   set_hud_qual: 'HUDにリアルタイム画質バッジを表示',
@@ -925,6 +927,10 @@ export default {
   set_adapt_max_desc: "ライブ遅延を縮める際の最大再生速度（1.03×–1.05×）",
   set_adapt_min: "最小回復速度",
   set_adapt_min_desc: "低下したバッファーを補充する際の最小再生速度（0.95×–0.97×）",
+  set_custom_buf_entry: "開始時の最小バッファー",
+  set_custom_buf_entry_desc: "ライブ再生開始前に読み込む最小ビデオバッファー（1.00s–5.00s）。",
+  set_custom_buf_target: "目標最小バッファー",
+  set_custom_buf_target_desc: "再生中に適応速度とライブボタンで維持する目標バッファー下限（1.00s–5.00s）。",
 
   // Discord Rich Presence
   set_cat_discord: "Discord",

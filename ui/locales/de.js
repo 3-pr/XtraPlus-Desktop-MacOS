@@ -185,6 +185,8 @@ export default {
   set_boost200_desc: 'Schaltet den Lautstärkeregler und das Mausrad bis 200 % frei (WebAudio-Verstärkung).',
   set_per_vol: 'Lautstärke pro Streamer merken',
   set_per_vol_desc: 'Speichert automatisch deine bevorzugte Lautstärke für jeden Kanal.',
+  set_wheel_vol: 'Lautstärke mit dem Mausrad anpassen',
+  set_wheel_vol_desc: 'Ermöglicht das Ändern der Lautstärke per Mausrad über Videoplayern. Deaktivieren, um normal zu scrollen, ohne die Lautstärke zu verändern.',
   set_wheel_step: 'Mausrad-Lautstärkeschritt',
   set_wheel_step_desc: 'Lautstärkeänderung pro Mausrad-Rastung (Einzel-Player, Mini-Player und Multi-Stream).',
   set_hud_qual: 'Live-Qualitätsabzeichen im HUD anzeigen',
@@ -856,6 +858,10 @@ export default {
   set_adapt_max_desc: "Maximale Wiedergabegeschwindigkeit zum Verkürzen der Live-Verzögerung (1.03×–1.05×)",
   set_adapt_min: "Min. Erholungsgeschwindigkeit",
   set_adapt_min_desc: "Minimale Wiedergabegeschwindigkeit zum Auffüllen eines niedrigen Puffers (0.95×–0.97×)",
+  set_custom_buf_entry: "Minimaler Startpuffer",
+  set_custom_buf_entry_desc: "Minimaler Videopuffer, der vor dem Start des Livestreams geladen wird (1.00s–5.00s).",
+  set_custom_buf_target: "Minimaler Zielpuffer",
+  set_custom_buf_target_desc: "Ziel-Pufferuntergrenze, die bei der Wiedergabe durch adaptive Geschwindigkeit und den Live-Button gehalten wird (1.00s–5.00s).",
 
   // Discord Rich Presence
   set_cat_discord: "Discord",

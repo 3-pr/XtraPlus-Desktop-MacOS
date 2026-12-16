@@ -3071,25 +3071,39 @@ html.is-borderless-fs .chat-panel {
 .channel-bar {
   display: flex;
   align-items: flex-start;
-  justify-content: space-between;
-  gap: 16px;
+  gap: 13px;
   padding: 13px 18px 14px;
   background: var(--bg);
   border-top: 1px solid var(--border);
   flex-shrink: 0;
 }
-.channel-bar-left {
+.channel-bar-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.channel-row-top {
   display: flex;
   align-items: center;
-  gap: 13px;
+  justify-content: space-between;
+  gap: 12px;
   min-width: 0;
-  flex: 1;
+}
+.channel-row-mid {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+  min-width: 0;
 }
 .channel-avatar-wrap {
   position: relative;
   width: 50px;
   height: 50px;
   flex-shrink: 0;
+  margin-top: 2px;
 }
 .channel-avatar {
   width: 50px;
@@ -3115,8 +3129,7 @@ html.is-borderless-fs .chat-panel {
   border: 2px solid var(--bg);
   line-height: 1.2;
 }
-.channel-meta { min-width: 0; flex: 1; }
-.channel-name-row { display: flex; align-items: center; gap: 6px; min-width: 0; flex-wrap: nowrap; }
+.channel-name-row { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1; flex-wrap: nowrap; }
 .channel-name {
   font-size: 16px;
   font-weight: 700;
@@ -3145,7 +3158,18 @@ html[data-theme="light"] .ch-icon-btn { color: var(--text); }
 .ch-icon-btn.followed { color: var(--accent); }
 .ch-icon-btn.notified { color: #facc15; }
 .ch-icon-btn svg { display: block; }
-.channel-title { font-size: 13.5px; color: var(--text); font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 2px; }
+.channel-title {
+  flex: 1;
+  min-width: 0;
+  font-size: 13.5px;
+  line-height: 1.38;
+  color: var(--text);
+  font-weight: 500;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  margin-top: 1px;
+}
 .channel-category-link {
   display: inline-flex;
   align-items: center;
@@ -3336,20 +3360,16 @@ html[data-theme="light"] .cag-btn.ab-active { color: var(--accent); }
 
 /* Responsive Channel Bar — adapts cleanly to player width (no overlap or clipping) */
 .channel-bar.is-stacked {
-  flex-direction: column;
-  align-items: stretch;
-  gap: 10px;
   padding: 11px 14px 12px;
+  gap: 11px;
 }
-.channel-bar.is-stacked .channel-bar-left {
-  width: 100%;
+.channel-bar.is-stacked .channel-row-top {
+  flex-wrap: wrap;
+  row-gap: 7px;
 }
-.channel-bar.is-stacked .channel-bar-right {
-  width: 100%;
-  flex-direction: row;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
+.channel-bar.is-stacked .channel-row-mid {
+  flex-wrap: wrap;
+  row-gap: 4px;
 }
 .channel-bar.is-compact .cag-btn {
   padding: 0 9px;

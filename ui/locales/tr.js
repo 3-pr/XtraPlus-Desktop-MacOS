@@ -264,6 +264,8 @@ export default {
   set_boost200_desc: "Ses kaydırıcısını ve fare tekerleğini %200'e kadar açar (WebAudio kazancı).",
   set_per_vol: "Yayıncı başına ses düzeyini hatırla",
   set_per_vol_desc: "Her kanal için tercih ettiğin ses düzeyini otomatik kaydeder.",
+  set_wheel_vol: "Fare tekerleğiyle ses ayarı",
+  set_wheel_vol_desc: "Video oynatıcıların üzerinde fare tekerleğiyle ses seviyesini değiştirmeye izin verir. Sesi değiştirmeden sayfayı normal kaydırmak için kapatın.",
   set_wheel_step: "Fare tekerleği ses adımı",
   set_wheel_step_desc: "Her tekerlek adımında ses değişimi (tekli oynatıcı, mini oynatıcı ve Multi-Stream).",
   set_hud_qual: "HUD üzerinde canlı kalite rozetini göster",
@@ -935,6 +937,10 @@ export default {
   set_adapt_max_desc: "Canlı yayın gecikmesini azaltmak için maksimum oynatma hızı (1.03×–1.05×)",
   set_adapt_min: "Min. toparlama hızı",
   set_adapt_min_desc: "Düşük arabelleği doldurmak için minimum oynatma hızı (0.95×–0.97×)",
+  set_custom_buf_entry: "Minimum başlangıç arabelleği",
+  set_custom_buf_entry_desc: "Canlı yayın başlamadan önce yüklenen minimum video arabelleği (1.00s–5.00s).",
+  set_custom_buf_target: "Hedef minimum arabellek",
+  set_custom_buf_target_desc: "Uyarlanabilir hız ve Canlı düğmesiyle oynatma sırasında korunan hedef arabellek tabanı (1.00s–5.00s).",
 
   // Discord Rich Presence
   set_cat_discord: "Discord",

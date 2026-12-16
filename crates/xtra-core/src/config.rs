@@ -238,6 +238,10 @@ fn default_adaptive_speed_min() -> f64 {
     0.97
 }
 
+fn default_custom_buffer_sec() -> f64 {
+    2.0
+}
+
 fn default_buffer_preset() -> String {
     "default".to_string()
 }
@@ -259,6 +263,8 @@ pub struct PlayerConfig {
     pub audio_compressor: bool,
     pub volume_percent: f64,
     pub per_streamer_volume: bool,
+    #[serde(default = "default_true")]
+    pub wheel_volume_enabled: bool,
     pub wheel_volume_step: f64,
     pub live_dvr_enabled: bool,
     pub sub_only_vod_bypass: bool,
@@ -298,6 +304,12 @@ pub struct PlayerConfig {
     /// Min buffer-recovery playback rate when adaptive speed is enabled (0.95..=0.97)
     #[serde(default = "default_adaptive_speed_min")]
     pub adaptive_speed_min: f64,
+    /// Custom minimum startup buffer in seconds (used only when `buffer_preset == "custom"`, 1.0..=5.0)
+    #[serde(default = "default_custom_buffer_sec")]
+    pub custom_startup_buffer_sec: f64,
+    /// Custom target minimum buffer in seconds (used only when `buffer_preset == "custom"`, 1.0..=5.0)
+    #[serde(default = "default_custom_buffer_sec")]
+    pub custom_target_buffer_sec: f64,
     /// Buffer / latency preset: "default" (default: low latency fixed 1.00x) | "low_latency" | "stability" | "custom"
     #[serde(default = "default_buffer_preset")]
     pub buffer_preset: String,
@@ -334,6 +346,7 @@ impl Default for PlayerConfig {
             audio_compressor: false,
             volume_percent: 80.0,
             per_streamer_volume: true,
+            wheel_volume_enabled: true,
             wheel_volume_step: 5.0,
             live_dvr_enabled: true,
             sub_only_vod_bypass: true,
@@ -356,6 +369,8 @@ impl Default for PlayerConfig {
             adaptive_live_speed: false,
             adaptive_speed_max: default_adaptive_speed_max(),
             adaptive_speed_min: default_adaptive_speed_min(),
+            custom_startup_buffer_sec: default_custom_buffer_sec(),
+            custom_target_buffer_sec: default_custom_buffer_sec(),
             buffer_preset: default_buffer_preset(),
             last_selected_quality: String::new(),
             enhanced_sharpness: false,

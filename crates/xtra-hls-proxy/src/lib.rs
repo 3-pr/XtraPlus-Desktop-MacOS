@@ -71,6 +71,8 @@ pub struct ProxyState {
     failed_proxies: Arc<RwLock<HashMap<String, std::time::Instant>>>,
     active_channel_engine: Arc<RwLock<HashMap<String, String>>>,
     user_time_zone: Arc<RwLock<Option<String>>>,
+    /// Isolated HTTP client / connection pool for HLS proxies (Android 1.4.23 `swapProxyConnectionPool`).
+    proxy_http: reqwest::Client,
     base_url: String,
 }
 
@@ -90,6 +92,81 @@ impl ProxyState {
             low_latency: cfg.player.low_latency_mode,
             supported_codecs: cfg.player.supported_codecs,
             time_zone_id: tz,
+            include_signed_in_fallback: cfg.adblock_mode == AdblockMode::Swap
+                && cfg.player.include_token_for_streams,
+            proxy_http: self.proxy_http.clone(),
+        }
+    }
+
+    /// Exact Android 1.4.23 `TvProxyStatus.prewarmReachability` parity:
+    /// Pings `/ping` (3s timeout, max once every 10 min per host) on automatic Swap fallback proxies
+    /// in the background when a live stream opens so offline proxies never stall a mid-roll break.
+    fn prewarm_proxy_reachability(&self, channel: &str, cfg: &AppConfig) {
+        if cfg.adblock_mode != AdblockMode::Swap {
+            return;
+        }
+        let tz = self.user_time_zone.read().clone();
+        let now = std::time::Instant::now();
+        let candidates = backup_policy::build_last_resort_proxy_candidates(
+            channel,
+            Some(&cfg.player.supported_codecs),
+            cfg.player.low_latency_mode,
+            &cfg.proxies.hls_proxies,
+            &std::collections::HashSet::new(),
+            |h| {
+                self.failed_proxies
+                    .read()
+                    .get(&h.trim().to_ascii_lowercase())
+                    .map(|until| now < *until)
+                    .unwrap_or(false)
+            },
+            tz.as_deref(),
+        );
+        let mut seen = std::collections::HashSet::new();
+        for cand in candidates {
+            let Some(host) = cand.proxy_host.as_deref().map(|h| h.trim().to_ascii_lowercase()) else {
+                continue;
+            };
+            if host.is_empty() || !seen.insert(host.clone()) {
+                continue;
+            }
+            let is_failed = self
+                .failed_proxies
+                .read()
+                .get(&host)
+                .map(|until| now < *until)
+                .unwrap_or(false);
+            if !backup_policy::should_prewarm_host(&host, is_failed) {
+                continue;
+            }
+            let ping_url = Url::parse(&cand.player_type)
+                .ok()
+                .and_then(|mut u| {
+                    u.set_path("/ping");
+                    u.set_query(None);
+                    Some(u.to_string())
+                })
+                .unwrap_or_else(|| format!("https://{host}/ping"));
+            let client = self.proxy_http.clone();
+            let failed_map = self.failed_proxies.clone();
+            tokio::spawn(async move {
+                let reachable = tokio::time::timeout(
+                    Duration::from_millis(backup_policy::REACHABLE_TIMEOUT_MS),
+                    client.get(&ping_url).send(),
+                )
+                .await
+                .map(|r| r.is_ok())
+                .unwrap_or(false);
+                if !reachable {
+                    failed_map
+                        .write()
+                        .insert(host.clone(), std::time::Instant::now() + PROXY_FAIL_COOLDOWN);
+                    xtra_core::diag::info(
+                        "SWAP",
+                        format!("[prewarm] Proxy hors ligne écarté 10m: {host}"),
+                    );
+                }
+            });
         }
     }
 }
@@ -130,6 +207,13 @@ impl HlsProxyServer {
         let port = addr.port();
         let base_url = format!("http://127.0.0.1:{port}");
 
+        let proxy_http = reqwest::Client::builder()
+            .pool_max_idle_per_host(4)
+            .pool_idle_timeout(Duration::from_secs(120))
+            .user_agent("okhttp/4.12.0")
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+
         let state = ProxyState {
             twitch: Arc::new(RwLock::new(twitch)),
             config: Arc::new(RwLock::new(config)),
@@ -144,6 +228,7 @@ impl HlsProxyServer {
             failed_proxies: Arc::new(RwLock::new(HashMap::new())),
             active_channel_engine: Arc::new(RwLock::new(HashMap::new())),
             user_time_zone: Arc::new(RwLock::new(None)),
+            proxy_http,
             base_url,
         };
 
@@ -1139,7 +1224,8 @@ async fn handle_live_master(
         return m3u8_response(proxied);
     }
 
-    // Reset per-channel shadow state cleanly on fresh stream open AND immediately pre-warm shadow for Swap+!
+    // Reset per-channel shadow state cleanly on fresh stream open + background proxy reachability pre-warm!
+    state.prewarm_proxy_reachability(&channel, &cfg);
     {
         let shadow_arc = {
             let mut map = state.shadows.write();
@@ -1294,6 +1380,9 @@ async fn handle_swap_backup_master(
     };
 
     let t0 = std::time::Instant::now();
+    let status_ref = state.status.clone();
+    let ch_statuses_ref = state.channel_statuses.clone();
+    let ch_key = channel.clone();
     let (resolved_opt, new_geo_blocked) = resolve_clean_swap_backup_master(
         &twitch,
         &channel,
@@ -1301,6 +1390,28 @@ async fn handle_swap_backup_master(
         &failed_set,
         &geo_blocked,
         query.max_h,
+        move |probing_lbl| {
+            let mut st = status_ref.write();
+            match probing_lbl {
+                Some(lbl) => {
+                    st.is_probing = true;
+                    st.probing_source_label = lbl.to_string();
+                }
+                None => {
+                    st.is_probing = false;
+                    st.probing_source_label.clear();
+                }
+            }
+            let snap = st.clone();
+            drop(st);
+            let mut ch_map = ch_statuses_ref.write();
+            if let Some(entry) = ch_map.get_mut(&ch_key) {
+                entry.is_probing = snap.is_probing;
+                entry.probing_source_label = snap.probing_source_label;
+            } else {
+                ch_map.insert(ch_key.clone(), snap);
+            }
+        },
     )
     .await;
 
@@ -1331,7 +1442,18 @@ async fn handle_swap_backup_master(
                     t0.elapsed().as_millis()
                 ),
             );
-            state.status.write().shadow_source_label = resolved.source_label.clone();
+            {
+                let mut st = state.status.write();
+                st.shadow_source_label = resolved.source_label.clone();
+                st.is_probing = false;
+                st.probing_source_label.clear();
+                let mut ch_map = state.channel_statuses.write();
+                if let Some(entry) = ch_map.get_mut(&channel) {
+                    entry.shadow_source_label = resolved.source_label.clone();
+                    entry.is_probing = false;
+                    entry.probing_source_label.clear();
+                }
+            }
             let proxied = build_single_variant_swap_backup_master(
                 &state.base_url,
                 &resolved.best_variant,
@@ -1628,6 +1750,8 @@ async fn handle_variant_playlist(
         st.twitch_clock_offset_ms = clk_off;
         if !shadow.in_ad_break {
             st.shadow_source_label.clear();
+            st.is_probing = false;
+            st.probing_source_label.clear();
         }
         st.current_quality = if shadow.in_ad_break && !shadow.shadow_quality_label.is_empty() {
             shadow.shadow_quality_label.clone()

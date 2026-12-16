@@ -264,6 +264,8 @@ export default {
   set_boost200_desc: 'Odblokowuje suwak głośności i kółko myszy do 200% (wzmocnienie WebAudio).',
   set_per_vol: 'Zapamiętuj głośność dla każdego streamera',
   set_per_vol_desc: 'Automatycznie zapisuje preferowany poziom głośności dla każdego kanału.',
+  set_wheel_vol: 'Reguluj głośność kółkiem myszy',
+  set_wheel_vol_desc: 'Pozwala zmieniać głośność kółkiem myszy nad odtwarzaczami wideo. Wyłącz, aby przewijać stronę bez zmiany głośności.',
   set_wheel_step: 'Skok głośności kółkiem myszy',
   set_wheel_step_desc: 'Zmiana głośności na jeden obrót kółka (odtwarzacz, mini-odtwarzacz i Multi-Stream).',
   set_hud_qual: 'Pokazuj etykietę jakości na żywo w HUD',
@@ -935,6 +937,10 @@ export default {
   set_adapt_max_desc: "Maksymalna prędkość odtwarzania w celu zmniejszenia opóźnienia na żywo (1.03×–1.05×)",
   set_adapt_min: "Min. prędkość odbudowy",
   set_adapt_min_desc: "Minimalna prędkość odtwarzania w celu uzupełnienia niskiego bufora (0.95×–0.97×)",
+  set_custom_buf_entry: "Minimalny bufor początkowy",
+  set_custom_buf_entry_desc: "Minimalna rezerwa wideo ładowana przed startem transmisji na żywo (1.00s–5.00s).",
+  set_custom_buf_target: "Docelowy minimalny bufor",
+  set_custom_buf_target_desc: "Docelowy poziom bufora utrzymywany podczas odtwarzania przez adaptacyjną prędkość i przycisk Na żywo (1.00s–5.00s).",
 
   // Discord Rich Presence
   set_cat_discord: "Discord",

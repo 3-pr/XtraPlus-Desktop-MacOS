@@ -576,6 +576,10 @@ export default {
   set_adapt_max_desc: "Vitesse maximale pour réduire le décalage avec le direct (1.03×–1.05×)",
   set_adapt_min: "Vitesse min de recul (réserve)",
   set_adapt_min_desc: "Vitesse minimale pour remonter une réserve vidéo trop basse (0.95×–0.97×)",
+  set_custom_buf_entry: "Tampon minimal en entrée",
+  set_custom_buf_entry_desc: "Réserve vidéo minimale chargée avant le démarrage du direct (1.00s–5.00s).",
+  set_custom_buf_target: "Tampon minimal à atteindre",
+  set_custom_buf_target_desc: "Plancher cible maintenu en lecture par la vitesse adaptative et le bouton Direct (1.00s–5.00s).",
 
   // Discord Rich Presence
   set_cat_discord: "Discord",
