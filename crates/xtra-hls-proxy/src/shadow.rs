@@ -1629,7 +1629,6 @@ where
         return (None, Vec::new());
     }
 
-    let anon_did = xtra_twitch::anonymous_backup_device_id();
     let new_geo_blocked = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
 
     let ch_owned = channel.to_string();
@@ -1692,6 +1691,9 @@ where
                         let master_url = if cand.is_proxy {
                             cand.player_type.clone()
                         } else {
+                            // Dec 2026 TTV-AB v42 + TwitchUnblock-Web parity:
+                            // NEVER send `X-Device-Id` on signed-out backup probes (nor on signed-in probes)
+                            // so Twitch doesn't link anonymous backup attempts into the same ad-targeted session.
                             let tok = match tw
                                 .fetch_stream_playback_token_ex(
                                     &ch,
@@ -1700,11 +1702,7 @@ where
                                     cand.use_android_client(),
                                     cand.use_auth_token,
                                     cand.client_id_override.as_deref(),
-                                    if cand.use_auth_token {
-                                        None
-                                    } else {
-                                        Some(anon_did)
-                                    },
+                                    None,
                                 )
                                 .await
                             {
@@ -1721,7 +1719,7 @@ where
                                     return None;
                                 }
                             };
-                            match TwitchClient::build_usher_live_url(&ch, &tok, &codecs, &cand.platform) {
+                            match TwitchClient::build_usher_backup_live_url(&ch, &tok, &codecs, &cand.platform) {
                                 Ok(u) => u,
                                 Err(_) => return None,
                             }

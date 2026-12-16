@@ -49,6 +49,7 @@ struct VariantMapping {
     is_vod: bool,
     is_live_vod: bool,
     sliding_window: bool,
+    is_preview: bool,
     quality_label: String,
     #[allow(dead_code)]
     variant_meta: Option<MasterVariant>,
@@ -350,14 +351,27 @@ impl HlsProxyServer {
         )
     }
 
-    pub fn vod_url(&self, video_id: &str, seek_preview_url: Option<&str>) -> String {
-        match seek_preview_url {
-            Some(sp) if !sp.is_empty() => format!(
-                "http://127.0.0.1:{}/vod/{video_id}.m3u8?seek={}",
+    pub fn vod_url(&self, video_id: &str, seek_preview_url: Option<&str>, preview: bool) -> String {
+        let mut qs: Vec<String> = Vec::new();
+        if let Some(sp) = seek_preview_url {
+            if !sp.is_empty() {
+                qs.push(format!(
+                    "seek={}",
+                    url::form_urlencoded::byte_serialize(sp.as_bytes()).collect::<String>()
+                ));
+            }
+        }
+        if preview {
+            qs.push("preview=1".to_string());
+        }
+        if qs.is_empty() {
+            format!("http://127.0.0.1:{}/vod/{video_id}.m3u8", self.port)
+        } else {
+            format!(
+                "http://127.0.0.1:{}/vod/{video_id}.m3u8?{}",
                 self.port,
-                url::form_urlencoded::byte_serialize(sp.as_bytes()).collect::<String>()
-            ),
-            _ => format!("http://127.0.0.1:{}/vod/{video_id}.m3u8", self.port),
+                qs.join("&")
+            )
         }
     }
 
@@ -575,6 +589,7 @@ struct LiveQuery {
 struct VodQuery {
     seek: Option<String>,
     audio_only: Option<u8>,
+    preview: Option<u8>,
 }
 
 #[derive(Deserialize)]
@@ -686,7 +701,6 @@ async fn handle_live_master(
         let anon_cands = backup_policy::build_preview_anonymous_candidates(
             winner.as_ref().map(|(k, p)| (k.as_str(), *p)),
         );
-        let anon_did = xtra_twitch::anonymous_backup_device_id();
         let first_reachable: Arc<parking_lot::Mutex<Option<(String, String, u32)>>> =
             Arc::new(parking_lot::Mutex::new(fallback_single));
         let saw_404_flag = Arc::new(AtomicBool::new(false));
@@ -718,11 +732,11 @@ async fn handle_live_master(
                                     cand.use_android_client(),
                                     false,
                                     cand.client_id_override.as_deref(),
-                                    Some(anon_did),
+                                    None,
                                 )
                                 .await
                                 .ok()?;
-                            let m_url = TwitchClient::build_usher_live_url(
+                            let m_url = TwitchClient::build_usher_backup_live_url(
                                 &ch,
                                 &tok,
                                 "avc1",
@@ -875,6 +889,7 @@ async fn handle_live_master(
                 true,
                 true,
                 sliding,
+                is_preview,
             );
             let (clk_ok, clk_off) = current_twitch_clock_offset();
             let top_vod_variant = variants
@@ -1272,6 +1287,7 @@ async fn handle_live_master(
         false,
         false,
         sliding,
+        is_preview,
     );
 
     m3u8_response(rewritten)
@@ -1315,6 +1331,7 @@ async fn handle_live_dvr_master(
         &filtered,
         &variants,
         true,
+        false,
         false,
         false,
     );
@@ -1505,33 +1522,114 @@ async fn handle_swap_backup_master(
     }
 }
 
+fn is_weaver_vod_master(text: &str) -> bool {
+    text.contains("weaver_cluster") || text.contains("elastic-weaver")
+}
+
+async fn fetch_usher_vod_master_for(
+    twitch: &TwitchClient,
+    video_id: &str,
+    platform: &str,
+    include_account_token: bool,
+    supported_codecs: &str,
+) -> Result<(String, String), anyhow::Error> {
+    let tok = twitch
+        .fetch_video_playback_token_for_platform(video_id, platform, include_account_token)
+        .await?;
+    let url = TwitchClient::build_usher_vod_url_for_platform(
+        video_id,
+        &tok,
+        supported_codecs,
+        platform,
+    )?;
+    let resp = twitch.http().get(&url).send().await?;
+    if resp.status().is_success() {
+        Ok((url, resp.text().await?))
+    } else {
+        Err(anyhow!("Usher VOD returned HTTP {}", resp.status()))
+    }
+}
+
 async fn handle_vod_master(
     State(state): State<ProxyState>,
     Path(raw_id): Path<String>,
     Query(query): Query<VodQuery>,
 ) -> Response {
     let video_id = raw_id.trim_end_matches(".m3u8").trim().to_string();
+    let is_preview = query.preview.unwrap_or(0) != 0;
     let cfg = state.config.read().clone();
     let twitch = state.twitch.read().clone();
 
-    // 1. Try official Usher VOD master first
-    let official_attempt = async {
-        let tok = twitch
-            .fetch_video_playback_token(&video_id, cfg.player.include_token_for_streams)
-            .await?;
-        let url = TwitchClient::build_usher_vod_url(&video_id, &tok, &cfg.player.supported_codecs)?;
-        let resp = twitch.http().get(&url).send().await?;
-        if resp.status().is_success() {
-            Ok::<(String, String), anyhow::Error>((url, resp.text().await?))
-        } else {
-            Err(anyhow!("Usher VOD returned HTTP {}", resp.status()))
-        }
+    if !is_preview {
+        *state.vod_audio.write() = VodAudioState::default();
     }
-    .await;
+
+    // 1. Try official Usher VOD master (web/site without X-Device-Id avoids elastic-weaver 30s manifests).
+    // If Twitch still routes to `weaver_cluster` (e.g. logged-in US A/B bucket), automatically fall back to
+    // `platform=android`, which returns full CloudFront VOD manifests (`cloudfront_vod`) with complete duration!
+    let mut used_platform = "web";
+    let official_attempt = match fetch_usher_vod_master_for(
+        &twitch,
+        &video_id,
+        "web",
+        cfg.player.include_token_for_streams,
+        &cfg.player.supported_codecs,
+    )
+    .await
+    {
+        Ok((url, text)) if is_weaver_vod_master(&text) => {
+            xtra_core::diag::warn(
+                "VOD",
+                format!(
+                    "[vod:{video_id}] Manifeste elastic-weaver (30s) détecté sur web -> bascule android/cloudfront_vod"
+                ),
+            );
+            match fetch_usher_vod_master_for(
+                &twitch,
+                &video_id,
+                "android",
+                cfg.player.include_token_for_streams,
+                &cfg.player.supported_codecs,
+            )
+            .await
+            {
+                Ok((a_url, a_text)) if !is_weaver_vod_master(&a_text) => {
+                    used_platform = "android";
+                    Ok((a_url, a_text))
+                }
+                _ => {
+                    match fetch_usher_vod_master_for(
+                        &twitch,
+                        &video_id,
+                        "android",
+                        false,
+                        &cfg.player.supported_codecs,
+                    )
+                    .await
+                    {
+                        Ok((a_url, a_text)) if !is_weaver_vod_master(&a_text) => {
+                            used_platform = "android/anon";
+                            Ok((a_url, a_text))
+                        }
+                        _ => Ok((url, text)),
+                    }
+                }
+            }
+        }
+        other => other,
+    };
 
     let (master_url, raw_master) = match official_attempt {
         Ok(pair) => {
-            xtra_core::diag::info("VOD", format!("[vod:{video_id}] Usher VOD master OK"));
+            let cluster = if is_weaver_vod_master(&pair.1) {
+                "weaver"
+            } else {
+                "cloudfront_vod"
+            };
+            xtra_core::diag::info(
+                "VOD",
+                format!("[vod:{video_id}] Usher VOD master OK ({used_platform} · {cluster})"),
+            );
             pair
         }
         Err(e) if cfg.player.sub_only_vod_bypass => {
@@ -1568,15 +1666,21 @@ async fn handle_vod_master(
     } else {
         filter_master_portrait_and_variants(&master_url, &raw_master)
     };
+    let channel_key = if is_preview {
+        format!("vodprev_{video_id}")
+    } else {
+        format!("vod_{video_id}")
+    };
     let rewritten = rewrite_master_to_proxy(
         &state,
-        &format!("vod_{video_id}"),
+        &channel_key,
         &master_url,
         &filtered,
         &variants,
         true,
         false,
         false,
+        is_preview,
     );
     m3u8_response(rewritten)
 }
@@ -1587,10 +1691,14 @@ async fn handle_recovered_vod_master(
     Query(query): Query<VodQuery>,
 ) -> Response {
     let key = raw_key.trim_end_matches(".m3u8").trim().to_string();
+    let is_preview = query.preview.unwrap_or(0) != 0;
     let entry = { state.recovered_vods.read().get(&key).cloned() };
     let Some((master_url, raw_master)) = entry else {
         return cors_error(StatusCode::NOT_FOUND, "Recovered VOD session expired".into());
     };
+    if !is_preview {
+        *state.vod_audio.write() = VodAudioState::default();
+    }
     let is_audio_only = query.audio_only.unwrap_or(0) != 0;
     let (filtered, variants) = if is_audio_only {
         extract_audio_only_master(&master_url, &raw_master)
@@ -1607,6 +1715,7 @@ async fn handle_recovered_vod_master(
         true,
         false,
         false,
+        is_preview,
     );
     m3u8_response(rewritten)
 }
@@ -1675,21 +1784,31 @@ async fn handle_variant_playlist(
             // streams never parse 11,000+ segments on every refresh while keeping full 30-min live rewind!
             processed = m3u8::apply_sliding_window(&processed, 180);
         }
-        if cfg.player.dmca_vod_audio_recovery {
-            let session = {
-                let mut map = state.dmca_sessions.write();
-                if map.len() > 24 && !map.contains_key(&mapping.channel) {
-                    map.retain(|k, _| k == &mapping.channel);
-                }
-                map.entry(mapping.channel.clone())
-                    .or_insert_with(|| Arc::new(VodAudioSession::new()))
-                    .clone()
-            };
-            let (rewritten, audio_state) =
-                dmca::process_vod_playlist(&session, twitch.http(), &mapping.upstream_url, &processed)
-                    .await;
-            *state.vod_audio.write() = audio_state;
-            processed = rewritten;
+        if !mapping.is_preview {
+            if cfg.player.dmca_vod_audio_recovery {
+                let session = {
+                    let mut map = state.dmca_sessions.write();
+                    if map.len() > 24 && !map.contains_key(&mapping.channel) {
+                        map.retain(|k, _| k == &mapping.channel);
+                    }
+                    map.entry(mapping.channel.clone())
+                        .or_insert_with(|| Arc::new(VodAudioSession::new()))
+                        .clone()
+                };
+                let (rewritten, audio_state) = dmca::process_vod_playlist(
+                    &session,
+                    twitch.http(),
+                    &mapping.upstream_url,
+                    &processed,
+                )
+                .await;
+                *state.vod_audio.write() = audio_state;
+                processed = rewritten;
+            } else {
+                // Recovery disabled: still scan `-muted.` markers locally (0 network calls, 0ms)
+                // so red muted zones are shown and any stale green ranges from earlier playback are cleared.
+                *state.vod_audio.write() = dmca::scan_muted_ranges_only(&processed);
+            }
         }
         // Route CloudFront VOD/DVR segments through local streaming CORS proxy so WebView2 hls.js never gets CORS-blocked!
         processed = rewrite_segments_to_cors_proxy(&state.base_url, &processed);
@@ -2205,6 +2324,7 @@ fn rewrite_master_to_proxy(
     is_vod: bool,
     is_live_vod: bool,
     sliding_window: bool,
+    is_preview: bool,
 ) -> String {
     let mut out = String::with_capacity(master_text.len() + 512);
     let mut map = state.variants.write();
@@ -2250,6 +2370,7 @@ fn rewrite_master_to_proxy(
                     is_vod,
                     is_live_vod,
                     sliding_window,
+                    is_preview,
                     quality_label: label,
                     variant_meta: meta,
                     last_used_ms: Arc::new(AtomicU64::new(now_ms)),

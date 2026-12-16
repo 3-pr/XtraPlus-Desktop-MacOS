@@ -240,7 +240,8 @@ const state = {
     watchdogTimer: null,
   },
   followingTab: 'live',       // 'live' | 'channels'
-  lastNonWatchView: 'home',   // Restored when clicking "Mini" so we return to Stats/Following/Browse/etc.
+  lastNonWatchView: 'dashboard', // Restored when clicking Mini or Close X so we return to the previous page
+  activeVodMeta: null,        // { id, seek_previews_url, direct_url } for clean DMCA toggle reload
   docPipWindow: null,
   extPipActive: false,
   extPipOpening: false,
@@ -790,7 +791,7 @@ async function init() {
     if (!state.inTray && !state.isChannelOffline) refreshActiveChannelInteractions(false);
   }, 45_000);
   setInterval(() => { if (!state.inTray) sendActiveWatchHeartbeat(); }, 60_000);
-  setInterval(() => { if (!state.inTray && getActiveAccount()) refreshWhisperThreads(); }, 90_000);
+  setInterval(() => { if (!state.inTray && getActiveAccount()) refreshWhisperThreads(); }, 60_000);
   setInterval(() => { if (!state.inTray && getActiveAccount() && !state.isChannelOffline) refreshGlobalDrops(state.chatChannelLogin || '', false); }, 120_000);
   window.addEventListener('beforeunload', () => flushWatchStatsTick());
 
@@ -1927,7 +1928,7 @@ function attachCardHoverPreview(card, spec) {
       diagLog('PREVIEW', `[${tag}] Démarrage aperçu HLS…`);
       const url =
         spec.kind === 'vod'
-          ? await invoke('resolve_vod_url', { videoId: spec.videoId, seekPreview: spec.seekPreview || null })
+          ? await invoke('resolve_vod_url', { videoId: spec.videoId, seekPreview: spec.seekPreview || null, preview: true })
           : await invoke('resolve_preview_url', { channel: spec.login });
       if (!card.matches(':hover')) return;
 
@@ -6268,6 +6269,7 @@ async function openStream(stream, opts = {}) {
             info.low_res_preview_url = await invoke('resolve_vod_url', {
               videoId: info.video_id,
               seekPreview: info.seek_previews_url || null,
+              preview: true,
             });
           } catch (_) {}
         }
@@ -6308,7 +6310,18 @@ async function openVod(vod) {
   clearActiveRaidBanner();
   state.dvrDragging = false;
   state.statsHistory = [];
+  state.channelTab = 'ABOUT';
+  state.activeVodMeta = {
+    id: vod.id || '',
+    seek_previews_url: vod.seek_previews_url || null,
+    direct_url: vod.direct_url || null,
+  };
+  $('dvrDmcaLayer').innerHTML = '';
+  $('hudDmcaPill')?.classList.add('hidden');
   $('watchAvatarLive').classList.add('hidden');
+  $('watchChannelBar')?.querySelector('.channel-action-group')?.classList.remove('hidden');
+  $('channelLowerSection')?.classList.remove('hidden');
+  const initAvatar = vod.avatar_url || findKnownAvatar(vod.channel_login) || '';
   state.activeStream = {
     stream_id: vod.id,
     channel_id: vod.channel_id || '',
@@ -6319,7 +6332,7 @@ async function openVod(vod) {
     viewer_count: 0,
     started_at: null,
     thumbnail_url: vod.thumbnail_url || '',
-    avatar_url: vod.avatar_url || findKnownAvatar(vod.channel_login) || '',
+    avatar_url: initAvatar,
     is_live: false,
     is_recovered_vod: Boolean(vod.is_recovered_vod),
   };
@@ -6337,10 +6350,29 @@ async function openVod(vod) {
   renderWatchTags([]);
   $('watchViewers').textContent = 'VOD';
   $('watchUptime').textContent = fmtDurationSecs(vod.length_seconds);
+  $('watchAvatar').src = initAvatar;
+  $('watchAvatar').style.visibility = initAvatar ? 'visible' : 'hidden';
+  if (!initAvatar && vod.channel_login) {
+    const loginForAv = vod.channel_login;
+    invoke('fetch_user_profile', { login: loginForAv })
+      .then((p) => {
+        if (state.activeStream?.channel_login === loginForAv && p?.avatar_url) {
+          state.activeStream.avatar_url = p.avatar_url;
+          $('watchAvatar').src = p.avatar_url;
+          $('watchAvatar').style.visibility = 'visible';
+          if (state.audioOnlyMode) renderAudioOnlyOverlay();
+        }
+      })
+      .catch(() => {});
+  }
   $('btnGoLive').classList.remove('hidden');
   syncPipOverlaysForActiveStream();
   showVideoLoader(t('loading_vod'), state.activeStream);
   navigate('watch');
+  if (vod.channel_login) {
+    refreshActiveFollowState();
+    loadChannelLowerTab(false);
+  }
 
   if (vod.seek_previews_url) {
     invoke('fetch_storyboard', { seekPreviewsUrl: vod.seek_previews_url })
@@ -8510,9 +8542,12 @@ function stopMainPlayer() {
   renderSidebarSimilar();
   state.liveDvrInfo = null;
   state.activeStoryboard = null;
+  state.activeVodMeta = null;
   destroyDvrPreviewPlayer();
+  $('dvrDmcaLayer').innerHTML = '';
+  $('hudDmcaPill')?.classList.add('hidden');
   $('miniPlayerDock').classList.add('hidden');
-  if (state.view === 'watch') navigate('home');
+  if (state.view === 'watch') navigate(state.lastNonWatchView || 'dashboard');
   else renderMainNav();
 }
 
@@ -9471,9 +9506,16 @@ async function openClip(clip) {
     state.activeStoryboard = null;
     destroyDvrPreviewPlayer();
     state.pendingSeekSecs = null;
+    state.activeVodMeta = null;
+    state.channelTab = 'ABOUT';
+    $('dvrDmcaLayer').innerHTML = '';
+    $('hudDmcaPill')?.classList.add('hidden');
     $('watchAvatarLive').classList.add('hidden');
+    $('watchChannelBar')?.querySelector('.channel-action-group')?.classList.remove('hidden');
+    $('channelLowerSection')?.classList.remove('hidden');
     $('btnGoLive').classList.remove('hidden');
     syncPipOverlaysForActiveStream();
+    const clipAvatar = clip.broadcaster_avatar || findKnownAvatar(clip.broadcaster_login) || '';
     state.activeStream = {
       stream_id: clip.slug,
       channel_id: '',
@@ -9483,7 +9525,7 @@ async function openClip(clip) {
       game_name: clip.game_name || 'Clip',
       viewer_count: clip.view_count || 0,
       started_at: null,
-      avatar_url: state.activeStream?.avatar_url || '',
+      avatar_url: clipAvatar,
       is_live: false,
     };
     $('watchStreamerName').textContent = clip.broadcaster_name || clip.broadcaster_login;
@@ -9493,7 +9535,26 @@ async function openClip(clip) {
     renderWatchTags([]);
     $('watchViewers').textContent = t('views_count', { n: fmtCompact(clip.view_count) });
     $('watchUptime').textContent = `${clip.duration_seconds}s`;
+    $('watchAvatar').src = clipAvatar;
+    $('watchAvatar').style.visibility = clipAvatar ? 'visible' : 'hidden';
+    if (!clipAvatar && clip.broadcaster_login) {
+      const loginForAv = clip.broadcaster_login;
+      invoke('fetch_user_profile', { login: loginForAv })
+        .then((p) => {
+          if (state.activeStream?.channel_login === loginForAv && p?.avatar_url) {
+            state.activeStream.avatar_url = p.avatar_url;
+            $('watchAvatar').src = p.avatar_url;
+            $('watchAvatar').style.visibility = 'visible';
+            if (state.audioOnlyMode) renderAudioOnlyOverlay();
+          }
+        })
+        .catch(() => {});
+    }
     navigate('watch');
+    if (clip.broadcaster_login) {
+      refreshActiveFollowState();
+      loadChannelLowerTab(false);
+    }
 
     if (state.hls) {
       state.hls.destroy();
@@ -9880,6 +9941,9 @@ function findKnownAvatar(login) {
   if (state.avatarCache[low]) return state.avatarCache[low];
   if (state.activeStream?.channel_login?.toLowerCase() === low && state.activeStream.avatar_url) {
     return state.activeStream.avatar_url;
+  }
+  if (state.channelProfile?.login?.toLowerCase() === low && state.channelProfile.avatar_url) {
+    return state.channelProfile.avatar_url;
   }
   const hit =
     state.followedLive.find((s) => s.channel_login.toLowerCase() === low) ||
@@ -15080,18 +15144,118 @@ function renderDropsPopoverInto(pop) {
 }
 
 // ==================== TOP-RIGHT WHISPERS PANEL ====================
+function getWhisperSeenStorageKey(acc) {
+  const id = acc?.user_id || acc?.login || 'anon';
+  return `xtraplus_whispers_seen_v1:${id}`;
+}
+
+function loadWhisperSeenMap(acc) {
+  try {
+    const raw = localStorage.getItem(getWhisperSeenStorageKey(acc));
+    if (!raw) return { initialized: false, seen: {} };
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object') return { initialized: true, seen: parsed };
+  } catch (_) {}
+  return { initialized: false, seen: {} };
+}
+
+function saveWhisperSeenMap(acc, seen) {
+  try {
+    localStorage.setItem(getWhisperSeenStorageKey(acc), JSON.stringify(seen || {}));
+  } catch (_) {}
+}
+
+function whisperThreadMarker(tr) {
+  if (!tr) return '';
+  if (tr.last_message_id) return String(tr.last_message_id);
+  if (tr.last_updated_at) return `${tr.last_updated_at}|${tr.last_message || ''}`;
+  return '';
+}
+
+function markWhisperThreadRead(tr, overrideMarker = '') {
+  const acc = getActiveAccount();
+  if (!acc || !tr?.id) return;
+  const marker = overrideMarker || whisperThreadMarker(tr);
+  if (marker) {
+    const { seen } = loadWhisperSeenMap(acc);
+    if (seen[tr.id] !== marker) {
+      seen[tr.id] = marker;
+      saveWhisperSeenMap(acc, seen);
+    }
+  }
+  tr.unread_count = 0;
+  for (const existing of state.whisperThreads || []) {
+    if (existing.id === tr.id) existing.unread_count = 0;
+  }
+  updateTopWhispersBadge();
+}
+
 async function refreshWhisperThreads() {
-  if (!getActiveAccount()) {
+  const acc = getActiveAccount();
+  if (!acc) {
     state.whisperThreads = [];
     updateTopWhispersBadge();
     return;
   }
   try {
-    const threads = await invoke('fetch_whisper_threads');
-    state.whisperThreads = threads || [];
+    const threads = (await invoke('fetch_whisper_threads')) || [];
+    const { initialized, seen } = loadWhisperSeenMap(acc);
+    let seenDirty = !initialized;
+    const popOpen = !$('whispersPopover')?.classList.contains('hidden');
+    const openThreadId = popOpen && state.activeWhisperThread?.id ? state.activeWhisperThread.id : '';
+    let activeThreadHasNewMsg = false;
+
+    for (const tr of threads) {
+      const marker = whisperThreadMarker(tr);
+      const gqlUnread = Number(tr.unread_count) || 0;
+      if (!initialized) {
+        // First run baseline: mark existing threads as seen unless Twitch explicitly reports them unread
+        if (marker && (gqlUnread === 0 || tr.last_message_from_me)) {
+          seen[tr.id] = marker;
+        }
+      }
+
+      if (openThreadId && tr.id === openThreadId) {
+        if (marker && seen[tr.id] !== marker) {
+          seen[tr.id] = marker;
+          seenDirty = true;
+          if (!tr.last_message_from_me) activeThreadHasNewMsg = true;
+        }
+        tr.unread_count = 0;
+      } else if (tr.last_message_from_me) {
+        if (marker && seen[tr.id] !== marker) {
+          seen[tr.id] = marker;
+          seenDirty = true;
+        }
+        tr.unread_count = 0;
+      } else if (marker && seen[tr.id] === marker) {
+        // Already opened and read locally in this app
+        tr.unread_count = 0;
+      } else if (gqlUnread > 0) {
+        tr.unread_count = gqlUnread;
+      } else if (initialized && marker && seen[tr.id] !== marker) {
+        tr.unread_count = 1;
+      } else {
+        tr.unread_count = 0;
+      }
+    }
+
+    if (seenDirty) saveWhisperSeenMap(acc, seen);
+    state.whisperThreads = threads;
     updateTopWhispersBadge();
-    if (!$('whispersPopover')?.classList.contains('hidden') && !state.activeWhisperThread) {
-      renderWhispersPopover();
+
+    if (popOpen) {
+      if (!state.activeWhisperThread) {
+        renderWhispersPopover();
+      } else if (activeThreadHasNewMsg && state.activeWhisperThread.id) {
+        try {
+          const msgs = await invoke('fetch_whisper_messages', { threadId: state.activeWhisperThread.id });
+          if (state.activeWhisperThread?.id === openThreadId) {
+            state.whisperMessages = msgs || [];
+            renderWhispersPopover();
+          }
+        } catch (_) {}
+      }
     }
   } catch (_) {}
 }
@@ -15130,6 +15294,7 @@ async function openWhisperWithUser(peer) {
         peer_name: peer.peer_name || peer.peer_login || '',
         peer_avatar: peer.peer_avatar || '',
       };
+  markWhisperThreadRead(state.activeWhisperThread);
   state.whisperMessages = [];
   pop.classList.remove('hidden');
   renderWhispersPopover();
@@ -15138,6 +15303,8 @@ async function openWhisperWithUser(peer) {
     try {
       const msgs = await invoke('fetch_whisper_messages', { threadId: state.activeWhisperThread.id });
       state.whisperMessages = msgs || [];
+      const lastMsg = state.whisperMessages[state.whisperMessages.length - 1];
+      markWhisperThreadRead(state.activeWhisperThread, lastMsg?.id || '');
       renderWhispersPopover();
     } catch (_) {}
   }
@@ -15259,7 +15426,7 @@ function renderWhispersPopover() {
         threads.length
           ? threads
               .map(
-                (tr, idx) => `<div class="whisper-thread-row" data-widx="${idx}">
+                (tr, idx) => `<div class="whisper-thread-row ${tr.unread_count > 0 ? 'unread' : ''}" data-widx="${idx}">
                   ${tr.peer_avatar ? `<img class="whisper-avatar" src="${escapeHtml(tr.peer_avatar)}" loading="lazy" alt="" />` : `<div class="whisper-avatar" style="display:flex;align-items:center;justify-content:center;font-weight:700;color:#fff">${escapeHtml((tr.peer_name || '?').slice(0, 1).toUpperCase())}</div>`}
                   <div class="whisper-thread-meta">
                     <div class="whisper-peer-name">
@@ -20191,6 +20358,30 @@ function renderSettingsPane() {
           stopSwapBackupPlayer(false);
           const url = await invoke('resolve_live_url', { channel: state.activeStream.channel_login, sliding: false });
           startHlsPlayback(url, false);
+        }
+        if (k === 'dmca_vod_audio_recovery' && state.activeStream && (state.isVod || state.isInLiveDvrPlayback || state.liveVodActive)) {
+          const curPos = Number($('mainVideo')?.currentTime || 0);
+          if (Number.isFinite(curPos) && curPos > 1) {
+            state.pendingSeekSecs = curPos;
+          }
+          $('dvrDmcaLayer').innerHTML = '';
+          $('hudDmcaPill')?.classList.add('hidden');
+          let reloadUrl = state.activeHlsUrl || '';
+          if (state.isVod && !state.isInLiveDvrPlayback && !state.liveVodActive) {
+            if (state.activeVodMeta?.direct_url) {
+              reloadUrl = state.activeVodMeta.direct_url;
+            } else if (state.activeStream.stream_id) {
+              try {
+                reloadUrl = await invoke('resolve_vod_url', {
+                  videoId: state.activeStream.stream_id,
+                  seekPreview: state.activeVodMeta?.seek_previews_url || null,
+                });
+              } catch (_) {}
+            }
+          }
+          if (reloadUrl) {
+            startHlsPlayback(reloadUrl, true);
+          }
         }
       };
     });
@@ -26351,7 +26542,7 @@ function bindEvents() {
   };
   $('btnWatchMini').onclick = () => {
     if (isAppFullscreen()) exitAppFullscreen();
-    navigate(state.lastNonWatchView || 'home');
+    navigate(state.lastNonWatchView || 'dashboard');
   };
   $('btnStopStream').onclick = () => stopMainPlayer();
   $('btnMiniExpand').onclick = (e) => { e?.stopPropagation(); navigate('watch'); };

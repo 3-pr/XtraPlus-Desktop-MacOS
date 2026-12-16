@@ -1361,7 +1361,11 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
         "resolve_vod_url" => {
             let video_id = req_str(&args, "video_id")?;
             let seek_preview = opt_str(&args, "seek_preview");
-            to_val(state.proxy.vod_url(&video_id, seek_preview.as_deref()))
+            let preview = args
+                .get("preview")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            to_val(state.proxy.vod_url(&video_id, seek_preview.as_deref(), preview))
         }
 
         "fetch_recoverable_vods" => {

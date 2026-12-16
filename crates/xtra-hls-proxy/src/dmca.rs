@@ -3,7 +3,9 @@ use parking_lot::RwLock;
 use regex::Regex;
 use reqwest::Client;
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::Semaphore;
 use xtra_core::VodAudioState;
 
 use crate::m3u8::resolve_url;
@@ -54,9 +56,45 @@ impl MutedSeg {
     }
 }
 
+/// Scans `-muted.` segments in a VOD playlist without performing any network requests
+/// so the seekbar always displays red muted zones even when DMCA audio recovery is disabled.
+pub fn scan_muted_ranges_only(playlist_text: &str) -> VodAudioState {
+    let mut muted_raw = Vec::new();
+    let mut cursor_ms = 0u64;
+    let mut last_dur_ms = 10_000u64;
+
+    for line in playlist_text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("#EXTINF:") {
+            let secs: f64 = rest
+                .split(',')
+                .next()
+                .unwrap_or("10.0")
+                .trim()
+                .parse()
+                .unwrap_or(10.0);
+            last_dur_ms = (secs * 1000.0).round() as u64;
+        } else if !trimmed.is_empty() && !trimmed.starts_with('#') {
+            let start_ms = cursor_ms;
+            let end_ms = cursor_ms + last_dur_ms;
+            cursor_ms = end_ms;
+
+            if MUTED_SEG_RE.is_match(trimmed) {
+                muted_raw.push((start_ms, end_ms));
+            }
+        }
+    }
+
+    VodAudioState {
+        recovered_ranges: Vec::new(),
+        muted_ranges: merge_ranges(muted_raw),
+        recovered_duration_ms: 0,
+    }
+}
+
 /// Port of XtraPlus `TvVodAudioRecovery`:
-/// Probes `N-unmuted.<ext>` then plain `N.<ext>` on CloudFront (representative probing per muted range)
-/// and returns the rewritten playlist + green/red seekbar ranges.
+/// Probes `N-unmuted.<ext>` and plain `N.<ext>` in parallel on CloudFront
+/// (up to 8 muted ranges concurrently) and returns the rewritten playlist + green/red seekbar ranges.
 pub async fn process_vod_playlist(
     session: &VodAudioSession,
     http: &Client,
@@ -111,13 +149,17 @@ pub async fn process_vod_playlist(
         }
     }
 
-    for range_indices in &ranges {
-        let first_key = muted_segs[range_indices[0]].key();
-        let cached = session.cache.read().get(&first_key).copied();
-        let mode = match cached {
-            Some(m) => m,
-            None => {
-                // Probe start / mid / end representatives in parallel
+    // Probe all uncached ranges concurrently (max 8 in-flight, matching Android TvVodAudioRecovery)
+    let mut to_probe: Vec<(usize, Vec<(String, String)>)> = Vec::new();
+    let mut range_modes: Vec<Option<RecoveryMode>> = Vec::with_capacity(ranges.len());
+    {
+        let cache_r = session.cache.read();
+        for (r_idx, range_indices) in ranges.iter().enumerate() {
+            let first_key = muted_segs[range_indices[0]].key();
+            if let Some(m) = cache_r.get(&first_key).copied() {
+                range_modes.push(Some(m));
+            } else {
+                range_modes.push(None);
                 let rep_indices: Vec<usize> = if range_indices.len() <= 2 {
                     range_indices.clone()
                 } else {
@@ -127,12 +169,32 @@ pub async fn process_vod_playlist(
                         *range_indices.last().unwrap(),
                     ]
                 };
-                let mut futs = Vec::new();
-                for &ri in &rep_indices {
-                    let seg = &muted_segs[ri];
-                    let u_unmuted = resolve_url(playlist_url, &seg.url_for(RecoveryMode::Unmuted));
-                    let u_plain = resolve_url(playlist_url, &seg.url_for(RecoveryMode::Plain));
-                    let c = http.clone();
+                let urls: Vec<(String, String)> = rep_indices
+                    .into_iter()
+                    .map(|ri| {
+                        let seg = &muted_segs[ri];
+                        (
+                            resolve_url(playlist_url, &seg.url_for(RecoveryMode::Unmuted)),
+                            resolve_url(playlist_url, &seg.url_for(RecoveryMode::Plain)),
+                        )
+                    })
+                    .collect();
+                to_probe.push((r_idx, urls));
+            }
+        }
+    }
+
+    if !to_probe.is_empty() {
+        let sem = Arc::new(Semaphore::new(8));
+        let mut range_futs = Vec::with_capacity(to_probe.len());
+        for (r_idx, urls) in to_probe {
+            let sem_c = sem.clone();
+            let http_c = http.clone();
+            range_futs.push(async move {
+                let _permit = sem_c.acquire_owned().await;
+                let mut futs = Vec::with_capacity(urls.len());
+                for (u_unmuted, u_plain) in urls {
+                    let c = http_c.clone();
                     futs.push(async move { probe_segment(&c, &u_unmuted, &u_plain).await });
                 }
                 let modes = futures_util::future::join_all(futs).await;
@@ -142,15 +204,21 @@ pub async fn process_vod_playlist(
                     .or_else(|| modes.iter().find(|&&m| m == RecoveryMode::Plain))
                     .copied()
                     .unwrap_or(RecoveryMode::Muted);
-
-                let mut w = session.cache.write();
-                for &ri in range_indices {
-                    w.insert(muted_segs[ri].key(), decided);
-                }
-                decided
+                (r_idx, decided)
+            });
+        }
+        let results = futures_util::future::join_all(range_futs).await;
+        let mut w = session.cache.write();
+        for (r_idx, decided) in results {
+            range_modes[r_idx] = Some(decided);
+            for &ri in &ranges[r_idx] {
+                w.insert(muted_segs[ri].key(), decided);
             }
-        };
+        }
+    }
 
+    for (r_idx, range_indices) in ranges.iter().enumerate() {
+        let mode = range_modes[r_idx].unwrap_or(RecoveryMode::Muted);
         if mode != RecoveryMode::Muted {
             for &ri in range_indices {
                 let seg = &muted_segs[ri];
@@ -187,10 +255,11 @@ pub async fn process_vod_playlist(
 }
 
 async fn probe_segment(http: &Client, unmuted_url: &str, plain_url: &str) -> RecoveryMode {
-    if head_ok(http, unmuted_url).await {
+    let (unmuted_ok, plain_ok) = tokio::join!(head_ok(http, unmuted_url), head_ok(http, plain_url));
+    if unmuted_ok {
         return RecoveryMode::Unmuted;
     }
-    if head_ok(http, plain_url).await {
+    if plain_ok {
         return RecoveryMode::Plain;
     }
     RecoveryMode::Muted

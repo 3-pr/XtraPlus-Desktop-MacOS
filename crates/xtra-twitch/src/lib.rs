@@ -315,17 +315,27 @@ impl TwitchClient {
         use_android: bool,
         auth_token: Option<&str>,
     ) -> Result<Value> {
+        self.gql_post_with_opts(body, use_android, auth_token, true)
+            .await
+    }
+
+    async fn gql_post_with_opts(
+        &self,
+        body: &Value,
+        use_android: bool,
+        auth_token: Option<&str>,
+        include_device_id: bool,
+    ) -> Result<Value> {
         let client_id = if use_android {
             &self.android_client_id
         } else {
             &self.web_client_id
         };
-        let mut req = self
-            .http
-            .post(GQL_URL)
-            .header("Client-ID", client_id)
-            .header("X-Device-Id", Uuid::new_v4().simple().to_string())
-            .json(body);
+        let mut req = self.http.post(GQL_URL).header("Client-ID", client_id);
+        if include_device_id {
+            req = req.header("X-Device-Id", Uuid::new_v4().simple().to_string());
+        }
+        req = req.json(body);
 
         if let Some(tok) = auth_token {
             if !tok.is_empty() {
@@ -2053,11 +2063,30 @@ impl TwitchClient {
         supported_codecs: &str,
         platform: &str,
     ) -> Result<String> {
-        Self::build_usher_live_url_with_latency(
+        Self::build_usher_live_url_with_session(
             channel_login,
             token,
             supported_codecs,
             platform,
+            true,
+            false,
+        )
+    }
+
+    /// Usher v2 URL builder for Swap backups & hover previews: appends a fresh isolated
+    /// `play_session_id` so Twitch never ties the backup stream to the ad-targeted main session.
+    pub fn build_usher_backup_live_url(
+        channel_login: &str,
+        token: &PlaybackToken,
+        supported_codecs: &str,
+        platform: &str,
+    ) -> Result<String> {
+        Self::build_usher_live_url_with_session(
+            channel_login,
+            token,
+            supported_codecs,
+            platform,
+            true,
             true,
         )
     }
@@ -2069,11 +2098,34 @@ impl TwitchClient {
         platform: &str,
         fast_bread: bool,
     ) -> Result<String> {
+        Self::build_usher_live_url_with_session(
+            channel_login,
+            token,
+            supported_codecs,
+            platform,
+            fast_bread,
+            false,
+        )
+    }
+
+    pub fn build_usher_live_url_with_session(
+        channel_login: &str,
+        token: &PlaybackToken,
+        supported_codecs: &str,
+        platform: &str,
+        fast_bread: bool,
+        fresh_play_session: bool,
+    ) -> Result<String> {
         let mut url = Url::parse(&format!(
             "https://usher.ttvnw.net/api/v2/channel/hls/{}.m3u8",
             channel_login.to_lowercase()
         ))?;
         let p: u32 = rand::thread_rng().gen_range(100_000..9_999_999);
+        let session_id = if fresh_play_session {
+            Some(Uuid::new_v4().simple().to_string())
+        } else {
+            None
+        };
         {
             let mut q = url.query_pairs_mut();
             q.append_pair("allow_source", "true");
@@ -2082,6 +2134,9 @@ impl TwitchClient {
             q.append_pair("include_unavailable", "true");
             q.append_pair("multigroup_video", "false");
             q.append_pair("p", &p.to_string());
+            if let Some(ref sid) = session_id {
+                q.append_pair("play_session_id", sid);
+            }
             q.append_pair("platform", platform);
             q.append_pair("playlist_include_framerate", "true");
             q.append_pair("sig", &token.signature);
@@ -2098,6 +2153,16 @@ impl TwitchClient {
         video_id: &str,
         include_account_token: bool,
     ) -> Result<PlaybackToken> {
+        self.fetch_video_playback_token_for_platform(video_id, "web", include_account_token)
+            .await
+    }
+
+    pub async fn fetch_video_playback_token_for_platform(
+        &self,
+        video_id: &str,
+        platform: &str,
+        include_account_token: bool,
+    ) -> Result<PlaybackToken> {
         let query = r#"
             query VideoPlaybackAccessToken($id: ID!, $platform: String!, $playerType: String!) {
                 videoPlaybackAccessToken(id: $id, params: { platform: $platform, playerType: $playerType }) {
@@ -2106,16 +2171,38 @@ impl TwitchClient {
                 }
             }
         "#;
+        let clean_platform = if platform.trim().is_empty() {
+            "web"
+        } else {
+            platform.trim()
+        };
         let body = json!({
             "query": query,
-            "variables": { "id": video_id, "platform": "web", "playerType": "site" }
+            "variables": { "id": video_id, "platform": clean_platform, "playerType": "site" }
         });
-        let tok = if include_account_token {
-            self.web_token.as_deref().or(self.code_token.as_deref())
+        let (use_android, tok) = if !include_account_token {
+            (false, None)
+        } else if clean_platform.eq_ignore_ascii_case("android") {
+            if let Some(ct) = self.code_token.as_deref().filter(|s| !s.is_empty()) {
+                (true, Some(ct))
+            } else {
+                (false, self.web_token.as_deref().filter(|s| !s.is_empty()))
+            }
         } else {
-            None
+            (
+                false,
+                self.web_token
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| self.code_token.as_deref().filter(|s| !s.is_empty())),
+            )
         };
-        let data = self.gql_post(&body, false, tok).await?;
+        // IMPORTANT: Omit random `X-Device-Id` on VOD playback tokens — Twitch Usher hashes
+        // `device_id` on `platform=web` to A/B-route requests to `elastic-weaver` (`weaver_cluster`),
+        // which serves progressive 30s IVS event manifests instead of complete CloudFront VOD playlists!
+        let data = self
+            .gql_post_with_opts(&body, use_android, tok, false)
+            .await?;
         let access = &data["data"]["videoPlaybackAccessToken"];
         let signature = access["signature"]
             .as_str()
@@ -2149,16 +2236,32 @@ impl TwitchClient {
         token: &PlaybackToken,
         supported_codecs: &str,
     ) -> Result<String> {
+        Self::build_usher_vod_url_for_platform(video_id, token, supported_codecs, "web")
+    }
+
+    pub fn build_usher_vod_url_for_platform(
+        video_id: &str,
+        token: &PlaybackToken,
+        supported_codecs: &str,
+        platform: &str,
+    ) -> Result<String> {
         let mut url = Url::parse(&format!("https://usher.ttvnw.net/vod/v2/{video_id}.m3u8"))?;
         let p: u32 = rand::thread_rng().gen_range(100_000..9_999_999);
+        let clean_platform = if platform.trim().is_empty() {
+            "web"
+        } else {
+            platform.trim()
+        };
         {
             let mut q = url.query_pairs_mut();
             q.append_pair("allow_source", "true");
             q.append_pair("allow_audio_only", "true");
             q.append_pair("include_unavailable", "true");
             q.append_pair("p", &p.to_string());
-            q.append_pair("platform", "web");
-            q.append_pair("player_backend", "mediaplayer");
+            q.append_pair("platform", clean_platform);
+            if !clean_platform.eq_ignore_ascii_case("android") {
+                q.append_pair("player_backend", "mediaplayer");
+            }
             q.append_pair("sig", &token.signature);
             let codecs = if supported_codecs.is_empty() {
                 "h264"
@@ -4446,15 +4549,38 @@ impl TwitchClient {
             return Err(anyhow!("Sign in required for Whispers"));
         }
 
-        let body = json!({
+        static WHISPER_UNREAD_FIELD_UNSUPPORTED: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+
+        let body_ext = json!({
+            "query": "query { currentUser { id whisperThreads(first: 25) { edges { node { id isMuted unreadCount lastReadMessage { id } lastMessage { id content { content } sentAt from { id login displayName } } participants { id login displayName profileImageURL(width: 70) } } } } } }"
+        });
+        let body_base = json!({
             "query": "query { currentUser { id whisperThreads(first: 25) { edges { node { id isMuted lastMessage { id content { content } sentAt from { id login displayName } } participants { id login displayName profileImageURL(width: 70) } } } } } }"
         });
 
         let mut last_err = String::new();
         for (tok, use_android) in attempts {
-            let Ok(data) = self.gql_post(&body, use_android, Some(tok)).await else {
-                continue;
+            let try_ext = !WHISPER_UNREAD_FIELD_UNSUPPORTED
+                .load(std::sync::atomic::Ordering::Relaxed);
+            let mut data = match self
+                .gql_post(if try_ext { &body_ext } else { &body_base }, use_android, Some(tok))
+                .await
+            {
+                Ok(d) => d,
+                Err(_) => continue,
             };
+            if try_ext && data["errors"][0]["message"].as_str().is_some() {
+                let err_msg = data["errors"][0]["message"].as_str().unwrap_or("");
+                if err_msg.contains("Cannot query field") {
+                    WHISPER_UNREAD_FIELD_UNSUPPORTED
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                    match self.gql_post(&body_base, use_android, Some(tok)).await {
+                        Ok(d2) => data = d2,
+                        Err(_) => continue,
+                    }
+                }
+            }
             if let Some(err) = data["errors"][0]["message"].as_str() {
                 last_err = err.to_string();
                 xtra_core::diag::warn(
@@ -4486,17 +4612,39 @@ impl TwitchClient {
                         .and_then(|p| p["profileImageURL"].as_str())
                         .unwrap_or("")
                         .to_string();
+                    let last_msg_id = n["lastMessage"]["id"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_string();
+                    let last_from_id = n["lastMessage"]["from"]["id"]
+                        .as_str()
+                        .unwrap_or("");
+                    let last_message_from_me = !my_id.is_empty() && last_from_id == my_id;
+                    let gql_unread = n["unreadCount"].as_u64().unwrap_or(0) as u32;
+                    let unread_by_read_id = match n["lastReadMessage"]["id"].as_str() {
+                        Some(read_id)
+                            if !last_msg_id.is_empty()
+                                && !last_message_from_me
+                                && read_id != last_msg_id =>
+                        {
+                            1
+                        }
+                        _ => 0,
+                    };
+                    let unread_count = gql_unread.max(unread_by_read_id);
                     out.push(WhisperThreadInfo {
                         id: id.to_string(),
                         peer_id,
                         peer_login,
                         peer_name,
                         peer_avatar,
-                        unread_count: 0,
+                        unread_count,
                         last_message: n["lastMessage"]["content"]["content"]
                             .as_str()
                             .unwrap_or("")
                             .to_string(),
+                        last_message_id: last_msg_id,
+                        last_message_from_me,
                         last_updated_at: n["lastMessage"]["sentAt"]
                             .as_str()
                             .unwrap_or("")
@@ -5789,6 +5937,10 @@ pub struct WhisperThreadInfo {
     pub peer_avatar: String,
     pub unread_count: u32,
     pub last_message: String,
+    #[serde(default)]
+    pub last_message_id: String,
+    #[serde(default)]
+    pub last_message_from_me: bool,
     pub last_updated_at: String,
 }
 

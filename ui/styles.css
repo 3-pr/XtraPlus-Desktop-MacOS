@@ -9354,6 +9354,9 @@ html[data-theme="light"] .tg-hm-cell { background: rgba(0, 0, 0, 0.05); }
   transition: background 0.12s;
 }
 .whisper-thread-row:hover { background: #2c2c34; }
+.whisper-thread-row.unread { background: rgba(145, 71, 255, 0.14); box-shadow: inset 3px 0 0 var(--accent); }
+.whisper-thread-row.unread:hover { background: rgba(145, 71, 255, 0.22); }
+.whisper-thread-row.unread .whisper-preview { color: #efeff1; font-weight: 600; }
 .whisper-avatar { width: 34px; height: 34px; border-radius: 99px; object-fit: cover; background: #141418; flex-shrink: 0; }
 .whisper-thread-meta { flex: 1; min-width: 0; }
 .whisper-peer-name { font-size: 12.5px; font-weight: 700; color: #fff; display: flex; align-items: center; justify-content: space-between; gap: 6px; }

@@ -231,6 +231,11 @@ pub fn format_direct_source_name(platform: &str, player_type: &str) -> String {
     {
         return "android pbp".to_string();
     }
+    if platform.eq_ignore_ascii_case("android")
+        && player_type.eq_ignore_ascii_case("mobile_feed")
+    {
+        return "mobile feed".to_string();
+    }
     let tail = player_type.rsplit('/').next().unwrap_or(player_type).trim();
     if tail.is_empty() {
         "backup".to_string()
@@ -260,10 +265,10 @@ pub fn display_proxy_host(host: &str) -> String {
     }
 }
 
-/// Default Classic Swap direct candidates (exact Android 1.4.23 `CLASSIC_SWAP_DEFAULT_DIRECT_CANDIDATES`, 16 items):
+/// Default Classic Swap direct candidates (Android 1.4.23 + Dec 2026 `android/mobile_feed`, 17 items):
 /// Full Source-quality profiles first (`ps4/site`, `android/site`, `web/frontpage`, `web/site`,
-/// `ios/site`, `ps5/site`), followed by `android/autoplay` (mobile then TV), `android/picture-by-picture`,
-/// and the remaining 7 web fallback player types.
+/// `ios/site`, `ps5/site`, `android/mobile_feed`), followed by `android/autoplay` (mobile then TV),
+/// `android/picture-by-picture`, and the remaining 7 web fallback player types.
 pub fn classic_swap_default_direct_candidates() -> Vec<BackupCandidate> {
     vec![
         BackupCandidate::direct("ps4", "site"),
@@ -272,6 +277,7 @@ pub fn classic_swap_default_direct_candidates() -> Vec<BackupCandidate> {
         BackupCandidate::direct("web", "site"),
         BackupCandidate::direct("ios", "site"),
         BackupCandidate::direct("ps5", "site"),
+        BackupCandidate::direct_with_cid("android", "mobile_feed", xtra_twitch::ANDROID_CLIENT_ID),
         BackupCandidate::direct_with_cid("android", "autoplay", xtra_twitch::ANDROID_CLIENT_ID),
         BackupCandidate::direct_with_cid("android", "autoplay", xtra_twitch::DEVICE_AUTH_CLIENT_ID),
         BackupCandidate::direct_with_cid(
@@ -290,7 +296,7 @@ pub fn classic_swap_default_direct_candidates() -> Vec<BackupCandidate> {
 }
 
 /// Core direct profiles that alternate **signed-in -> anonymous** in place when signed in
-/// (exact Android 1.4.23 `CLASSIC_SWAP_SIGNED_IN_PAIRED_KEYS` parity, 7 profiles).
+/// (Android 1.4.23 core + `android/mobile_feed`, 8 profiles).
 pub fn classic_swap_signed_in_paired_keys() -> HashSet<String> {
     [
         BackupCandidate::direct("ps4", "site").key(),
@@ -299,6 +305,8 @@ pub fn classic_swap_signed_in_paired_keys() -> HashSet<String> {
         BackupCandidate::direct("web", "site").key(),
         BackupCandidate::direct("ios", "site").key(),
         BackupCandidate::direct("ps5", "site").key(),
+        BackupCandidate::direct_with_cid("android", "mobile_feed", xtra_twitch::ANDROID_CLIENT_ID)
+            .key(),
         BackupCandidate::direct_with_cid("android", "autoplay", xtra_twitch::ANDROID_CLIENT_ID)
             .key(),
     ]
@@ -916,23 +924,24 @@ mod tests {
             Some("Europe/Paris"),
         );
 
-        // Logged-out order: 6 source-quality direct players first, all 16 directs strictly before proxies
+        // Logged-out order: 7 source-quality direct players first, all 17 directs strictly before proxies
         let logged_out = build_classic_swap_candidates(&[], &last_resort, None, false);
         assert!(logged_out.iter().all(|c| !c.use_auth_token));
-        assert!(logged_out.iter().take(6).all(|c| !c.is_proxy));
+        assert!(logged_out.iter().take(7).all(|c| !c.is_proxy));
         assert_eq!(format!("{}/{}", logged_out[0].platform, logged_out[0].player_type), "ps4/site");
         assert_eq!(format!("{}/{}", logged_out[1].platform, logged_out[1].player_type), "android/site");
         assert_eq!(format!("{}/{}", logged_out[2].platform, logged_out[2].player_type), "web/frontpage");
         assert_eq!(format!("{}/{}", logged_out[3].platform, logged_out[3].player_type), "web/site");
         assert_eq!(format!("{}/{}", logged_out[4].platform, logged_out[4].player_type), "ios/site");
         assert_eq!(format!("{}/{}", logged_out[5].platform, logged_out[5].player_type), "ps5/site");
-        assert_eq!(format!("{}/{}", logged_out[6].platform, logged_out[6].player_type), "android/autoplay");
+        assert_eq!(format!("{}/{}", logged_out[6].platform, logged_out[6].player_type), "android/mobile_feed");
+        assert_eq!(format!("{}/{}", logged_out[7].platform, logged_out[7].player_type), "android/autoplay");
         assert!(logged_out.iter().any(|c| c.platform == "android" && c.player_type == "picture-by-picture"));
         let first_proxy_idx = logged_out.iter().position(|c| c.is_proxy).unwrap();
         assert_eq!(first_proxy_idx, classic_swap_default_direct_candidates().len());
         assert!(logged_out[first_proxy_idx..].iter().all(|c| c.is_proxy && !c.is_user_configured_proxy));
 
-        // Signed-in order: top 7 core profiles alternate auth -> anon in place, proxies strictly last
+        // Signed-in order: top 8 core profiles alternate auth -> anon in place, proxies strictly last
         let signed_in = build_classic_swap_candidates(&[], &last_resort, None, true);
         let expected_pairs = [
             "ps4/site",
@@ -941,6 +950,7 @@ mod tests {
             "web/site",
             "ios/site",
             "ps5/site",
+            "android/mobile_feed",
             "android/autoplay",
         ];
         for (i, expected) in expected_pairs.iter().enumerate() {
@@ -970,6 +980,14 @@ mod tests {
         let android_site = BackupCandidate::direct_with_cid("android", "site", xtra_twitch::ANDROID_CLIENT_ID);
         assert_eq!(android_site.badge_label(Some("1080p")), "android · 1080p");
         assert_eq!(android_site.probing_badge_label(), "android…");
+
+        let android_mf = BackupCandidate::direct_with_cid(
+            "android",
+            "mobile_feed",
+            xtra_twitch::ANDROID_CLIENT_ID,
+        );
+        assert_eq!(android_mf.badge_label(Some("1080p")), "mobile feed · 1080p");
+        assert_eq!(android_mf.probing_badge_label(), "mobile feed…");
 
         let android_pbp = BackupCandidate::direct_with_cid(
             "android",
