@@ -915,30 +915,6 @@ async fn dispatch_command(
             Ok(Value::Null)
         }
 
-        "open_hevc_codec_store" => {
-            #[cfg(target_os = "windows")]
-            {
-                use std::os::windows::process::CommandExt;
-                const CREATE_NO_WINDOW: u32 = 0x08000000;
-                let res = std::process::Command::new("cmd")
-                    .args(["/C", "start", "", "ms-windows-store://pdp/?ProductId=9nmzlz57r3t7"])
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .spawn();
-                if res.is_err() {
-                    let _ = std::process::Command::new("cmd")
-                        .args([
-                            "/C",
-                            "start",
-                            "",
-                            "https://apps.microsoft.com/detail/9nmzlz57r3t7",
-                        ])
-                        .creation_flags(CREATE_NO_WINDOW)
-                        .spawn();
-                }
-            }
-            Ok(Value::Null)
-        }
-
         "fetch_followed_live" => {
             let twitch = state.twitch.read().clone();
             let mut results: Vec<StreamInfo> = Vec::new();

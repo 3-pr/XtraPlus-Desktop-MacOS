@@ -1280,11 +1280,24 @@ async function handleOpenExternalUrl(args = {}) {
   return null;
 }
 
+async function handleOpenHevcCodecStore() {
+  try {
+    await shell.openExternal('ms-windows-store://pdp/?ProductId=9nmzlz57r3t7');
+  } catch (_) {
+    await shell.openExternal('https://apps.microsoft.com/detail/9nmzlz57r3t7').catch(() => {});
+  }
+  return null;
+}
+
 async function handleCreateAndOpenClip(args) {
   const editUrl = await callRustRpc('create_clip_url', args);
-  if (typeof editUrl === 'string' && editUrl.startsWith('http')) {
-    try { clipboard.writeText(editUrl); } catch (_) {}
-    await shell.openExternal(editUrl);
+  if (typeof editUrl === 'string') {
+    let parsed = null;
+    try { parsed = new URL(editUrl.trim()); } catch (_) {}
+    if (parsed && (parsed.protocol === 'https:' || parsed.protocol === 'http:')) {
+      try { clipboard.writeText(parsed.href); } catch (_) {}
+      await shell.openExternal(parsed.href);
+    }
   }
   return { url: editUrl };
 }
@@ -1957,7 +1970,7 @@ function streamDownloadToFile(rawUrl, partPath, expectedSize, stateObj, redirect
 
         res.on('end', () => {
           if (stateObj.canceled) return fail(new Error('Download canceled'));
-          out.end(() => {
+          const finishResolve = () => {
             if (settled) return;
             settled = true;
             resolve({
@@ -1965,7 +1978,14 @@ function streamDownloadToFile(rawUrl, partPath, expectedSize, stateObj, redirect
               total: total || downloaded,
               sha256: hash.digest('hex').toLowerCase(),
             });
-          });
+          };
+          // Wait for 'close' so the OS file handle is fully released on Windows before rename/spawn
+          if (out.closed) {
+            finishResolve();
+          } else {
+            out.once('close', finishResolve);
+            out.end();
+          }
         });
       }
     );
@@ -1976,6 +1996,86 @@ function streamDownloadToFile(rawUrl, partPath, expectedSize, stateObj, redirect
       else reject(err);
     });
   });
+}
+
+async function renameInstallerWithRetry(partPath, destPath) {
+  const tryRename = async (targetPath, maxAttempts) => {
+    let lastErr = null;
+    for (let i = 0; i < maxAttempts; i++) {
+      try {
+        try { fs.unlinkSync(targetPath); } catch (_) {}
+        fs.renameSync(partPath, targetPath);
+        return targetPath;
+      } catch (err) {
+        lastErr = err;
+        const code = err?.code || '';
+        if (!['EBUSY', 'EPERM', 'EACCES'].includes(code) || i === maxAttempts - 1) {
+          throw err;
+        }
+        await new Promise((r) => setTimeout(r, 200 * (i + 1)));
+      }
+    }
+    throw lastErr;
+  };
+  try {
+    return await tryRename(destPath, 5);
+  } catch (err) {
+    if (!['EBUSY', 'EPERM', 'EACCES'].includes(err?.code || '')) throw err;
+    const altPath = destPath.replace(/\.exe$/i, `-${Date.now()}.exe`);
+    return await tryRename(altPath, 5);
+  }
+}
+
+function spawnDetachedOnce(exePath) {
+  return new Promise((resolve, reject) => {
+    let child;
+    try {
+      child = spawn(exePath, [], {
+        detached: true,
+        stdio: 'ignore',
+      });
+    } catch (err) {
+      return reject(err);
+    }
+    let settled = false;
+    child.once('error', (err) => {
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
+    });
+    child.once('spawn', () => {
+      if (!settled) {
+        settled = true;
+        try { child.unref(); } catch (_) {}
+        resolve(child);
+      }
+    });
+  });
+}
+
+async function launchInstallerWithRetry(exePath) {
+  // Give Windows Defender / AV a brief moment to release its scan lock on the newly written .exe
+  await new Promise((r) => setTimeout(r, 250));
+  const retryDelays = [300, 450, 600, 800, 1000, 1200, 1500, 1500, 2000];
+  let lastErr = null;
+  for (let attempt = 0; attempt <= retryDelays.length; attempt++) {
+    try {
+      await spawnDetachedOnce(exePath);
+      return;
+    } catch (err) {
+      lastErr = err;
+      const code = err?.code || '';
+      if (!['EBUSY', 'EACCES', 'EPERM', 'ETXTBSY'].includes(code)) break;
+      if (attempt < retryDelays.length) {
+        await new Promise((r) => setTimeout(r, retryDelays[attempt]));
+      }
+    }
+  }
+  // Native Win32 ShellExecuteW fallback (handles AV locks and UAC elevation cleanly)
+  const openErr = await shell.openPath(exePath);
+  if (!openErr) return;
+  throw lastErr || new Error(openErr);
 }
 
 async function handleDownloadAndInstallUpdate(args = {}) {
@@ -1994,8 +2094,7 @@ async function handleDownloadAndInstallUpdate(args = {}) {
   const updateDir = path.join(os.tmpdir(), 'XtraPlus-Desktop-Update');
   fs.mkdirSync(updateDir, { recursive: true });
   const destPath = path.join(updateDir, safeName);
-  const partPath = `${destPath}.part`;
-  try { fs.unlinkSync(partPath); } catch (_) {}
+  const partPath = `${destPath}.${Date.now()}.part`;
   try { fs.unlinkSync(destPath); } catch (_) {}
 
   const dlState = { canceled: false, req: null, res: null, fileStream: null, partPath };
@@ -2031,7 +2130,7 @@ async function handleDownloadAndInstallUpdate(args = {}) {
       throw new Error('Installer SHA-256 checksum verification failed');
     }
 
-    fs.renameSync(partPath, destPath);
+    const finalInstallerPath = await renameInstallerWithRetry(partPath, destPath);
     activeUpdateDownload = null;
 
     emitToWindow(mainWindow, 'app-update-progress', {
@@ -2041,11 +2140,7 @@ async function handleDownloadAndInstallUpdate(args = {}) {
       pct: 100,
     });
 
-    const child = spawn(destPath, [], {
-      detached: true,
-      stdio: 'ignore',
-    });
-    child.unref();
+    await launchInstallerWithRetry(finalInstallerPath);
 
     // Quit cleanly right after launching the NSIS installer so no files remain locked.
     setTimeout(() => {
@@ -2059,7 +2154,7 @@ async function handleDownloadAndInstallUpdate(args = {}) {
       app.quit();
     }, 350);
 
-    return { ok: true, path: destPath, sha256: result.sha256 };
+    return { ok: true, path: finalInstallerPath, sha256: result.sha256 };
   } catch (err) {
     activeUpdateDownload = null;
     try { fs.unlinkSync(partPath); } catch (_) {}
@@ -2078,6 +2173,8 @@ ipcMain.handle('xtra:invoke', async (ev, cmd, args = {}) => {
       return handleStartCodeLogin();
     case 'open_external_url':
       return handleOpenExternalUrl(args);
+    case 'open_hevc_codec_store':
+      return handleOpenHevcCodecStore();
     case 'create_and_open_clip':
       return handleCreateAndOpenClip(args);
     case 'open_pip_window':
