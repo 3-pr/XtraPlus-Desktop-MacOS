@@ -14023,9 +14023,9 @@ function tickChatSlowBar() {
   const btn = $('btnSendChat');
   if (!prog || !btn) return;
   if (state.chatReplay?.active) {
-    prog.classList.add('hidden');
-    prog.style.width = '0%';
-    btn.disabled = true;
+    if (!prog.classList.contains('hidden')) prog.classList.add('hidden');
+    if (prog.style.width !== '0%') prog.style.width = '0%';
+    if (!btn.disabled) btn.disabled = true;
     return;
   }
   const now = Date.now();
@@ -24060,16 +24060,18 @@ async function syncAdblockStatus(force = false) {
   const qBtn = $('btnHudQuality');
   if (qBtn && !state.isChannelOffline) {
     if (state.audioOnlyMode) {
-      qBtn.textContent = 'Audio';
-      qBtn.classList.add('is-audio');
-      qBtn.classList.remove('low-res');
+      if (qBtn.textContent !== 'Audio') qBtn.textContent = 'Audio';
+      if (!qBtn.classList.contains('is-audio')) qBtn.classList.add('is-audio');
+      if (qBtn.classList.contains('low-res')) qBtn.classList.remove('low-res');
     } else if (activeVideo && activeVideo.videoHeight > 0) {
       const realH = activeVideo.videoHeight;
       const activeHls = state.swapBackupActive ? state.swapBackupHls : state.hls;
       const lvl = activeHls?.levels?.[activeHls.currentLevel];
-      qBtn.textContent = fmtQualityLabel(realH, lvl?.frameRate, false);
-      qBtn.classList.remove('is-audio');
-      qBtn.classList.toggle('low-res', realH <= 480);
+      const nextLabel = fmtQualityLabel(realH, lvl?.frameRate, false);
+      if (qBtn.textContent !== nextLabel) qBtn.textContent = nextLabel;
+      if (qBtn.classList.contains('is-audio')) qBtn.classList.remove('is-audio');
+      const isLow = realH <= 480;
+      if (qBtn.classList.contains('low-res') !== isLow) qBtn.classList.toggle('low-res', isLow);
     }
   }
 
