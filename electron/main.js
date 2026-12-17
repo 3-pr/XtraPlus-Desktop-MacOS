@@ -166,6 +166,89 @@ function attachInputContextMenu(win) {
   attachInputContextMenuForWebContents(win.webContents, win);
 }
 
+// ---------------------------------------------------------------------------
+// UI zoom: Ctrl + = / Ctrl + - / Ctrl + 0 and Ctrl + mouse wheel
+// ---------------------------------------------------------------------------
+// Menu.setApplicationMenu(null) removes Electron's default View menu, and with
+// it the built-in zoom accelerators. Electron also never applies Ctrl + wheel
+// zoom by itself (it only emits 'zoom-changed'), so both are wired up here.
+// Every app window is served from xtra://app, and Chromium shares zoom per
+// origin, so one level applies to the main window and stream popouts alike.
+const UI_ZOOM_STEPS = [0.5, 0.67, 0.75, 0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2];
+const UI_ZOOM_WHEEL_THROTTLE_MS = 60;
+let uiZoomFactor = null;
+let uiZoomLastWheelAt = 0;
+
+function getUiZoomPath() {
+  return path.join(app.getPath('userData'), 'ui-zoom.json');
+}
+
+function getUiZoomFactor() {
+  if (uiZoomFactor != null) return uiZoomFactor;
+  uiZoomFactor = 1;
+  if (SMOKE_TEST) return uiZoomFactor;
+  try {
+    const raw = JSON.parse(fs.readFileSync(getUiZoomPath(), 'utf8'));
+    const f = Number(raw && raw.zoom_factor);
+    if (UI_ZOOM_STEPS.includes(f)) uiZoomFactor = f;
+  } catch (_) {}
+  return uiZoomFactor;
+}
+
+function setUiZoomFactor(factor, wc) {
+  uiZoomFactor = factor;
+  try {
+    if (wc && !wc.isDestroyed()) wc.setZoomFactor(factor);
+  } catch (_) {}
+  if (SMOKE_TEST) return;
+  try {
+    fs.writeFileSync(getUiZoomPath(), JSON.stringify({ zoom_factor: factor }), 'utf8');
+  } catch (_) {}
+}
+
+function stepUiZoom(dir, wc) {
+  if (dir === 0) {
+    setUiZoomFactor(1, wc);
+    return;
+  }
+  const cur = getUiZoomFactor();
+  let idx = UI_ZOOM_STEPS.findIndex((f) => f >= cur - 0.001);
+  if (idx < 0) idx = UI_ZOOM_STEPS.length - 1;
+  const next = UI_ZOOM_STEPS[Math.max(0, Math.min(UI_ZOOM_STEPS.length - 1, idx + dir))];
+  if (next !== cur) setUiZoomFactor(next, wc);
+}
+
+function attachUiZoom(win) {
+  if (!win || win.isDestroyed()) return;
+  const wc = win.webContents;
+
+  wc.on('did-finish-load', () => {
+    try {
+      wc.setZoomFactor(getUiZoomFactor());
+    } catch (_) {}
+  });
+
+  wc.on('before-input-event', (event, input) => {
+    if (input.type !== 'keyDown' || !(input.control || input.meta) || input.alt) return;
+    let dir = null;
+    if (input.key === '=' || input.key === '+') dir = 1;
+    else if (input.key === '-' || input.key === '_') dir = -1;
+    else if (input.key === '0') dir = 0;
+    if (dir === null) return;
+    event.preventDefault();
+    stepUiZoom(dir, wc);
+  });
+
+  // Fired for Ctrl + wheel only when the page didn't consume the wheel event,
+  // so the video loupe / wheel-volume handlers keep working over the player.
+  wc.on('zoom-changed', (_event, direction) => {
+    const now = Date.now();
+    if (now - uiZoomLastWheelAt < UI_ZOOM_WHEEL_THROTTLE_MS) return;
+    uiZoomLastWheelAt = now;
+    stepUiZoom(direction === 'in' ? 1 : -1, wc);
+  });
+}
+
 let pipSession = null;
 let pipResizeSession = null;
 let lastPipBounds = null;
@@ -1022,6 +1105,7 @@ function createMainWindow() {
 
   mainWindow = new BrowserWindow(winOpts);
   attachInputContextMenu(mainWindow);
+  attachUiZoom(mainWindow);
   if (saved?.maximized && !SMOKE_TEST) {
     mainWindow.maximize();
   }
@@ -1488,6 +1572,7 @@ function handleOpenStreamPopout(args = {}) {
   });
   win.setMenuBarVisibility(false);
   attachInputContextMenu(win);
+  attachUiZoom(win);
 
   // Give each streamer popout its own Windows taskbar identity & apply circular streamer avatar icon
   const safePopLogin = login.replace(/[^a-z0-9_-]/g, '_');
