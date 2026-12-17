@@ -12943,3 +12943,274 @@ html[data-theme="light"] .cov-chip.active {
   color: var(--accent-light);
   background: rgba(var(--accent-rgb), 0.22);
 }
+
+/* ==================== BROWSER-STYLE STREAM TABS (TOPBAR) ==================== */
+.topbar.has-stream-tabs {
+  gap: 10px;
+}
+.topbar.has-stream-tabs .topbar-left,
+.topbar.has-stream-tabs .topbar-right {
+  flex-shrink: 0;
+}
+.topbar.has-stream-tabs .search-wrap {
+  flex: 0 1 275px;
+  min-width: 170px;
+  max-width: 300px;
+  transition: max-width 0.16s ease, flex-basis 0.16s ease;
+}
+.topbar.has-stream-tabs .search-wrap:focus-within {
+  flex-basis: 330px;
+  max-width: 350px;
+}
+@media (max-width: 1220px) {
+  .topbar.has-stream-tabs .search-wrap {
+    flex-basis: 200px;
+    max-width: 220px;
+  }
+  .topbar.has-stream-tabs .search-wrap .kbd-hint {
+    display: none;
+  }
+}
+
+.topbar-stream-tabs {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 36px;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+  padding: 2px 2px 2px 6px;
+  border-left: 1px solid var(--border);
+}
+.topbar-stream-tabs::-webkit-scrollbar {
+  display: none;
+}
+.topbar-stream-tabs.hidden {
+  display: none !important;
+}
+
+.stream-tab-pill {
+  position: relative;
+  flex: 0 1 182px;
+  min-width: 96px;
+  max-width: 192px;
+  height: 32px;
+  padding: 0 5px 0 7px;
+  border-radius: 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid var(--border);
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  user-select: none;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
+}
+html[data-theme="light"] .stream-tab-pill {
+  background: rgba(15, 23, 42, 0.04);
+}
+.stream-tab-pill:hover {
+  background: rgba(255, 255, 255, 0.09);
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+html[data-theme="light"] .stream-tab-pill:hover {
+  background: rgba(15, 23, 42, 0.08);
+}
+.stream-tab-pill.active {
+  background: var(--surface-2);
+  border-color: rgba(var(--accent-rgb), 0.58);
+  color: var(--text);
+  box-shadow: inset 0 -2px 0 var(--accent), 0 2px 8px rgba(0, 0, 0, 0.22);
+}
+html[data-theme="light"] .stream-tab-pill.active {
+  background: #ffffff;
+  box-shadow: inset 0 -2px 0 var(--accent), 0 2px 8px rgba(15, 23, 42, 0.08);
+}
+@keyframes streamTabPulse {
+  0% { box-shadow: 0 0 0 0 rgba(var(--accent-rgb), 0.65); }
+  100% { box-shadow: 0 0 0 7px rgba(var(--accent-rgb), 0); }
+}
+.stream-tab-pill.just-opened {
+  animation: streamTabPulse 0.55s ease-out;
+}
+
+.stream-tab-avatar-wrap {
+  position: relative;
+  width: 18px;
+  height: 18px;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.stream-tab-avatar {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  object-fit: cover;
+  display: block;
+  background: var(--surface-3);
+}
+.stream-tab-avatar-fallback {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: rgba(var(--accent-rgb), 0.28);
+  color: var(--accent-light);
+  font-size: 10px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  text-transform: uppercase;
+}
+.stream-tab-live-dot {
+  position: absolute;
+  right: -1px;
+  bottom: -1px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #eb0400;
+  border: 1.5px solid var(--surface);
+  box-shadow: 0 0 4px rgba(235, 4, 0, 0.7);
+}
+.stream-tab-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  letter-spacing: -0.01em;
+}
+.stream-tab-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+.stream-tab-btn {
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-3);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+.stream-tab-btn:hover {
+  background: rgba(255, 255, 255, 0.14);
+  color: var(--text);
+}
+html[data-theme="light"] .stream-tab-btn:hover {
+  background: rgba(15, 23, 42, 0.1);
+}
+.stream-tab-btn.is-audio-live {
+  color: var(--accent-light);
+}
+html[data-theme="light"] .stream-tab-btn.is-audio-live {
+  color: var(--accent);
+}
+.stream-tab-btn.is-muted {
+  color: #f87171;
+  background: rgba(239, 68, 68, 0.12);
+}
+.stream-tab-btn.is-muted:hover {
+  background: rgba(239, 68, 68, 0.22);
+  color: #fca5a5;
+}
+.stream-tab-btn.is-close:hover {
+  background: rgba(239, 68, 68, 0.24);
+  color: #f87171;
+}
+
+/* Subtle veil shown over #mainContent while a topbar popover/modal temporarily obscures an active WebContentsView tab */
+.tab-obscured-veil {
+  position: absolute;
+  inset: 0;
+  z-index: 35;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(10, 10, 14, 0.86);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  pointer-events: auto;
+}
+html[data-theme="light"] .tab-obscured-veil {
+  background: rgba(244, 244, 247, 0.88);
+}
+.tab-obscured-veil.hidden {
+  display: none !important;
+}
+.tab-obscured-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 20px 28px;
+  border-radius: 14px;
+  background: rgba(24, 24, 30, 0.9);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow);
+  text-align: center;
+}
+html[data-theme="light"] .tab-obscured-card {
+  background: rgba(255, 255, 255, 0.95);
+}
+.tab-obscured-av {
+  width: 48px;
+  height: 48px;
+  border-radius: 50%;
+  object-fit: cover;
+  border: 2px solid rgba(var(--accent-rgb), 0.5);
+}
+.tab-obscured-name {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--text);
+}
+.tab-obscured-sub {
+  font-size: 12px;
+  color: var(--text-3);
+}
+
+/* Full XtraPlus Stream Tab renderer (`index.html?tab=...`) inside WebContentsView */
+html.is-tab-window .topbar,
+html.is-tab-window #sidebar,
+html.is-tab-window #miniPlayerDock,
+html.is-tab-window #msInlineBar,
+html.is-tab-window #btnWatchMini,
+html.is-tab-window #btnStopStream,
+html.is-tab-window #popoutStageTopBar,
+html.is-tab-window #tabObscuredVeil {
+  display: none !important;
+}
+html.is-tab-window .app-shell,
+html.is-tab-window .workspace,
+html.is-tab-window .main-content,
+html.is-tab-window #view-watch,
+html.is-tab-window .watch-layout {
+  height: 100vh !important;
+  max-height: 100vh !important;
+}
+html.is-tab-window .chat-panel {
+  height: 100vh !important;
+  max-height: 100vh !important;
+}
+html.is-tab-window .chat-panel.is-chat-overlay {
+  height: var(--cov-h, 80%) !important;
+  max-height: none !important;
+}

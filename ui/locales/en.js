@@ -1054,4 +1054,15 @@ export default {
   set_auto_pip_off: "Disabled",
   set_auto_pip_minimize: "When minimizing the window",
   set_auto_pip_blur: "When switching apps (Alt+Tab) or minimizing",
+
+  // Browser-style Stream Tabs
+  tab_open_menu: "Open in new tab",
+  tab_mute: "Mute this tab",
+  tab_unmute: "Unmute this tab",
+  tab_close: "Close tab",
+  tab_close_others: "Close other tabs",
+  tab_detach_popout: "Detach to popout window",
+  tab_playing_bg: "Playing in this tab",
+  toast_tab_opened_bg: "Opened tab in background: {name}",
+  toast_tab_err: "Failed to open tab: {err}",
 };

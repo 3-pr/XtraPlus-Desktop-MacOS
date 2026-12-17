@@ -7,9 +7,16 @@ const { listen } = window.__TAURI__.event;
 
 const _xtraUrlParams = new URLSearchParams(window.location.search);
 const POPOUT_ID = _xtraUrlParams.get('popout') || '';
-const IS_POPOUT_WINDOW = Boolean(POPOUT_ID);
-if (IS_POPOUT_WINDOW) {
+const TAB_ID = _xtraUrlParams.get('tab') || '';
+const IS_POPOUT_ONLY = Boolean(POPOUT_ID);
+const IS_TAB_WINDOW = Boolean(TAB_ID);
+const CHILD_SESSION_ID = POPOUT_ID || TAB_ID;
+const IS_POPOUT_WINDOW = IS_POPOUT_ONLY || IS_TAB_WINDOW;
+if (IS_POPOUT_ONLY) {
   document.documentElement.classList.add('is-popout-window');
+}
+if (IS_TAB_WINDOW) {
+  document.documentElement.classList.add('is-tab-window');
 }
 
 // ==================== APP STATE ====================
@@ -247,6 +254,10 @@ const state = {
   extPipOpening: false,
   autoPipActive: false,
   autoPipDismissedUntilFocus: false,
+  streamTabs: [],
+  activeStreamTabId: '',
+  _tabOverlayObscured: false,
+  _justOpenedTabId: '',
   pipRtcPc: null,
   pipRtcBc: null,
   activeHlsUrl: null,
@@ -699,25 +710,33 @@ async function init() {
   if (IS_POPOUT_WINDOW) {
     bindEvents();
     bindTauriEvents();
-    const sess = await invoke('get_popout_session', { id: POPOUT_ID }).catch(() => null);
+    const sess = IS_TAB_WINDOW
+      ? await invoke('get_tab_session', { id: TAB_ID }).catch(() => null)
+      : await invoke('get_popout_session', { id: POPOUT_ID }).catch(() => null);
     if (!sess) return;
     state.popoutSession = sess;
     if (sess.fast_handoff) state._fastHandoffNext = true;
-    state.popoutChatPlacement = sess.with_chat ? 'Right' : 'Hidden';
+    state.popoutChatPlacement = IS_TAB_WINDOW
+      ? (state.config?.chat?.placement || 'Right')
+      : (sess.with_chat ? 'Right' : 'Hidden');
     if (typeof sess.initial_volume === 'number' && Number.isFinite(sess.initial_volume)) {
       state.config.player.volume_percent = sess.initial_volume;
     }
     if (typeof sess.initial_muted === 'boolean') {
       state.userMuted = sess.initial_muted;
     }
-    if (sess.handoff_from_main) {
+    if (!IS_TAB_WINDOW && sess.handoff_from_main) {
       state.handoffMuted = true;
       setTimeout(() => {
         if (!state.popoutHandoffDone) completePopoutInitialHandoff();
       }, 3500);
     }
     document.title = `${sess.channel_name || sess.channel_login} — XtraPlus Desktop`;
-    setupPopoutTopBar(sess);
+    if (IS_POPOUT_ONLY) {
+      setupPopoutTopBar(sess);
+    } else if (IS_TAB_WINDOW) {
+      initResponsiveLayoutObservers();
+    }
 
     setInterval(onSecondTick, 1000);
     setInterval(tickLiveLatencyController, 250);
@@ -763,6 +782,7 @@ async function init() {
     $('sidebar').classList.add('collapsed');
   }
   initResponsiveLayoutObservers();
+  initStreamTabsController();
   const startPage = state.config.ui.startup_page || 'dashboard';
   navigate(['dashboard', 'home', 'following', 'browse'].includes(startPage) ? startPage : 'dashboard');
 
@@ -941,8 +961,8 @@ function mountStaticIcons() {
   if ($('btnCovToggleAutoFs')) $('btnCovToggleAutoFs').textContent = t('cov_auto_fs_short');
   if ($('btnCovResetPos')) $('btnCovResetPos').textContent = t('cov_reset_pos');
   $('btnChatSideSwap').innerHTML = Icons.swap(14);
-  $('btnChatCollapse').innerHTML = IS_POPOUT_WINDOW ? Icons.collapseLeft(15) : Icons.collapseRight(16);
-  $('btnChatExpandFloat').innerHTML = IS_POPOUT_WINDOW ? Icons.collapseRight(22, 2.2) : Icons.collapseLeft(25, 2.5);
+  $('btnChatCollapse').innerHTML = IS_POPOUT_ONLY ? Icons.collapseLeft(15) : Icons.collapseRight(16);
+  $('btnChatExpandFloat').innerHTML = IS_POPOUT_ONLY ? Icons.collapseRight(22, 2.2) : Icons.collapseLeft(25, 2.5);
   $('btnCancelReply').innerHTML = Icons.x(13);
   $('btnEmotePicker').innerHTML = Icons.smile(17);
   if ($('epBrandMark')) $('epBrandMark').innerHTML = '<img src="icon.png" class="ep-brand-img" alt="XtraPlus" />';
@@ -1741,6 +1761,9 @@ async function persistConfig() {
   await invoke('save_config', { config: state.config });
   applyThemeFromConfig();
   updateTopbarAccount();
+  if (!IS_POPOUT_WINDOW && state.streamTabs?.length) {
+    invoke('tab_broadcast_config', { config: state.config }).catch(() => {});
+  }
 }
 
 // ==================== NAVIGATION ====================
@@ -2066,12 +2089,20 @@ function setTheatreMode(enabled) {
   document.querySelector('.topbar')?.classList.toggle('hidden', next);
   $('videoStage')?.classList.toggle('theatre-stage', next);
   $('btnTheatre')?.classList.toggle('active', next);
+  if (IS_TAB_WINDOW) {
+    invoke('tab_set_theatre', { id: TAB_ID, enabled: next }).catch(() => {});
+  } else if (state.streamTabs?.length) {
+    requestAnimationFrame(() => syncStreamTabsBounds());
+  }
 }
 
 function navigate(view) {
   stopCardHoverPreview();
   hideChatEmoteTooltip();
   $('watchAdblockPopover')?.classList.add('hidden');
+  if (!IS_POPOUT_WINDOW && state.activeStreamTabId && !state._navigatingFromTabSwitch) {
+    deactivateActiveStreamTab();
+  }
   if (view !== 'watch' && state.theatreMode) {
     setTheatreMode(false);
   }
@@ -2126,6 +2157,9 @@ function navigate(view) {
     flushHiddenChatRerenderIfNeeded();
   } else {
     applyChatPlacement();
+  }
+  if (!IS_POPOUT_WINDOW && state.streamTabs?.length) {
+    renderTopbarStreamTabs();
   }
 }
 
@@ -2613,6 +2647,14 @@ async function unhideChannelByLogin(channelLogin) {
 }
 
 async function openBrowseCategory(gameName, boxArtUrl = '') {
+  if (IS_TAB_WINDOW) {
+    invoke('tab_action_to_main', {
+      action: 'browse_category',
+      name: gameName,
+      box_art_url: boxArtUrl || '',
+    }).catch(() => {});
+    return;
+  }
   stopCardHoverPreview();
   state.browseCategory = gameName;
   const knownGame = state.topGames.find((g) => g.name.toLowerCase() === (gameName || '').toLowerCase());
@@ -3114,11 +3156,12 @@ function bindSidebarHoverPreview(btn, stream) {
     if (e.button === 1 && s) {
       e.preventDefault();
       hideSidebarHoverPreview();
-      openStreamInNewWindow(s, { withChat: false });
+      openStreamInNewTab(s, { background: Boolean(state.activeStream || state.activeStreamTabId) });
     }
   });
   btn.addEventListener('mouseenter', () => {
     if (state.config?.ui?.sidebar_hover_preview === false) return;
+    if (state.activeStreamTabId) return;
     clearTimeout(state.sidebarHoverTimer);
     state.sidebarHoverTimer = setTimeout(async () => {
       const s = btn._sbStream;
@@ -3667,7 +3710,7 @@ function buildStreamCardElement(s, container, streamsRef) {
       if (e.button === 1 && !e.target.closest('.thumb-action-btn, .stream-tag-pill')) {
         e.preventDefault();
         stopCardHoverPreview();
-        openStreamInNewWindow(card._streamData || s, { withChat: false });
+        openStreamInNewTab(card._streamData || s, { background: Boolean(state.activeStream || state.activeStreamTabId) });
       }
     });
   }
@@ -4729,6 +4772,16 @@ function renderFollowingPage() {
 async function openChannelProfile(ch) {
   const login = (ch?.login || ch?.channel_login || '').trim().toLowerCase();
   if (!login) return;
+  if (IS_TAB_WINDOW) {
+    invoke('tab_action_to_main', {
+      action: 'open_channel',
+      login,
+      display_name: ch?.display_name || ch?.channel_name || login,
+      channel_id: ch?.channel_id || '',
+      avatar_url: ch?.avatar_url || '',
+    }).catch(() => {});
+    return;
+  }
   const candidateLive = ch?.liveStream || state.followedLive.find((s) => s.channel_login.toLowerCase() === login) || null;
   const liveMatch = candidateLive && candidateLive.is_live !== false ? candidateLive : null;
   state.channelProfile = {
@@ -5365,6 +5418,11 @@ function applyAudioSettings() {
     state.docPipSyncUi();
   } else if (state.extPipActive) {
     invoke('pip_sync_volume', { volumePercent: vol, muted: state.userMuted }).catch(() => {});
+  }
+  if (IS_TAB_WINDOW && TAB_ID) {
+    invoke('tab_sync_state', { id: TAB_ID, muted: Boolean(state.userMuted || effVol === 0) }).catch(() => {});
+  } else if (!IS_POPOUT_WINDOW && state.streamTabs?.length) {
+    renderTopbarStreamTabs();
   }
 
   // Lazy WebAudio: ONLY attach AudioContext when compressor is ON or boost > 100%
@@ -6073,6 +6131,16 @@ async function refreshActiveStreamMeta() {
     renderActiveCoStreamUi();
     $('watchUptime').textContent = fmtUptime(state.activeStream.started_at);
     if (state.inMiniPlayer) updateMiniPlayerMeta();
+    if (IS_TAB_WINDOW && TAB_ID) {
+      invoke('tab_sync_state', {
+        id: TAB_ID,
+        channel_name: state.activeStream.channel_name || state.activeStream.channel_login,
+        avatar_url: state.activeStream.avatar_url || '',
+        game_name: state.activeStream.game_name || '',
+        title: state.activeStream.title || '',
+        viewer_count: state.activeStream.viewer_count || 0,
+      }).catch(() => {});
+    }
     if (!IS_POPOUT_WINDOW && state.config?.discord_rpc?.enabled) {
       const nowSec = Math.floor(Date.now() / 1000);
       if (nowSec - (state._drpcHeartbeatSec || 0) >= 15) {
@@ -6128,6 +6196,25 @@ async function openByLogin(login, displayName, avatarUrl = '') {
 
 async function openStream(stream, opts = {}) {
   const targetLogin = (stream?.channel_login || '').trim().toLowerCase();
+  if (!IS_POPOUT_WINDOW && !opts?.bypassTabCheck && targetLogin && state.streamTabs?.length) {
+    if (
+      state.activeStreamTabId &&
+      hasMainStreamTabEntry() &&
+      !state.isVod &&
+      (state.activeStream.channel_login || '').toLowerCase() === targetLogin
+    ) {
+      await activateMainStreamTab();
+      return;
+    }
+    const existingTab = state.streamTabs.find((tb) => (tb.channel_login || '').toLowerCase() === targetLogin);
+    if (existingTab) {
+      await activateStreamTab(existingTab.id);
+      return;
+    }
+  }
+  if (!IS_POPOUT_WINDOW && state.activeStreamTabId) {
+    await deactivateActiveStreamTab();
+  }
   if (!IS_POPOUT_WINDOW && !opts?.bypassPopoutCheck && targetLogin && state.openPopoutChannels?.has(targetLogin)) {
     showStreamParkedInPopout(stream);
     return;
@@ -6215,14 +6302,22 @@ async function openStream(stream, opts = {}) {
           $('watchAvatar').src = p.avatar_url;
           $('watchAvatar').style.visibility = 'visible';
           if (state.audioOnlyMode) renderAudioOnlyOverlay();
+          if (IS_TAB_WINDOW && TAB_ID) {
+            invoke('tab_sync_state', { id: TAB_ID, avatar_url: p.avatar_url }).catch(() => {});
+          } else if (!IS_POPOUT_WINDOW && state.streamTabs?.length) {
+            renderTopbarStreamTabs();
+          }
         }
       })
       .catch(() => {});
   }
 
   applyChatPlacement();
-  if (IS_POPOUT_WINDOW && state.popoutSession) {
+  if (IS_POPOUT_ONLY && state.popoutSession) {
     updatePopoutTopBarMeta(state.activeStream);
+  }
+  if (!IS_POPOUT_WINDOW && state.streamTabs?.length) {
+    renderTopbarStreamTabs();
   }
   if (stream.is_live !== false && !opts?.keepPopoutPlaceholder) showVideoLoader(t('connecting_stream'), stream);
   navigate('watch');
@@ -8449,13 +8544,15 @@ function startHlsPlayback(playlistUrl, isVod) {
 }
 
 function stopProxyChannelIfUnused(channelLogin) {
+  if (IS_TAB_WINDOW) return; // mainWindow owns shared HLS proxy lifecycle on stream-tab-closed
   const clean = (channelLogin || '').trim().toLowerCase();
   if (!clean) return;
   const usedInMain = state.activeStream && (state.activeStream.channel_login || '').toLowerCase() === clean;
   const usedInMs = state.msActive && state.msTiles.some((t) => (t.login || '').toLowerCase() === clean);
   const usedInPip = state.pipOverlays.some((p) => (p.login || '').toLowerCase() === clean);
   const usedInPopout = state.openPopoutChannels?.has(clean);
-  if (!usedInMain && !usedInMs && !usedInPip && !usedInPopout) {
+  const usedInTab = state.streamTabs?.some((tb) => (tb.channel_login || '').toLowerCase() === clean);
+  if (!usedInMain && !usedInMs && !usedInPip && !usedInPopout && !usedInTab) {
     invoke('stop_proxy_channel', { channel: clean }).catch(() => {});
   }
 }
@@ -8558,6 +8655,9 @@ function stopMainPlayer() {
   state.similarLive = [];
   renderSidebarSimilar();
   state.liveDvrInfo = null;
+  if (!IS_POPOUT_WINDOW && state.streamTabs?.length) {
+    renderTopbarStreamTabs();
+  }
   state.activeStoryboard = null;
   state.activeVodMeta = null;
   destroyDvrPreviewPlayer();
@@ -9404,6 +9504,10 @@ function renderTagsPillsHtml(tags, maxCount = 3, extraClass = '') {
 function searchByStreamTag(tag) {
   const clean = String(tag || '').trim();
   if (!clean) return;
+  if (IS_TAB_WINDOW) {
+    invoke('tab_action_to_main', { action: 'search_tag', tag: clean }).catch(() => {});
+    return;
+  }
   if (typeof window._triggerFullSearch === 'function') {
     window._triggerFullSearch(clean, { initialTab: 'tags', isTag: true });
   }
@@ -15800,7 +15904,13 @@ function isChatOverlayEffective() {
   if (!cc) return false;
   if (state.msActive || state.inMiniPlayer) return false;
   if (!IS_POPOUT_WINDOW && state.view !== 'watch') return false;
-  if (IS_POPOUT_WINDOW) return Boolean(state.popoutChatOverlay);
+  if (IS_POPOUT_ONLY) return Boolean(state.popoutChatOverlay);
+  if (IS_TAB_WINDOW) {
+    if (typeof state.popoutChatOverlay === 'boolean') return state.popoutChatOverlay;
+    if (cc.overlay_enabled) return true;
+    if (cc.overlay_auto_fullscreen && isAppFullscreen() && !state.chatOverlayFsDismissed) return true;
+    return false;
+  }
   if (cc.overlay_enabled) return true;
   if (cc.overlay_auto_fullscreen && isAppFullscreen() && !state.chatOverlayFsDismissed) return true;
   return false;
@@ -15837,7 +15947,9 @@ function ensureChatVisibleIfHidden() {
     if (state.popoutChatPlacement === 'Hidden') {
       state.popoutChatPlacement = state.chatLastVisiblePlacement === 'Left' ? 'Left' : 'Right';
       applyChatPlacement();
-      invoke('popout_adjust_width', { id: POPOUT_ID, delta: 340 }).catch(() => {});
+      if (IS_POPOUT_ONLY) {
+        invoke('popout_adjust_width', { id: POPOUT_ID, delta: 340 }).catch(() => {});
+      }
     }
     return;
   }
@@ -16112,6 +16224,9 @@ async function toggleChatOverlay(forceState = null) {
   const next = forceState === null ? !currentlyActive : Boolean(forceState);
 
   if (IS_POPOUT_WINDOW) {
+    if (IS_TAB_WINDOW && !next && isAppFullscreen() && cc.overlay_auto_fullscreen) {
+      state.chatOverlayFsDismissed = true;
+    }
     state.popoutChatOverlay = next;
     applyChatPlacement();
     return;
@@ -16325,13 +16440,13 @@ function applyChatPlacement() {
   // so arrows point in the real physical expand/collapse direction (inverted vs main fixed-width window).
   $('btnChatCollapse').innerHTML = overlayActive
     ? Icons.x(14)
-    : IS_POPOUT_WINDOW
+    : IS_POPOUT_ONLY
       ? (isLeft ? Icons.collapseRight(15) : Icons.collapseLeft(15))
       : (isLeft ? Icons.collapseLeft(15) : Icons.collapseRight(15));
   const floatBtn = $('btnChatExpandFloat');
   if (floatBtn) {
     floatBtn.classList.toggle('hidden', overlayActive || pos !== 'Hidden');
-    floatBtn.innerHTML = IS_POPOUT_WINDOW
+    floatBtn.innerHTML = IS_POPOUT_ONLY
       ? (isLeft ? Icons.collapseLeft(22, 2.2) : Icons.collapseRight(22, 2.2))
       : (isLeft ? Icons.collapseRight(25, 2.5) : Icons.collapseLeft(25, 2.5));
   }
@@ -24478,6 +24593,9 @@ function bindTauriEvents() {
   listen('app-entered-tray', () => {
     if (IS_POPOUT_WINDOW) return;
     state.inTray = true;
+    state.streamTabs = [];
+    state.activeStreamTabId = '';
+    renderTopbarStreamTabs();
     flushWatchStatsTick();
     if (state.msActive) exitMultiStream(false);
     clearAllPipOverlays();
@@ -24515,6 +24633,41 @@ function bindTauriEvents() {
       syncFullscreenUi(true);
     }
   });
+
+  if (IS_TAB_WINDOW) {
+    listen('tab-set-muted', (ev) => {
+      const wantMuted = Boolean(ev.payload?.muted);
+      if (state.userMuted !== wantMuted) {
+        state.userMuted = wantMuted;
+        applyAudioSettings();
+      }
+    });
+    listen('tab-config-sync', (ev) => {
+      const nextCfg = ev.payload?.config;
+      if (!nextCfg || typeof nextCfg !== 'object') return;
+      state.config = { ...state.config, ...nextCfg };
+      applyLanguageFromConfig();
+      applyThemeFromConfig();
+      applyEnhancedSharpness();
+      applyHudButtonVisibility();
+      applyChatPlacement();
+    });
+  } else if (!IS_POPOUT_WINDOW) {
+    listen('stream-tabs-changed', (ev) => {
+      const p = ev.payload || {};
+      state.streamTabs = Array.isArray(p.tabs) ? p.tabs : [];
+      state.activeStreamTabId = String(p.activeId || '');
+      renderTopbarStreamTabs();
+      updateTabObscuredVeil();
+    });
+    listen('stream-tab-closed', (ev) => {
+      const login = String(ev.payload?.channel_login || '').trim().toLowerCase();
+      if (login) stopProxyChannelIfUnused(login);
+    });
+    listen('tab-action-from-child', (ev) => {
+      handleTabActionFromChild(ev.payload || {});
+    });
+  }
 }
 
 function isAppFullscreen() {
@@ -24548,7 +24701,7 @@ function enterAppFullscreen() {
   syncFullscreenUi(true);
   invoke('set_window_fullscreen', {
     enabled: true,
-    id: IS_POPOUT_WINDOW ? POPOUT_ID : '',
+    id: IS_POPOUT_WINDOW ? CHILD_SESSION_ID : '',
   }).catch(() => {});
 }
 
@@ -24562,7 +24715,7 @@ function exitAppFullscreen() {
     syncFullscreenUi(Boolean(document.fullscreenElement));
     invoke('set_window_fullscreen', {
       enabled: false,
-      id: IS_POPOUT_WINDOW ? POPOUT_ID : '',
+      id: IS_POPOUT_WINDOW ? CHILD_SESSION_ID : '',
     }).catch(() => {});
   }
 }
@@ -26904,7 +27057,7 @@ function bindEvents() {
   };
 
   window.triggerAutoPip = async (reason = 'blur') => {
-    if (IS_POPOUT_WINDOW || state.inTray || state.msActive) return;
+    if (IS_POPOUT_ONLY || state.inTray || state.msActive) return;
     if (state.extPipActive || state.extPipOpening || document.pictureInPictureElement) return;
     if (state.autoPipDismissedUntilFocus || state.isChannelOffline || state.audioOnlyMode) return;
     if (!state.activeStream) return;
@@ -27086,7 +27239,9 @@ function bindEvents() {
       if (state.popoutChatPlacement !== 'Hidden') {
         state.popoutChatPlacement = 'Hidden';
         applyChatPlacement();
-        invoke('popout_adjust_width', { id: POPOUT_ID, delta: -340 }).catch(() => {});
+        if (IS_POPOUT_ONLY) {
+          invoke('popout_adjust_width', { id: POPOUT_ID, delta: -340 }).catch(() => {});
+        }
       }
       return;
     }
@@ -27167,7 +27322,9 @@ function bindEvents() {
       if (state.popoutChatPlacement === 'Hidden') {
         state.popoutChatPlacement = 'Right';
         applyChatPlacement();
-        invoke('popout_adjust_width', { id: POPOUT_ID, delta: 340 }).catch(() => {});
+        if (IS_POPOUT_ONLY) {
+          invoke('popout_adjust_width', { id: POPOUT_ID, delta: 340 }).catch(() => {});
+        }
       }
       return;
     }
@@ -27983,8 +28140,27 @@ function bindEvents() {
     }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
       e.preventDefault();
+      if (IS_TAB_WINDOW) {
+        invoke('tab_action_to_main', { action: 'focus_search' }).catch(() => {});
+        return;
+      }
       $('searchInput')?.focus();
       $('searchInput')?.select();
+      return;
+    }
+    if (e.ctrlKey && e.key === 'Tab') {
+      e.preventDefault();
+      const dir = e.shiftKey ? -1 : 1;
+      if (IS_TAB_WINDOW) {
+        invoke('tab_action_to_main', { action: 'cycle_tab', dir }).catch(() => {});
+      } else if (!IS_POPOUT_WINDOW && state.streamTabs?.length) {
+        cycleStreamTabs(dir);
+      }
+      return;
+    }
+    if (IS_TAB_WINDOW && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'w') {
+      e.preventDefault();
+      invoke('tab_action_to_main', { action: 'close_tab', id: TAB_ID }).catch(() => {});
       return;
     }
     if (document.activeElement && (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName) || document.activeElement.isContentEditable)) return;
@@ -29371,7 +29547,8 @@ function showStreamContextMenu(e, stream, anchorEl = null) {
 
   const chLabel = stream.channel_name || stream.channel_login;
   const livePart = stream.is_live
-    ? `<button type="button" class="stream-ctx-item" data-act="popout">${Icons.externalLink(14)}<span>${escapeHtml(t('popout_open_menu'))}</span></button>
+    ? `<button type="button" class="stream-ctx-item" data-act="tab">${Icons.tabs(14)}<span>${escapeHtml(t('tab_open_menu'))}</span></button>
+       <button type="button" class="stream-ctx-item" data-act="popout">${Icons.externalLink(14)}<span>${escapeHtml(t('popout_open_menu'))}</span></button>
        <button type="button" class="stream-ctx-item" data-act="popout-chat">${Icons.chat(14)}<span>${escapeHtml(t('popout_open_menu'))} + Chat</span></button>
        <button type="button" class="stream-ctx-item" data-act="multi">${Icons.grid(14)}<span>Multi-Stream</span></button>
        <div class="stream-ctx-sep"></div>`
@@ -29401,6 +29578,13 @@ function showStreamContextMenu(e, stream, anchorEl = null) {
   menu.style.left = `${x}px`;
   menu.style.top = `${y}px`;
 
+  const tabBtn = menu.querySelector('[data-act="tab"]');
+  if (tabBtn) {
+    tabBtn.onclick = () => {
+      hideStreamContextMenu();
+      openStreamInNewTab(stream, { background: false });
+    };
+  }
   const popBtn = menu.querySelector('[data-act="popout"]');
   if (popBtn) {
     popBtn.onclick = () => {
@@ -29445,7 +29629,7 @@ document.addEventListener('keydown', (e) => {
 function chatConnectRpc(channelLogin, channelId) {
   if (IS_POPOUT_WINDOW) {
     return invoke('popout_connect_chat', {
-      session_id: POPOUT_ID,
+      session_id: CHILD_SESSION_ID,
       channel_login: channelLogin,
       channel_id: channelId || '',
     });
@@ -29456,7 +29640,7 @@ function chatConnectRpc(channelLogin, channelId) {
 function chatSendRpc(channelLogin, text, replyParentMsgId) {
   if (IS_POPOUT_WINDOW) {
     return invoke('popout_send_chat_message', {
-      session_id: POPOUT_ID,
+      session_id: CHILD_SESSION_ID,
       channel_login: channelLogin,
       text,
       reply_parent_msg_id: replyParentMsgId || null,
@@ -29471,13 +29655,13 @@ function chatSendRpc(channelLogin, text, replyParentMsgId) {
 
 function chatDisconnectRpc() {
   if (IS_POPOUT_WINDOW) {
-    return invoke('popout_disconnect_chat', { session_id: POPOUT_ID }).catch(() => {});
+    return invoke('popout_disconnect_chat', { session_id: CHILD_SESSION_ID }).catch(() => {});
   }
   return invoke('disconnect_chat').catch(() => {});
 }
 
 function updatePopoutTopBarMeta(stream) {
-  if (!IS_POPOUT_WINDOW || !stream) return;
+  if (!IS_POPOUT_ONLY || !stream) return;
   const bar = $('popoutStageTopBar');
   if (!bar) return;
   bar.classList.remove('hidden');
@@ -29801,3 +29985,484 @@ async function openStreamInNewWindow(
 }
 
 window.addEventListener('DOMContentLoaded', init);
+
+// ==================== BROWSER-STYLE STREAM TABS CONTROLLER ====================
+function hasMainStreamTabEntry() {
+  return Boolean(
+    !IS_POPOUT_WINDOW &&
+      state.activeStream &&
+      !state.msActive &&
+      !state.popoutParkedChannel &&
+      (state.hls || state.isChannelOffline || state.activeStream.channel_login)
+  );
+}
+
+function getAllTopbarTabEntries() {
+  const list = [];
+  if (hasMainStreamTabEntry() && state.streamTabs.length > 0) {
+    const s = state.activeStream;
+    const login = (s.channel_login || '').toLowerCase();
+    const vol = safeVolume(state.config?.player?.volume_percent);
+    list.push({
+      id: '__main__',
+      isMain: true,
+      channel_login: login,
+      channel_name: s.channel_name || login,
+      avatar_url: s.avatar_url || state.avatarCache?.[login] || '',
+      game_name: s.game_name || '',
+      title: s.title || '',
+      muted: Boolean(state.userMuted || vol === 0),
+      active: !state.activeStreamTabId && state.view === 'watch' && !state.inMiniPlayer,
+    });
+  }
+  for (const tb of state.streamTabs || []) {
+    list.push({
+      ...tb,
+      isMain: false,
+      active: Boolean(state.activeStreamTabId && tb.id === state.activeStreamTabId),
+    });
+  }
+  return list;
+}
+
+function syncStreamTabsBounds() {
+  if (IS_POPOUT_WINDOW) return;
+  const mainEl = $('mainContent');
+  if (!mainEl) return;
+  const r = mainEl.getBoundingClientRect();
+  invoke('set_stream_tabs_bounds', {
+    x: Math.max(0, Math.round(r.left)),
+    y: Math.max(0, Math.round(r.top)),
+    width: Math.max(0, Math.round(r.width)),
+    height: Math.max(0, Math.round(r.height)),
+  }).catch(() => {});
+}
+
+function isMainOverlayObscuringTabs() {
+  if (IS_POPOUT_WINDOW) return false;
+  const overlayIds = [
+    'searchAutocomplete',
+    'dropsPopover',
+    'whispersPopover',
+    'accountDropdown',
+    'streamCtxMenu',
+  ];
+  for (const id of overlayIds) {
+    const el = $(id);
+    if (el && !el.classList.contains('hidden')) return true;
+  }
+  const openModal = document.querySelector('.modal-backdrop:not(.hidden)');
+  if (openModal) return true;
+  return false;
+}
+
+function updateTabObscuredVeil() {
+  const veil = $('tabObscuredVeil');
+  if (!veil) return;
+  const show = Boolean(!IS_POPOUT_WINDOW && state.activeStreamTabId && state._tabOverlayObscured);
+  if (!show) {
+    veil.classList.add('hidden');
+    return;
+  }
+  const activeTab = (state.streamTabs || []).find((tb) => tb.id === state.activeStreamTabId);
+  const name = activeTab?.channel_name || activeTab?.channel_login || 'Twitch';
+  const av = activeTab?.avatar_url || state.avatarCache?.[(activeTab?.channel_login || '').toLowerCase()] || '';
+  veil.innerHTML = `<div class="tab-obscured-card">
+    ${av ? `<img class="tab-obscured-av" src="${escapeHtml(av)}" alt="" />` : ''}
+    <div class="tab-obscured-name">${escapeHtml(name)}</div>
+    <div class="tab-obscured-sub">${escapeHtml(t('tab_playing_bg'))}</div>
+  </div>`;
+  veil.classList.remove('hidden');
+}
+
+function syncMainOverlayObscuredForTabs() {
+  if (IS_POPOUT_WINDOW) return;
+  const obscured = Boolean(state.activeStreamTabId && isMainOverlayObscuringTabs());
+  if (state._tabOverlayObscured !== obscured) {
+    state._tabOverlayObscured = obscured;
+    invoke('set_stream_tabs_overlay_obscured', { obscured }).catch(() => {});
+    updateTabObscuredVeil();
+  }
+}
+
+function initStreamTabsController() {
+  if (IS_POPOUT_WINDOW) return;
+  const bar = $('topbarStreamTabs');
+  if (bar && !bar._wheelBound) {
+    bar._wheelBound = true;
+    bar.addEventListener(
+      'wheel',
+      (e) => {
+        if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+          e.preventDefault();
+          bar.scrollLeft += e.deltaY;
+        }
+      },
+      { passive: false }
+    );
+  }
+  const veil = $('tabObscuredVeil');
+  if (veil && !veil._clickBound) {
+    veil._clickBound = true;
+    veil.addEventListener('click', () => {
+      $('searchAutocomplete')?.classList.add('hidden');
+      $('dropsPopover')?.classList.add('hidden');
+      $('whispersPopover')?.classList.add('hidden');
+      $('accountDropdown')?.classList.add('hidden');
+      hideStreamContextMenu();
+      syncMainOverlayObscuredForTabs();
+    });
+  }
+  const mainEl = $('mainContent');
+  if (mainEl && typeof ResizeObserver !== 'undefined' && !state._mainContentTabObs) {
+    state._mainContentTabObs = new ResizeObserver(() => {
+      syncStreamTabsBounds();
+    });
+    state._mainContentTabObs.observe(mainEl);
+  }
+  if (!state._tabOverlayMutObs && typeof MutationObserver !== 'undefined') {
+    const obs = new MutationObserver(() => {
+      if (state.activeStreamTabId || state._tabOverlayObscured) {
+        syncMainOverlayObscuredForTabs();
+      }
+    });
+    const watchTargets = [
+      $('searchAutocomplete'),
+      $('dropsPopover'),
+      $('whispersPopover'),
+      $('accountDropdown'),
+      $('streamCtxMenu'),
+      ...Array.from(document.querySelectorAll('.modal-backdrop')),
+    ].filter(Boolean);
+    for (const node of watchTargets) {
+      obs.observe(node, { attributes: true, attributeFilter: ['class'] });
+    }
+    state._tabOverlayMutObs = obs;
+  }
+  syncStreamTabsBounds();
+}
+
+function showStreamTabContextMenu(e, entry) {
+  const menu = $('streamCtxMenu');
+  if (!menu || !entry) return;
+  e.preventDefault();
+  e.stopPropagation();
+  hideStreamContextMenu();
+
+  const allEntries = getAllTopbarTabEntries();
+  const hasOthers = allEntries.length > 1;
+  menu.innerHTML = `
+    <button type="button" class="stream-ctx-item" data-tact="mute">${entry.muted ? Icons.volume(14) : Icons.volumeOff(14)}<span>${escapeHtml(t(entry.muted ? 'tab_unmute' : 'tab_mute'))}</span></button>
+    <button type="button" class="stream-ctx-item" data-tact="detach">${Icons.externalLink(14)}<span>${escapeHtml(t('tab_detach_popout'))}</span></button>
+    <div class="stream-ctx-sep"></div>
+    <button type="button" class="stream-ctx-item is-hide" data-tact="close">${Icons.x(14)}<span>${escapeHtml(t('tab_close'))}</span></button>
+    ${hasOthers ? `<button type="button" class="stream-ctx-item is-hide" data-tact="close-others">${Icons.x(14)}<span>${escapeHtml(t('tab_close_others'))}</span></button>` : ''}
+  `;
+  menu.classList.remove('hidden');
+  syncMainOverlayObscuredForTabs();
+  const rect = menu.getBoundingClientRect();
+  const x = Math.max(8, Math.min(window.innerWidth - rect.width - 8, e.clientX));
+  const y = Math.max(8, Math.min(window.innerHeight - rect.height - 8, e.clientY));
+  menu.style.left = `${x}px`;
+  menu.style.top = `${y}px`;
+
+  menu.querySelector('[data-tact="mute"]').onclick = () => {
+    hideStreamContextMenu();
+    toggleStreamTabMute(entry.id);
+  };
+  menu.querySelector('[data-tact="detach"]').onclick = async () => {
+    hideStreamContextMenu();
+    const sObj = {
+      channel_login: entry.channel_login,
+      channel_name: entry.channel_name,
+      channel_id: entry.channel_id || '',
+      title: entry.title || '',
+      game_name: entry.game_name || '',
+      avatar_url: entry.avatar_url || '',
+      viewer_count: entry.viewer_count || 0,
+      is_live: true,
+    };
+    if (!entry.isMain) {
+      await closeStreamTab(entry.id);
+    }
+    openStreamInNewWindow(sObj, { withChat: true });
+  };
+  menu.querySelector('[data-tact="close"]').onclick = () => {
+    hideStreamContextMenu();
+    closeStreamTab(entry.id);
+  };
+  const closeOthersBtn = menu.querySelector('[data-tact="close-others"]');
+  if (closeOthersBtn) {
+    closeOthersBtn.onclick = async () => {
+      hideStreamContextMenu();
+      for (const other of allEntries) {
+        if (other.id !== entry.id) {
+          await closeStreamTab(other.id);
+        }
+      }
+      if (!entry.isMain) {
+        await activateStreamTab(entry.id);
+      }
+    };
+  }
+}
+
+function renderTopbarStreamTabs() {
+  if (IS_POPOUT_WINDOW) return;
+  const bar = $('topbarStreamTabs');
+  const topbar = document.querySelector('.topbar');
+  if (!bar || !topbar) return;
+
+  const entries = getAllTopbarTabEntries();
+  if (entries.length === 0) {
+    bar.classList.add('hidden');
+    bar.innerHTML = '';
+    topbar.classList.remove('has-stream-tabs');
+    return;
+  }
+
+  bar.classList.remove('hidden');
+  topbar.classList.add('has-stream-tabs');
+  bar.innerHTML = '';
+
+  const pulseId = state._justOpenedTabId || '';
+  state._justOpenedTabId = '';
+
+  for (const entry of entries) {
+    const pill = document.createElement('div');
+    pill.className = `stream-tab-pill${entry.active ? ' active' : ''}${pulseId && pulseId === entry.id ? ' just-opened' : ''}`;
+    pill.setAttribute('role', 'tab');
+    pill.setAttribute('aria-selected', entry.active ? 'true' : 'false');
+    pill.title = entry.game_name
+      ? `${entry.channel_name} — ${entry.game_name}`
+      : entry.channel_name;
+
+    const avUrl = entry.avatar_url || state.avatarCache?.[entry.channel_login] || '';
+    const initial = (entry.channel_name || entry.channel_login || '?').slice(0, 1);
+    const avHtml = avUrl
+      ? `<img class="stream-tab-avatar" src="${escapeHtml(avUrl)}" alt="" />`
+      : `<span class="stream-tab-avatar-fallback">${escapeHtml(initial)}</span>`;
+    const audioIcon = entry.muted ? Icons.volumeOff(12) : Icons.volume(12);
+    const audioTitle = entry.muted ? t('tab_unmute') : t('tab_mute');
+
+    pill.innerHTML = `
+      <span class="stream-tab-avatar-wrap">${avHtml}<span class="stream-tab-live-dot"></span></span>
+      <span class="stream-tab-name">${escapeHtml(entry.channel_name || entry.channel_login)}</span>
+      <span class="stream-tab-actions">
+        <button type="button" class="stream-tab-btn ${entry.muted ? 'is-muted' : 'is-audio-live'}" data-tab-mute="1" title="${escapeHtml(audioTitle)}">${audioIcon}</button>
+        <button type="button" class="stream-tab-btn is-close" data-tab-close="1" title="${escapeHtml(t('tab_close'))}">${Icons.x(11)}</button>
+      </span>`;
+
+    pill.addEventListener('click', (e) => {
+      if (e.target.closest('[data-tab-mute]')) {
+        e.stopPropagation();
+        toggleStreamTabMute(entry.id);
+        return;
+      }
+      if (e.target.closest('[data-tab-close]')) {
+        e.stopPropagation();
+        closeStreamTab(entry.id);
+        return;
+      }
+      if (entry.isMain) {
+        activateMainStreamTab();
+      } else {
+        activateStreamTab(entry.id);
+      }
+    });
+    pill.addEventListener('auxclick', (e) => {
+      if (e.button === 1) {
+        e.preventDefault();
+        e.stopPropagation();
+        closeStreamTab(entry.id);
+      }
+    });
+    pill.addEventListener('contextmenu', (e) => {
+      showStreamTabContextMenu(e, entry);
+    });
+    bar.appendChild(pill);
+  }
+}
+
+async function activateMainStreamTab() {
+  if (IS_POPOUT_WINDOW) return;
+  await deactivateActiveStreamTab();
+  if (state.activeStream) {
+    state._navigatingFromTabSwitch = true;
+    try {
+      if (state.view !== 'watch' || state.inMiniPlayer) {
+        navigate('watch');
+      }
+    } finally {
+      state._navigatingFromTabSwitch = false;
+    }
+  }
+  renderTopbarStreamTabs();
+}
+
+async function activateStreamTab(tabId) {
+  if (IS_POPOUT_WINDOW || !tabId) return;
+  hideStreamContextMenu();
+  $('searchAutocomplete')?.classList.add('hidden');
+  $('dropsPopover')?.classList.add('hidden');
+  $('whispersPopover')?.classList.add('hidden');
+  $('accountDropdown')?.classList.add('hidden');
+  state._tabOverlayObscured = false;
+  updateTabObscuredVeil();
+  syncStreamTabsBounds();
+  try {
+    const res = await invoke('activate_stream_tab', { id: tabId });
+    if (res) {
+      state.streamTabs = Array.isArray(res.tabs) ? res.tabs : state.streamTabs;
+      state.activeStreamTabId = String(res.activeId || '');
+      renderTopbarStreamTabs();
+    }
+  } catch (_) {}
+}
+
+async function deactivateActiveStreamTab() {
+  if (IS_POPOUT_WINDOW) return;
+  if (!state.activeStreamTabId && !state._tabOverlayObscured) return;
+  state.activeStreamTabId = '';
+  state._tabOverlayObscured = false;
+  updateTabObscuredVeil();
+  try {
+    const res = await invoke('activate_stream_tab', { id: '' });
+    if (res && Array.isArray(res.tabs)) {
+      state.streamTabs = res.tabs;
+    }
+  } catch (_) {}
+  renderTopbarStreamTabs();
+}
+
+async function openStreamInNewTab(stream, { background = false } = {}) {
+  if (IS_POPOUT_WINDOW || !stream || !stream.channel_login) return false;
+  const login = String(stream.channel_login).trim().toLowerCase();
+  if (!login) return false;
+
+  // If this channel is already playing in the main player, focus it instead of duplicating!
+  if (
+    hasMainStreamTabEntry() &&
+    (state.activeStream.channel_login || '').toLowerCase() === login
+  ) {
+    if (!background) await activateMainStreamTab();
+    return true;
+  }
+
+  // If this channel is already open in a WebContentsView tab, activate it!
+  const existing = (state.streamTabs || []).find((tb) => (tb.channel_login || '').toLowerCase() === login);
+  if (existing) {
+    if (!background) await activateStreamTab(existing.id);
+    return true;
+  }
+
+  syncStreamTabsBounds();
+  const theme = document.documentElement.dataset.theme === 'light' ? 'light' : 'dark';
+  try {
+    const res = await invoke('open_stream_tab', {
+      channel_login: login,
+      channel_name: stream.channel_name || login,
+      channel_id: stream.channel_id || '',
+      title: stream.title || '',
+      game_name: stream.game_name || '',
+      avatar_url: stream.avatar_url || state.avatarCache?.[login] || '',
+      viewer_count: stream.viewer_count || 0,
+      started_at: stream.started_at || null,
+      theme,
+      background: Boolean(background),
+    });
+    if (res) {
+      state.streamTabs = Array.isArray(res.tabs) ? res.tabs : state.streamTabs;
+      state.activeStreamTabId = String(res.activeId || '');
+      state._justOpenedTabId = res.id || '';
+      renderTopbarStreamTabs();
+      if (background && !res.already_open) {
+        showToast(t('toast_tab_opened_bg', { name: stream.channel_name || login }));
+      }
+    }
+    return true;
+  } catch (err) {
+    showToast(t('toast_tab_err', { err }));
+    return false;
+  }
+}
+
+async function closeStreamTab(tabId) {
+  if (IS_POPOUT_WINDOW || !tabId) return;
+  if (tabId === '__main__') {
+    const wasViewingMain = !state.activeStreamTabId && state.view === 'watch';
+    stopMainPlayer();
+    if (wasViewingMain && state.streamTabs.length > 0) {
+      await activateStreamTab(state.streamTabs[0].id);
+    } else if (wasViewingMain) {
+      navigate(state.lastNonWatchView || 'dashboard');
+    }
+    renderTopbarStreamTabs();
+    return;
+  }
+  try {
+    const res = await invoke('close_stream_tab', { id: tabId });
+    if (res) {
+      state.streamTabs = Array.isArray(res.tabs) ? res.tabs : [];
+      state.activeStreamTabId = String(res.activeId || '');
+      if (!state.activeStreamTabId && hasMainStreamTabEntry() && state.view !== 'watch') {
+        state._navigatingFromTabSwitch = true;
+        try { navigate('watch'); } finally { state._navigatingFromTabSwitch = false; }
+      }
+      renderTopbarStreamTabs();
+      updateTabObscuredVeil();
+    }
+  } catch (_) {}
+}
+
+function toggleStreamTabMute(tabId) {
+  if (IS_POPOUT_WINDOW || !tabId) return;
+  if (tabId === '__main__') {
+    state.userMuted = !state.userMuted;
+    if (!state.userMuted && safeVolume(state.config?.player?.volume_percent) === 0) {
+      state.config.player.volume_percent = 50;
+    }
+    applyAudioSettings();
+    return;
+  }
+  const entry = (state.streamTabs || []).find((tb) => tb.id === tabId);
+  if (!entry) return;
+  invoke('set_stream_tab_muted', { id: tabId, muted: !entry.muted }).catch(() => {});
+}
+
+function cycleStreamTabs(dir = 1) {
+  const entries = getAllTopbarTabEntries();
+  if (entries.length < 2) return;
+  const curIdx = entries.findIndex((e) => e.active);
+  const nextIdx = curIdx < 0 ? 0 : (curIdx + (dir >= 0 ? 1 : -1) + entries.length) % entries.length;
+  const next = entries[nextIdx];
+  if (!next) return;
+  if (next.isMain) activateMainStreamTab();
+  else activateStreamTab(next.id);
+}
+
+async function handleTabActionFromChild(payload = {}) {
+  const act = String(payload.action || '');
+  if (act === 'focus_search') {
+    $('searchInput')?.focus();
+    $('searchInput')?.select();
+  } else if (act === 'cycle_tab') {
+    cycleStreamTabs(Number(payload.dir) || 1);
+  } else if (act === 'close_tab' && payload.id) {
+    closeStreamTab(String(payload.id));
+  } else if (act === 'browse_category' && payload.name) {
+    await deactivateActiveStreamTab();
+    openBrowseCategory(String(payload.name), String(payload.box_art_url || ''));
+  } else if (act === 'search_tag' && payload.tag) {
+    await deactivateActiveStreamTab();
+    searchByStreamTag(String(payload.tag));
+  } else if (act === 'open_channel' && payload.login) {
+    await deactivateActiveStreamTab();
+    openChannelProfile({
+      login: String(payload.login),
+      display_name: String(payload.display_name || payload.login),
+      channel_id: String(payload.channel_id || ''),
+      avatar_url: String(payload.avatar_url || ''),
+    });
+  }
+}

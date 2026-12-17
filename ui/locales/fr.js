@@ -1054,4 +1054,15 @@ export default {
   set_auto_pip_off: "Désactivé",
   set_auto_pip_minimize: "À la réduction de la fenêtre",
   set_auto_pip_blur: "Au changement d'application (Alt+Tab) ou réduction",
+
+  // Browser-style Stream Tabs
+  tab_open_menu: "Ouvrir dans un nouvel onglet",
+  tab_mute: "Couper le son de cet onglet",
+  tab_unmute: "Réactiver le son de cet onglet",
+  tab_close: "Fermer l'onglet",
+  tab_close_others: "Fermer les autres onglets",
+  tab_detach_popout: "Détacher dans une fenêtre",
+  tab_playing_bg: "Lecture en cours dans cet onglet",
+  toast_tab_opened_bg: "Onglet ouvert en arrière-plan : {name}",
+  toast_tab_err: "Impossible d'ouvrir l'onglet : {err}",
 };
