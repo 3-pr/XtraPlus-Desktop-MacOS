@@ -1422,4 +1422,11 @@ export default {
   cov_per_channel_short: "配信者ごと",
   set_ch_overlay_per_ch: "チャンネルごとに位置を記憶",
   set_ch_overlay_per_ch_desc: "配信者ごとにオーバーレイの位置・サイズ・固定位置を個別に保存します。",
+  set_bg_tab_qual: "バックグラウンドタブの画質",
+  set_bg_tab_qual_desc: "非アクティブな配信タブのGPUと通信量を4秒後に削減します。160p/360p/480pは途切れゼロで切替、音声のみは最大節約ですが復帰時に短い再読込が発生します。",
+  set_bg_tab_keep: "変更しない（デフォルト）",
+  set_bg_tab_160: "160p（最大節約・途切れなし）",
+  set_bg_tab_360: "360p（バランス・途切れなし）",
+  set_bg_tab_480: "480p（途切れなし）",
+  set_bg_tab_audio: "音声のみ（復帰時に短い途切れあり）",
 };

@@ -1076,4 +1076,11 @@ export default {
   cov_per_channel_short: "Par chaîne",
   set_ch_overlay_per_ch: "Mémoriser la position par chaîne",
   set_ch_overlay_per_ch_desc: "Enregistre une position, taille et ancrage différents pour chaque streamer (pratique selon l'emplacement de la webcam).",
+  set_bg_tab_qual: "Qualité des onglets en arrière-plan",
+  set_bg_tab_qual_desc: "Réduit la conso GPU et réseau des onglets inactifs après 4 s. Les modes 160p/360p/480p basculent sans aucune coupure ; Audio uniquement économise au maximum mais entraîne une mini-coupure au retour sur l'onglet.",
+  set_bg_tab_keep: "Inchangée (défaut)",
+  set_bg_tab_160: "160p (éco max, 0 coupure)",
+  set_bg_tab_360: "360p (équilibré, 0 coupure)",
+  set_bg_tab_480: "480p (0 coupure)",
+  set_bg_tab_audio: "Audio uniquement (mini-coupure au retour)",
 };

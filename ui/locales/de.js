@@ -1353,4 +1353,11 @@ export default {
   cov_per_channel_short: "Pro Kanal",
   set_ch_overlay_per_ch: "Position pro Kanal merken",
   set_ch_overlay_per_ch_desc: "Speichert Position, Größe und Verankerung des Overlays getrennt für jeden Streamer.",
+  set_bg_tab_qual: "Qualität von Hintergrund-Tabs",
+  set_bg_tab_qual_desc: "Senkt GPU- und Bandbreitenverbrauch inaktiver Stream-Tabs nach 4 s. 160p/360p/480p wechseln unterbrechungsfrei; Nur Audio spart maximal, lädt aber bei Rückkehr kurz neu.",
+  set_bg_tab_keep: "Unverändert (Standard)",
+  set_bg_tab_160: "160p (max. Ersparnis, 0 Unterbrechung)",
+  set_bg_tab_360: "360p (ausgewogen, 0 Unterbrechung)",
+  set_bg_tab_480: "480p (0 Unterbrechung)",
+  set_bg_tab_audio: "Nur Audio (kurze Unterbrechung bei Rückkehr)",
 };

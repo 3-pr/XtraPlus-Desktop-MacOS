@@ -1432,4 +1432,11 @@ export default {
   cov_per_channel_short: "Kanal bazlı",
   set_ch_overlay_per_ch: "Kanal bazlı düzeni hatırla",
   set_ch_overlay_per_ch_desc: "Her yayıncı için sohbet katmanı konumunu, boyutunu ve sabitlemesini ayrı ayrı kaydeder.",
+  set_bg_tab_qual: "Arka plan sekme kalitesi",
+  set_bg_tab_qual_desc: "Etkin olmayan sekmelerde 4 sn sonra GPU ve veri kullanımını azaltır. 160p/360p/480p kesintisiz geçer; Yalnızca ses en fazla tasarruf sağlar ancak dönüşte kısa bir kesinti olur.",
+  set_bg_tab_keep: "Değişmeden (varsayılan)",
+  set_bg_tab_160: "160p (maks. tasarruf, 0 kesinti)",
+  set_bg_tab_360: "360p (dengeli, 0 kesinti)",
+  set_bg_tab_480: "480p (0 kesinti)",
+  set_bg_tab_audio: "Yalnızca ses (dönüşte kısa kesinti)",
 };

@@ -13206,6 +13206,26 @@ html[data-theme="light"] .stream-tab-pill.active {
 .stream-tab-pill.just-opened {
   animation: streamTabPulse 0.55s ease-out;
 }
+.topbar-stream-tabs.is-reordering {
+  user-select: none;
+}
+.topbar-stream-tabs.is-reordering .stream-tab-pill:not(.is-dragging-tab) {
+  pointer-events: none;
+}
+.stream-tab-pill.is-dragging-tab {
+  z-index: 15;
+  cursor: grabbing !important;
+  background: var(--surface-2) !important;
+  border-color: rgba(var(--accent-rgb), 0.78) !important;
+  color: var(--text) !important;
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.48), 0 0 0 1px rgba(var(--accent-rgb), 0.35) !important;
+  transition: none !important;
+  will-change: transform;
+}
+html[data-theme="light"] .stream-tab-pill.is-dragging-tab {
+  background: #ffffff !important;
+  box-shadow: 0 8px 20px rgba(15, 23, 42, 0.16), 0 0 0 1px rgba(var(--accent-rgb), 0.35) !important;
+}
 
 .stream-tab-avatar-wrap {
   position: relative;

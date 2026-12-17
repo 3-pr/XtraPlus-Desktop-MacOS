@@ -278,6 +278,15 @@ const state = {
   lastActiveStreamTabId: '',
   _tabSeq: 1,
   _justOpenedTabId: '',
+  lastNonZeroVolume: 80,
+  _volBeforeSliderDrag: null,
+  _volBeforeWheelBurst: null,
+  _volWheelBurstTimer: null,
+  _tabIsBackground: false,
+  _bgTabTimer: null,
+  _bgTabCapped: false,
+  _bgSavedQual: null,
+  _bgSavedAudioOnly: false,
   pipRtcPc: null,
   pipRtcBc: null,
   activeHlsUrl: null,
@@ -694,6 +703,10 @@ async function init() {
   mountStaticIcons();
   const boot = await invoke('get_bootstrap');
   state.config = boot.config;
+  const bootVol = Number(boot.config?.player?.volume_percent);
+  if (Number.isFinite(bootVol) && bootVol > 0) {
+    state.lastNonZeroVolume = bootVol;
+  }
   detectWebViewCodecs();
   updateWatchAdblockButton();
   state.proxyPort = boot.proxy_port;
@@ -772,6 +785,8 @@ async function init() {
 
     if (IS_TAB_WINDOW) {
       const cleanupTab = () => {
+        clearTimeout(state._bgTabTimer);
+        state._bgTabTimer = null;
         for (const id of tabIntervals) clearInterval(id);
         while (_tabUnlisteners.length) {
           const fn = _tabUnlisteners.pop();
@@ -783,32 +798,54 @@ async function init() {
       window.__xtraTabApi = {
         loadStream: async (nextStream, opts = {}) => {
           if (!nextStream || !nextStream.channel_login) return;
+          resetTabBackgroundCapState();
           if (opts?.fastHandoff) state._fastHandoffNext = true;
           await openStream(nextStream, { bypassPopoutCheck: true, bypassTabCheck: true });
           notifyTabMetaToParent();
         },
         loadVod: async (nextVod) => {
           if (!nextVod) return;
+          resetTabBackgroundCapState();
           await openVod(nextVod);
           notifyTabMetaToParent();
         },
         setMuted: (muted) => {
           const want = Boolean(muted);
-          state.userMuted = want;
-          if (!want && safeVolume(state.config?.player?.volume_percent) === 0) {
-            state.config.player.volume_percent = 50;
+          if (want) {
+            const curVol = safeVolume(state.config?.player?.volume_percent);
+            if (curVol > 0) state.lastNonZeroVolume = curVol;
+            state.userMuted = true;
+          } else {
+            state.userMuted = false;
+            if (safeVolume(state.config?.player?.volume_percent) === 0) {
+              const restored = state.lastNonZeroVolume > 0 ? state.lastNonZeroVolume : 50;
+              state.config.player.volume_percent = restored;
+              if (state.config?.player?.per_streamer_volume && state.activeStream?.channel_login) {
+                invoke('set_streamer_volume', { login: state.activeStream.channel_login, volume: restored }).catch(() => {});
+              }
+            }
           }
           applyAudioSettings();
           notifyTabMetaToParent();
         },
+        setBackground: (isBg) => {
+          setTabBackgroundState(Boolean(isBg));
+        },
         syncConfig: (nextCfg) => {
           if (!nextCfg || typeof nextCfg !== 'object') return;
-          state.config = { ...state.config, ...nextCfg };
+          // NEVER overwrite this tab's independent live volume from another tab's persistConfig()!
+          const localVol = state.config?.player?.volume_percent;
+          const mergedPlayer = { ...(state.config?.player || {}), ...(nextCfg.player || {}) };
+          if (typeof localVol === 'number' && Number.isFinite(localVol)) {
+            mergedPlayer.volume_percent = localVol;
+          }
+          state.config = { ...state.config, ...nextCfg, player: mergedPlayer };
           applyLanguageFromConfig();
           applyThemeFromConfig();
           applyEnhancedSharpness();
           applyHudButtonVisibility();
           applyChatPlacement();
+          applyBackgroundTabPolicyNow();
         },
         onChatEvent: (payload) => {
           window.__xtraHandleChatEvent?.(payload);
@@ -854,7 +891,12 @@ async function init() {
       if (sess.audio_only) {
         setAudioOnlyMode(true);
       }
-      if (IS_TAB_WINDOW) notifyTabMetaToParent();
+      if (IS_TAB_WINDOW) {
+        notifyTabMetaToParent();
+        if (sess.start_in_background) {
+          setTabBackgroundState(true);
+        }
+      }
     }
     return;
   }
@@ -6483,7 +6525,9 @@ async function openStream(stream, opts = {}) {
     invoke('get_streamer_volume', { login: loginSnap })
       .then((savedVol) => {
         if (state._openStreamGen === openGen && typeof savedVol === 'number' && Number.isFinite(savedVol)) {
+          if (savedVol > 0) state.lastNonZeroVolume = savedVol;
           state.config.player.volume_percent = savedVol;
+          if (savedVol === 0) state.userMuted = true;
           applyAudioSettings();
         }
       })
@@ -8425,6 +8469,9 @@ function startHlsPlayback(playlistUrl, isVod) {
         qBtn.classList.remove('low-res');
       }
       renderAudioOnlyOverlay();
+    }
+    if (IS_TAB_WINDOW && state._tabIsBackground && !state._bgTabTimer) {
+      applyBackgroundTabPolicyNow();
     }
     applyAudioSettings();
     video.playbackRate = state.playbackSpeed;
@@ -19602,6 +19649,7 @@ function buildSettingsSearchIndex() {
     { key: 'sharpness', cat: 'player', sub: 'video', title: t('set_sharpness'), desc: t('set_sharpness_desc'), crumb: crumb('player', 'set_sub_video') },
     { key: 'card_prev', cat: 'player', sub: 'video', title: t('set_card_prev'), desc: t('set_card_prev_desc'), crumb: crumb('player', 'set_sub_video') },
     { key: 'auto_pip', cat: 'player', sub: 'video', title: t('set_auto_pip'), desc: t('set_auto_pip_desc'), crumb: crumb('player', 'set_sub_video') },
+    { key: 'bg_tab_quality', cat: 'player', sub: 'video', title: t('set_bg_tab_qual'), desc: t('set_bg_tab_qual_desc'), crumb: crumb('player', 'set_sub_video') },
     // Player - Audio
     { key: 'norm', cat: 'player', sub: 'audio', title: t('set_norm'), desc: t('set_norm_desc'), crumb: crumb('player', 'set_sub_audio') },
     { key: 'boost200', cat: 'player', sub: 'audio', title: t('set_boost200'), desc: t('set_boost200_desc'), crumb: crumb('player', 'set_sub_audio') },
@@ -20880,6 +20928,23 @@ function renderSettingsPane() {
             'auto_pip'
           );
         })()}
+        ${(() => {
+          const bgQ = String(c.player.bg_tab_quality || 'keep').toLowerCase();
+          return settingRow(
+            Icons.tabs(15),
+            'tone-green',
+            escapeHtml(t('set_bg_tab_qual')),
+            escapeHtml(t('set_bg_tab_qual_desc')),
+            `<select id="setBgTabQuality" class="pro-select">
+              <option value="keep" ${bgQ === 'keep' ? 'selected' : ''}>${escapeHtml(t('set_bg_tab_keep'))}</option>
+              <option value="160" ${bgQ === '160' ? 'selected' : ''}>${escapeHtml(t('set_bg_tab_160'))}</option>
+              <option value="360" ${bgQ === '360' ? 'selected' : ''}>${escapeHtml(t('set_bg_tab_360'))}</option>
+              <option value="480" ${bgQ === '480' ? 'selected' : ''}>${escapeHtml(t('set_bg_tab_480'))}</option>
+              <option value="audio" ${bgQ === 'audio' ? 'selected' : ''}>${escapeHtml(t('set_bg_tab_audio'))}</option>
+            </select>`,
+            'bg_tab_quality'
+          );
+        })()}
       </div>`;
     } else if (sub === 'audio') {
       bodyHtml = `<div class="settings-group">
@@ -21098,6 +21163,11 @@ function renderSettingsPane() {
       const val = String(e.target.value || 'off').toLowerCase();
       c.player.auto_pip_mode = val === 'minimize' || val === 'blur' ? val : 'off';
       state.autoPipDismissedUntilFocus = false;
+      await persistConfig();
+    });
+    $('setBgTabQuality')?.addEventListener('change', async (e) => {
+      const val = String(e.target.value || 'keep').toLowerCase();
+      c.player.bg_tab_quality = ['keep', '160', '360', '480', 'audio'].includes(val) ? val : 'keep';
       await persistConfig();
     });
     $('setMsQualityProfile')?.addEventListener('change', async (e) => {
@@ -26565,16 +26635,53 @@ function bindEvents() {
     state.dvrPreviewCleanupTimer = setTimeout(() => destroyDvrPreviewPlayer(), 4000);
   });
 
-  // Fixed Volume Mute + Custom Sleek Slider + Mouse Wheel OSD (0% NEVER jumps back!)
-  $('btnMute').onclick = () => {
-    state.userMuted = !state.userMuted;
+  // Fixed Volume Mute + Custom Sleek Slider + Mouse Wheel OSD (remembers last non-zero volume!)
+  const togglePlayerMuteWithRestore = () => {
+    const curVol = safeVolume(state.config?.player?.volume_percent);
+    const isEffectivelyMuted = Boolean(state.userMuted || curVol === 0);
+    if (isEffectivelyMuted) {
+      state.userMuted = false;
+      if (curVol === 0) {
+        const restored = state.lastNonZeroVolume > 0 ? state.lastNonZeroVolume : 50;
+        state.config.player.volume_percent = restored;
+        if (state.config?.player?.per_streamer_volume && state.activeStream?.channel_login) {
+          invoke('set_streamer_volume', { login: state.activeStream.channel_login, volume: restored }).catch(() => {});
+        }
+      }
+    } else {
+      if (curVol > 0) state.lastNonZeroVolume = curVol;
+      state.userMuted = true;
+    }
     applyAudioSettings();
+  };
+
+  $('btnMute').onclick = () => {
+    togglePlayerMuteWithRestore();
     showMainVolumeOsd(safeVolume(state.config.player.volume_percent), state.userMuted);
   };
 
   let volGroupTimer = null;
-  const applyVolumeValue = (rawVal, withOsd = false) => {
+  const applyVolumeValue = (rawVal, withOsd = false, source = 'slider') => {
     const val = safeVolume(rawVal);
+    const prevVol = safeVolume(state.config.player.volume_percent);
+    if (val > 0) {
+      if (source === 'slider' && state._volBeforeSliderDrag != null) {
+        // Wait until pointerup to overwrite lastNonZeroVolume if dragging all the way to 0
+      } else if (source === 'wheel' && state._volBeforeWheelBurst != null && val < prevVol) {
+        // Keep the pre-burst volume remembered while scrolling down continuously
+      } else {
+        state.lastNonZeroVolume = val;
+      }
+    } else {
+      // Dropped to 0%: preserve the volume from BEFORE the drag/wheel gesture so unmuting restores it cleanly!
+      if (source === 'slider' && state._volBeforeSliderDrag > 0) {
+        state.lastNonZeroVolume = state._volBeforeSliderDrag;
+      } else if (source === 'wheel' && state._volBeforeWheelBurst > 0) {
+        state.lastNonZeroVolume = state._volBeforeWheelBurst;
+      } else if (prevVol > 0) {
+        state.lastNonZeroVolume = prevVol;
+      }
+    }
     state.config.player.volume_percent = val;
     state.userMuted = val === 0;
     applyAudioSettings();
@@ -26593,7 +26700,21 @@ function bindEvents() {
     persistConfig();
   };
 
-  $('volumeSlider').oninput = (e) => applyVolumeValue(e.target.value, false);
+  const volSliderEl = $('volumeSlider');
+  if (volSliderEl) {
+    volSliderEl.addEventListener('pointerdown', () => {
+      const cur = state.userMuted ? 0 : safeVolume(state.config?.player?.volume_percent);
+      state._volBeforeSliderDrag = cur > 0 ? cur : (state.lastNonZeroVolume > 0 ? state.lastNonZeroVolume : null);
+    });
+    const finishSliderDrag = () => {
+      const cur = safeVolume(state.config?.player?.volume_percent);
+      if (cur > 0) state.lastNonZeroVolume = cur;
+      state._volBeforeSliderDrag = null;
+    };
+    volSliderEl.addEventListener('pointerup', finishSliderDrag);
+    volSliderEl.addEventListener('change', finishSliderDrag);
+    volSliderEl.oninput = (e) => applyVolumeValue(e.target.value, false, 'slider');
+  }
 
   $('videoStage').addEventListener('mousemove', (e) => {
     if (!state.loupeEnabled) return;
@@ -26620,9 +26741,18 @@ function bindEvents() {
       const wheelStep = Math.max(1, Number(state.config?.player?.wheel_volume_step) || 5);
       const maxVol = state.config?.player?.audio_boost_200 ? 200 : 100;
       const cur = state.userMuted ? 0 : Math.min(maxVol, safeVolume($('volumeSlider').value));
+      if (state._volBeforeWheelBurst == null && cur > 0) {
+        state._volBeforeWheelBurst = cur;
+      }
+      clearTimeout(state._volWheelBurstTimer);
+      state._volWheelBurstTimer = setTimeout(() => {
+        const settled = safeVolume(state.config?.player?.volume_percent);
+        if (settled > 0) state.lastNonZeroVolume = settled;
+        state._volBeforeWheelBurst = null;
+      }, 850);
       const step = e.deltaY < 0 ? wheelStep : -wheelStep;
       const next = Math.max(0, Math.min(maxVol, cur + step));
-      applyVolumeValue(next, true);
+      applyVolumeValue(next, true, 'wheel');
     },
     { passive: false }
   );
@@ -27360,7 +27490,14 @@ function bindEvents() {
       syncPipUi();
     };
     btnMute.onclick = () => {
-      state.userMuted = !state.userMuted;
+      const curVol = safeVolume(state.config?.player?.volume_percent);
+      if (state.userMuted || curVol === 0) {
+        state.userMuted = false;
+        if (curVol === 0) state.config.player.volume_percent = state.lastNonZeroVolume > 0 ? state.lastNonZeroVolume : 50;
+      } else {
+        if (curVol > 0) state.lastNonZeroVolume = curVol;
+        state.userMuted = true;
+      }
       applyAudioSettings();
       const eff = state.userMuted ? 0 : Math.round(safeVolume(state.config.player.volume_percent));
       flashOsd(state.userMuted ? t('muted') : `${eff}%`);
@@ -27368,6 +27505,7 @@ function bindEvents() {
     volSlider.oninput = (e) => {
       const maxVol = state.config?.player?.audio_boost_200 ? 200 : 100;
       const v = Math.max(0, Math.min(maxVol, Number(e.target.value) || 0));
+      if (v > 0) state.lastNonZeroVolume = v;
       state.config.player.volume_percent = v;
       state.userMuted = v === 0;
       applyAudioSettings();
@@ -30478,13 +30616,142 @@ async function openStreamInNewWindow(
 window.addEventListener('DOMContentLoaded', init);
 
 // ==================== BROWSER-STYLE STREAM TABS CONTROLLER (SAME-ORIGIN IFRAMES) ====================
+function resetTabBackgroundCapState() {
+  clearTimeout(state._bgTabTimer);
+  state._bgTabTimer = null;
+  state._bgTabCapped = false;
+  state._bgSavedQual = null;
+  state._bgSavedAudioOnly = false;
+}
+
+function pickBackgroundCapLevelIdx(levels, maxHeight) {
+  if (!Array.isArray(levels) || !levels.length) return -1;
+  const hit = pickHighestVideoLevel(levels, maxHeight);
+  if (hit >= 0) return hit;
+  // Fallback to lowest available non-audio video level
+  let lowestIdx = -1;
+  let lowestH = Infinity;
+  for (let i = 0; i < levels.length; i++) {
+    const h = levels[i]?.height || 0;
+    const isAudio = h === 0 || /audio/i.test(levels[i]?.name || '');
+    if (!isAudio && h > 0 && h < lowestH) {
+      lowestH = h;
+      lowestIdx = i;
+    }
+  }
+  return lowestIdx;
+}
+
+function applyBackgroundTabPolicyNow() {
+  if (!IS_TAB_WINDOW) return;
+  clearTimeout(state._bgTabTimer);
+  state._bgTabTimer = null;
+  const mode = String(state.config?.player?.bg_tab_quality || 'keep').toLowerCase();
+
+  // Foreground OR user switched setting back to "keep": restore full quality / video seamlessly!
+  if (!state._tabIsBackground || mode === 'keep') {
+    if (state._bgTabCapped) {
+      state._bgTabCapped = false;
+      const saved = state._bgSavedQual;
+      state._bgSavedQual = null;
+      const hls = state.hls;
+      if (hls && Array.isArray(hls.levels) && hls.levels.length) {
+        hls.autoLevelCapping = typeof saved?.autoLevelCapping === 'number' ? saved.autoLevelCapping : -1;
+        if (saved?.liveAutoQuality !== false && state.liveAutoQuality) {
+          const topIdx = pickHighestVideoLevel(hls.levels, Infinity);
+          if (topIdx >= 0) {
+            hls.nextLevel = topIdx;
+            hls.nextLoadLevel = topIdx;
+          } else {
+            hls.nextLevel = -1;
+          }
+        } else if (typeof saved?.currentLevel === 'number' && saved.currentLevel >= 0 && saved.currentLevel < hls.levels.length) {
+          hls.nextLevel = saved.currentLevel;
+          hls.nextLoadLevel = saved.currentLevel;
+        } else {
+          hls.nextLevel = -1;
+        }
+      }
+    }
+    if (state._bgSavedAudioOnly) {
+      state._bgSavedAudioOnly = false;
+      if (state.audioOnlyMode && state.activeStream && !state.isChannelOffline) {
+        setAudioOnlyMode(false);
+      }
+    }
+    return;
+  }
+
+  // Background active and mode !== 'keep': skip VODs, offline streams, or Swap ad breaks
+  if (!state.activeStream || state.isVod || state.isChannelOffline || state.swapBackupActive || state.swapHidingAd) {
+    return;
+  }
+
+  if (mode === 'audio') {
+    if (state._bgTabCapped) {
+      state._bgTabCapped = false;
+      state._bgSavedQual = null;
+    }
+    if (!state.audioOnlyMode) {
+      state._bgSavedAudioOnly = true;
+      setAudioOnlyMode(true);
+    }
+    return;
+  }
+
+  // Zero-cut video resolution cap via hls.js nextLevel + autoLevelCapping (0 ms audio cut!)
+  if (state._bgSavedAudioOnly) {
+    state._bgSavedAudioOnly = false;
+    if (state.audioOnlyMode) setAudioOnlyMode(false);
+  }
+  const capHeight = Number(mode);
+  const hls = state.hls;
+  if (!hls || !Array.isArray(hls.levels) || !hls.levels.length || !Number.isFinite(capHeight) || capHeight <= 0) {
+    return;
+  }
+  const capIdx = pickBackgroundCapLevelIdx(hls.levels, capHeight);
+  if (capIdx < 0) return;
+  if (!state._bgTabCapped) {
+    state._bgSavedQual = {
+      liveAutoQuality: Boolean(state.liveAutoQuality),
+      currentLevel: typeof hls.currentLevel === 'number' ? hls.currentLevel : -1,
+      autoLevelCapping: typeof hls.autoLevelCapping === 'number' ? hls.autoLevelCapping : -1,
+    };
+  }
+  state._bgTabCapped = true;
+  hls.autoLevelCapping = capIdx;
+  hls.nextLevel = capIdx;
+  hls.nextLoadLevel = capIdx;
+}
+
+function setTabBackgroundState(isBg) {
+  if (!IS_TAB_WINDOW) return;
+  const next = Boolean(isBg);
+  state._tabIsBackground = next;
+  clearTimeout(state._bgTabTimer);
+  state._bgTabTimer = null;
+  if (!next) {
+    applyBackgroundTabPolicyNow();
+    return;
+  }
+  const mode = String(state.config?.player?.bg_tab_quality || 'keep').toLowerCase();
+  if (mode === 'keep') return;
+  // Wait 4s before stepping down so quick tab peeks never churn quality
+  state._bgTabTimer = setTimeout(() => {
+    state._bgTabTimer = null;
+    if (state._tabIsBackground) applyBackgroundTabPolicyNow();
+  }, 4000);
+}
+
 function notifyTabMetaToParent(isFirstFrame = false) {
   if (!IS_TAB_WINDOW || !TAB_ID) return;
   const bridge = getTabParentBridge();
   if (!bridge) return;
   const s = state.activeStream;
   const v = $('mainVideo');
-  const vol = safeVolume(state.config?.player?.volume_percent);
+  const maxVol = state.config?.player?.audio_boost_200 ? 200 : 100;
+  const vol = Math.min(maxVol, safeVolume(state.config?.player?.volume_percent));
+  const effVol = state.userMuted ? 0 : vol;
   bridge.syncMeta(TAB_ID, {
     channel_login: (s?.channel_login || '').toLowerCase(),
     channel_name: s?.channel_name || s?.channel_login || '',
@@ -30495,7 +30762,7 @@ function notifyTabMetaToParent(isFirstFrame = false) {
     viewer_count: Number(s?.viewer_count) || 0,
     is_live: Boolean(!state.isVod && !state.isChannelOffline),
     is_vod: Boolean(state.isVod),
-    muted: Boolean(state.userMuted || vol === 0),
+    muted: Boolean(state.userMuted || effVol === 0),
     playing: Boolean(s && !state.isChannelOffline && !state.audioOnlyMode && v && !v.paused && !v.ended),
     firstFrame: Boolean(isFirstFrame),
   });
@@ -30529,6 +30796,9 @@ function showStreamTabStageFor(tabId) {
   for (const tb of state.streamTabs) {
     const isAct = tb.id === tab.id;
     tb.iframe?.classList.toggle('is-active', isAct);
+    try {
+      tb.iframe?.contentWindow?.__xtraTabApi?.setBackground?.(!isAct);
+    } catch (_) {}
   }
   document.documentElement.classList.toggle('is-tab-theatre', Boolean(tab.theatre));
   try {
@@ -30554,6 +30824,9 @@ function hideStreamTabsStageForBackground() {
   document.documentElement.classList.remove('is-tab-theatre');
   for (const tb of state.streamTabs || []) {
     tb.iframe?.classList.remove('is-active');
+    try {
+      tb.iframe?.contentWindow?.__xtraTabApi?.setBackground?.(true);
+    } catch (_) {}
   }
   renderTopbarStreamTabs();
 }
@@ -30672,7 +30945,12 @@ function initStreamTabsController() {
     },
     syncConfigFromTab: (fromTabId, nextCfg) => {
       if (!nextCfg || typeof nextCfg !== 'object') return;
-      state.config = { ...state.config, ...nextCfg };
+      const mainVol = state.config?.player?.volume_percent;
+      const mergedPlayer = { ...(state.config?.player || {}), ...(nextCfg.player || {}) };
+      if (typeof mainVol === 'number' && Number.isFinite(mainVol)) {
+        mergedPlayer.volume_percent = mainVol;
+      }
+      state.config = { ...state.config, ...nextCfg, player: mergedPlayer };
       applyThemeFromConfig();
       for (const tb of state.streamTabs || []) {
         if (tb.id !== fromTabId) {
@@ -30772,11 +31050,188 @@ function showStreamTabContextMenu(e, entry) {
   }
 }
 
+function attachStreamTabDragReorder(bar, pill, tabId) {
+  pill.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    if (e.target.closest('[data-tab-mute], [data-tab-close]')) return;
+    if ((state.streamTabs || []).length < 2) return;
+
+    const pointerId = e.pointerId;
+    const startClientX = e.clientX;
+    let originLeft = pill.getBoundingClientRect().left;
+    const grabOffsetInPill = startClientX - originLeft;
+    let dragging = false;
+    let currentDx = 0;
+    let autoScrollRaf = 0;
+    let lastClientX = e.clientX;
+
+    const applyTransform = () => {
+      const barRect = bar.getBoundingClientRect();
+      const baseLeft = originLeft;
+      const w = pill.offsetWidth;
+      const minDx = barRect.left - baseLeft;
+      const maxDx = barRect.right - (baseLeft + w);
+      const clamped = Math.max(minDx, Math.min(maxDx, currentDx));
+      pill.style.transform = `translateX(${Math.round(clamped)}px)`;
+    };
+
+    const maybeSwapWithSiblings = () => {
+      const pills = Array.from(bar.querySelectorAll('.stream-tab-pill'));
+      const curIdx = pills.indexOf(pill);
+      if (curIdx < 0) return;
+      const dragRect = pill.getBoundingClientRect();
+      const dragCenter = dragRect.left + dragRect.width / 2;
+
+      let targetIdx = curIdx;
+      for (let i = 0; i < pills.length; i++) {
+        if (i === curIdx) continue;
+        const r = pills[i].getBoundingClientRect();
+        const mid = r.left + r.width / 2;
+        if (i < curIdx && dragCenter < mid) {
+          targetIdx = i;
+          break;
+        }
+        if (i > curIdx && dragCenter > mid) {
+          targetIdx = i;
+        }
+      }
+      if (targetIdx === curIdx) return;
+
+      // FLIP: snapshot sibling positions BEFORE DOM reorder
+      const beforeLefts = new Map();
+      for (const sib of pills) {
+        if (sib !== pill) beforeLefts.set(sib, sib.getBoundingClientRect().left);
+      }
+
+      const oldLayoutLeft = originLeft;
+      if (targetIdx < curIdx) {
+        bar.insertBefore(pill, pills[targetIdx]);
+      } else {
+        bar.insertBefore(pill, pills[targetIdx].nextSibling);
+      }
+
+      // Sync state.streamTabs array order cleanly
+      const arrIdx = state.streamTabs.findIndex((t) => t.id === tabId);
+      if (arrIdx >= 0 && arrIdx !== targetIdx) {
+        const [moved] = state.streamTabs.splice(arrIdx, 1);
+        state.streamTabs.splice(targetIdx, 0, moved);
+      }
+
+      // Recompute dragged pill's new natural layout origin so it stays glued under cursor with 0 jump
+      const savedTf = pill.style.transform;
+      pill.style.transform = 'none';
+      const newLayoutLeft = pill.getBoundingClientRect().left;
+      pill.style.transform = savedTf;
+      const layoutShift = newLayoutLeft - oldLayoutLeft;
+      originLeft = newLayoutLeft;
+      currentDx -= layoutShift;
+      applyTransform();
+
+      // FLIP animate moved siblings smoothly into their new slots!
+      for (const [sib, beforeL] of beforeLefts.entries()) {
+        const afterL = sib.getBoundingClientRect().left;
+        const delta = beforeL - afterL;
+        if (Math.abs(delta) < 1) continue;
+        sib.style.transition = 'none';
+        sib.style.transform = `translateX(${Math.round(delta)}px)`;
+        void sib.offsetWidth;
+        sib.style.transition = 'transform 190ms cubic-bezier(0.2, 0.85, 0.25, 1)';
+        sib.style.transform = '';
+        const clearSib = () => {
+          sib.style.transition = '';
+          sib.removeEventListener('transitionend', clearSib);
+        };
+        sib.addEventListener('transitionend', clearSib);
+      }
+    };
+
+    const tickEdgeAutoScroll = () => {
+      autoScrollRaf = 0;
+      if (!dragging) return;
+      const barRect = bar.getBoundingClientRect();
+      const edgeZone = 28;
+      let scrollDelta = 0;
+      if (lastClientX < barRect.left + edgeZone && bar.scrollLeft > 0) {
+        scrollDelta = -7;
+      } else if (lastClientX > barRect.right - edgeZone && bar.scrollLeft + bar.clientWidth < bar.scrollWidth) {
+        scrollDelta = 7;
+      }
+      if (scrollDelta !== 0) {
+        const prevScroll = bar.scrollLeft;
+        bar.scrollLeft += scrollDelta;
+        const actual = bar.scrollLeft - prevScroll;
+        if (actual !== 0) {
+          originLeft -= actual;
+          currentDx += actual;
+          applyTransform();
+          maybeSwapWithSiblings();
+        }
+        autoScrollRaf = requestAnimationFrame(tickEdgeAutoScroll);
+      }
+    };
+
+    const onMove = (ev) => {
+      if (ev.pointerId !== pointerId) return;
+      lastClientX = ev.clientX;
+      const rawDx = ev.clientX - startClientX;
+      if (!dragging) {
+        if (Math.abs(rawDx) < 5) return;
+        dragging = true;
+        pill._suppressNextClick = true;
+        originLeft = pill.getBoundingClientRect().left;
+        try { pill.setPointerCapture(pointerId); } catch (_) {}
+        bar.classList.add('is-reordering');
+        pill.classList.add('is-dragging-tab');
+      }
+      currentDx = (ev.clientX - grabOffsetInPill) - originLeft;
+      applyTransform();
+      maybeSwapWithSiblings();
+      if (!autoScrollRaf) {
+        const barRect = bar.getBoundingClientRect();
+        if (ev.clientX < barRect.left + 28 || ev.clientX > barRect.right - 28) {
+          autoScrollRaf = requestAnimationFrame(tickEdgeAutoScroll);
+        }
+      }
+    };
+
+    const cleanupDrag = (ev) => {
+      if (ev && ev.pointerId !== pointerId) return;
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', cleanupDrag);
+      window.removeEventListener('pointercancel', cleanupDrag);
+      if (autoScrollRaf) {
+        cancelAnimationFrame(autoScrollRaf);
+        autoScrollRaf = 0;
+      }
+      if (!dragging) return;
+      dragging = false;
+      try { pill.releasePointerCapture(pointerId); } catch (_) {}
+
+      // Smoothly glide dragged tab into its final resting slot
+      pill.style.transition = 'transform 165ms cubic-bezier(0.2, 0.85, 0.25, 1)';
+      pill.style.transform = 'translateX(0px)';
+      setTimeout(() => {
+        pill.style.transition = '';
+        pill.style.transform = '';
+        pill.classList.remove('is-dragging-tab');
+        bar.classList.remove('is-reordering');
+        renderMainNav();
+        setTimeout(() => { pill._suppressNextClick = false; }, 30);
+      }, 170);
+    };
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', cleanupDrag);
+    window.addEventListener('pointercancel', cleanupDrag);
+  });
+}
+
 function renderTopbarStreamTabs() {
   if (IS_POPOUT_WINDOW) return;
   const bar = $('topbarStreamTabs');
   const topbar = document.querySelector('.topbar');
   if (!bar || !topbar) return;
+  if (bar.classList.contains('is-reordering')) return;
 
   const entries = state.streamTabs || [];
   if (entries.length === 0) {
@@ -30797,6 +31252,7 @@ function renderTopbarStreamTabs() {
     const isActive = Boolean(state.activeStreamTabId && entry.id === state.activeStreamTabId && state.view === 'watch');
     const pill = document.createElement('div');
     pill.className = `stream-tab-pill${isActive ? ' active' : ''}${pulseId && pulseId === entry.id ? ' just-opened' : ''}`;
+    pill.dataset.tabId = entry.id;
     pill.setAttribute('role', 'tab');
     pill.setAttribute('aria-selected', isActive ? 'true' : 'false');
     pill.title = entry.game_name
@@ -30820,6 +31276,11 @@ function renderTopbarStreamTabs() {
       </span>`;
 
     pill.addEventListener('click', (e) => {
+      if (pill._suppressNextClick) {
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
       if (e.target.closest('[data-tab-mute]')) {
         e.stopPropagation();
         toggleStreamTabMute(entry.id);
@@ -30842,6 +31303,7 @@ function renderTopbarStreamTabs() {
     pill.addEventListener('contextmenu', (e) => {
       showStreamTabContextMenu(e, entry);
     });
+    attachStreamTabDragReorder(bar, pill, entry.id);
     bar.appendChild(pill);
   }
 }
@@ -31011,6 +31473,7 @@ function openStreamInNewTab(stream, { background = false, fastHandoff = false } 
       is_live: stream.is_live !== false,
       fast_handoff: Boolean(fastHandoff),
       initial_muted: false,
+      start_in_background: Boolean(background),
       stream,
     },
     { background }

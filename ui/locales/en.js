@@ -1076,4 +1076,11 @@ export default {
   cov_per_channel_short: "Per channel",
   set_ch_overlay_per_ch: "Remember layout per channel",
   set_ch_overlay_per_ch_desc: "Saves a separate overlay position, size, and anchor for each streamer (handy for different webcam layouts).",
+  set_bg_tab_qual: "Background tabs quality",
+  set_bg_tab_qual_desc: "Reduces GPU and bandwidth usage on inactive stream tabs after 4s. 160p/360p/480p switch seamlessly with 0 audio cut; Audio-only saves maximum bandwidth with a brief reload when returning to the tab.",
+  set_bg_tab_keep: "Unchanged (default)",
+  set_bg_tab_160: "160p (max savings, 0 cut)",
+  set_bg_tab_360: "360p (balanced, 0 cut)",
+  set_bg_tab_480: "480p (0 cut)",
+  set_bg_tab_audio: "Audio only (brief cut when returning)",
 };

@@ -1447,4 +1447,11 @@ export default {
   cov_per_channel_short: "Por canle",
   set_ch_overlay_per_ch: "Lembrar posición por canle",
   set_ch_overlay_per_ch_desc: "Garda unha posición, tamaño e ancoraxe distintos para cada streamer.",
+  set_bg_tab_qual: "Calidade das lapelas en segundo plano",
+  set_bg_tab_qual_desc: "Reduce o uso de GPU e rede nas lapelas inactivas tras 4 s. 160p/360p/480p cambian sen cortes; Só audio aforra ao máximo cun breve corte ao volver.",
+  set_bg_tab_keep: "Sen cambios (predeterminado)",
+  set_bg_tab_160: "160p (aforro máx., 0 cortes)",
+  set_bg_tab_360: "360p (equilibrado, 0 cortes)",
+  set_bg_tab_480: "480p (0 cortes)",
+  set_bg_tab_audio: "Só audio (breve corte ao volver)",
 };
