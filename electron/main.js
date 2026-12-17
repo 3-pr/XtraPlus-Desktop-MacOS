@@ -169,8 +169,10 @@ function attachInputContextMenu(win) {
 let pipSession = null;
 let pipResizeSession = null;
 let lastPipBounds = null;
+let lastNormalMainBounds = null;
 let pendingPipOpen = null;
 let autoPipBlurTimer = null;
+let autoPipMinimizeTimer = null;
 const popoutWindows = new Map();
 const popoutIconCache = new Map(); // avatarUrl -> { image, icoPath }
 let popoutSeq = 1;
@@ -743,6 +745,65 @@ function handleSyncDesktopPrefs(args = {}) {
   return { ok: true };
 }
 
+function updateLastNormalMainBounds(win) {
+  if (!win || win.isDestroyed() || win.isMinimized()) return;
+  try {
+    const b = win.getBounds();
+    if (b && b.width >= 200 && b.height >= 120 && b.x > -10000 && b.y > -10000) {
+      lastNormalMainBounds = { ...b };
+    }
+  } catch (_) {}
+}
+
+function getSafeMainDisplay() {
+  try {
+    if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isMinimized()) {
+      const b = mainWindow.getBounds();
+      if (b && b.width >= 200 && b.height >= 120 && b.x > -10000 && b.y > -10000) {
+        lastNormalMainBounds = { ...b };
+        return screen.getDisplayMatching(b);
+      }
+    }
+    if (lastNormalMainBounds) {
+      return screen.getDisplayMatching(lastNormalMainBounds);
+    }
+  } catch (_) {}
+  return screen.getPrimaryDisplay();
+}
+
+function isValidPipBounds(b) {
+  if (!b || !Number.isFinite(b.width) || !Number.isFinite(b.height)) return false;
+  if (!Number.isFinite(b.x) || !Number.isFinite(b.y)) return false;
+  if (b.x < -10000 || b.y < -10000) return false;
+  if (b.width < 256 || b.height < 144) return false;
+  try {
+    const disp = screen.getDisplayMatching(b) || screen.getPrimaryDisplay();
+    const wa = disp.workArea;
+    if (b.width > Math.round(wa.width * 0.85) || b.height > Math.round(wa.height * 0.85)) return false;
+    return true;
+  } catch (_) {
+    return b.width <= 1280 && b.height <= 800;
+  }
+}
+
+function enforcePipBounds(win, b) {
+  if (!win || win.isDestroyed() || !b) return;
+  if (!Number.isFinite(b.width) || !Number.isFinite(b.height)) return;
+  try {
+    if (win.isMaximized()) win.unmaximize();
+  } catch (_) {}
+  try {
+    const target = {
+      x: Math.round(b.x),
+      y: Math.round(b.y),
+      width: Math.round(b.width),
+      height: Math.round(b.height),
+    };
+    win.setBounds(target, false);
+    win.setContentSize(target.width, target.height);
+  } catch (_) {}
+}
+
 function revealPipWindow(win) {
   if (!win || win.isDestroyed() || win._pipRevealed) return;
   win._pipRevealed = true;
@@ -750,21 +811,66 @@ function revealPipWindow(win) {
     clearTimeout(win._pipRevealTimer);
     win._pipRevealTimer = null;
   }
-  const b = win._pipTargetBounds;
-  if (b && Number.isFinite(b.width) && Number.isFinite(b.height)) {
-    try {
-      win.setBounds(b, false);
-      win.setContentSize(b.width, b.height);
-    } catch (_) {}
+  if (win._pipSettleTimer) {
+    clearTimeout(win._pipSettleTimer);
+    win._pipSettleTimer = null;
   }
+  const b = win._pipTargetBounds;
+  try {
+    win.setOpacity(0);
+  } catch (_) {}
+  enforcePipBounds(win, b);
   try {
     if (win._pipIsAuto) {
       win.showInactive();
     } else {
       win.show();
     }
-    win.setAlwaysOnTop(true, 'floating');
   } catch (_) {}
+  // Re-enforce right after ShowWindow: on Windows, SW_SHOWNOACTIVATE from a minimized opener
+  // can temporarily expand a frameless popup HWND to the opener's restored size.
+  enforcePipBounds(win, b);
+
+  let checks = 0;
+  const settleAndRevealOpacity = () => {
+    win._pipSettleTimer = null;
+    if (!win || win.isDestroyed()) return;
+    const target = win._pipTargetBounds || b;
+    if (target) {
+      let cur = null;
+      try {
+        cur = win.getBounds();
+      } catch (_) {}
+      const wrong =
+        !cur ||
+        win.isMaximized() ||
+        Math.abs(cur.width - target.width) > 3 ||
+        Math.abs(cur.height - target.height) > 3 ||
+        Math.abs(cur.x - target.x) > 8 ||
+        Math.abs(cur.y - target.y) > 8;
+      if (wrong && checks < 8) {
+        checks += 1;
+        enforcePipBounds(win, target);
+        win._pipSettleTimer = setTimeout(settleAndRevealOpacity, 28);
+        return;
+      }
+      if (wrong) {
+        enforcePipBounds(win, target);
+      }
+    }
+    // Wait one compositor tick (~24ms) so Chromium swaps a full-size frame before making the HWND opaque
+    win._pipSettleTimer = setTimeout(() => {
+      win._pipSettleTimer = null;
+      if (!win || win.isDestroyed()) return;
+      try {
+        if (win._pipTargetBounds) enforcePipBounds(win, win._pipTargetBounds);
+        win.setAlwaysOnTop(true, 'floating');
+        win.setOpacity(1);
+        win._pipFullyVisible = true;
+      } catch (_) {}
+    }, 24);
+  };
+  win._pipSettleTimer = setTimeout(settleAndRevealOpacity, 20);
 }
 
 function attachPipWindowHandlers(wc) {
@@ -776,20 +882,17 @@ function attachPipWindowHandlers(wc) {
         pipWindow = null;
       }
       const isAutoPip = frameName === 'xtra-pip-auto';
-      const display =
-        mainWindow && !mainWindow.isDestroyed()
-          ? screen.getDisplayMatching(mainWindow.getBounds())
-          : screen.getPrimaryDisplay();
+      const display = getSafeMainDisplay();
       const wa = display.workArea;
       let pipW = 480;
       let pipH = 270;
       let px = Math.round(wa.x + Math.max(24, wa.width - pipW - 24));
       let py = Math.round(wa.y + Math.max(24, wa.height - pipH - 24));
-      if (lastPipBounds && Number.isFinite(lastPipBounds.width) && Number.isFinite(lastPipBounds.height)) {
+      if (isValidPipBounds(lastPipBounds)) {
         const refDisp = screen.getDisplayMatching(lastPipBounds) || display;
         const rwa = refDisp.workArea;
-        pipW = Math.max(256, Math.min(Math.round(rwa.width * 0.9), Math.round(lastPipBounds.width)));
-        pipH = Math.max(144, Math.min(Math.round(rwa.height * 0.9), Math.round(lastPipBounds.height)));
+        pipW = Math.max(256, Math.min(Math.round(rwa.width * 0.85), Math.round(lastPipBounds.width)));
+        pipH = Math.max(144, Math.min(Math.round(rwa.height * 0.85), Math.round(lastPipBounds.height)));
         px = Math.max(rwa.x, Math.min(rwa.x + rwa.width - pipW, Math.round(lastPipBounds.x)));
         py = Math.max(rwa.y, Math.min(rwa.y + rwa.height - pipH, Math.round(lastPipBounds.y)));
       }
@@ -810,9 +913,11 @@ function attachPipWindowHandlers(wc) {
           useContentSize: true,
           paintWhenInitiallyHidden: true,
           show: false,
+          opacity: 0,
           frame: false,
+          thickFrame: false,
           alwaysOnTop: true,
-          resizable: false,
+          resizable: true,
           maximizable: false,
           fullscreenable: false,
           skipTaskbar: true,
@@ -846,10 +951,11 @@ function attachPipWindowHandlers(wc) {
       childWin._aspectRatio = targetBounds.height > 0 ? targetBounds.width / targetBounds.height : 16 / 9;
       childWin._pipIsAuto = isAuto;
       childWin._pipRevealed = false;
+      childWin._pipFullyVisible = false;
       childWin._pipTargetBounds = { ...targetBounds };
       try {
-        childWin.setBounds(targetBounds, false);
-        childWin.setContentSize(targetBounds.width, targetBounds.height);
+        childWin.setOpacity(0);
+        enforcePipBounds(childWin, targetBounds);
         childWin.setAlwaysOnTop(true, 'floating');
       } catch (_) {}
       // Safety fallback in case video is paused and requestVideoFrameCallback doesn't fire
@@ -857,10 +963,10 @@ function attachPipWindowHandlers(wc) {
         revealPipWindow(childWin);
       }, 550);
       const rememberPipBounds = () => {
-        if (!childWin.isDestroyed() && childWin._pipRevealed) {
+        if (!childWin.isDestroyed() && childWin._pipFullyVisible) {
           try {
             const b = childWin.getBounds();
-            if (b && b.width >= 256 && b.height >= 144) lastPipBounds = b;
+            if (isValidPipBounds(b)) lastPipBounds = b;
           } catch (_) {}
         }
       };
@@ -871,6 +977,10 @@ function attachPipWindowHandlers(wc) {
         if (childWin._pipRevealTimer) {
           clearTimeout(childWin._pipRevealTimer);
           childWin._pipRevealTimer = null;
+        }
+        if (childWin._pipSettleTimer) {
+          clearTimeout(childWin._pipSettleTimer);
+          childWin._pipSettleTimer = null;
         }
         pipResizeSession = null;
         if (pipWindow === childWin) pipWindow = null;
@@ -916,10 +1026,24 @@ function createMainWindow() {
     mainWindow.maximize();
   }
 
-  mainWindow.on('resize', () => scheduleSaveWindowState(mainWindow));
-  mainWindow.on('move', () => scheduleSaveWindowState(mainWindow));
-  mainWindow.on('maximize', () => scheduleSaveWindowState(mainWindow));
-  mainWindow.on('unmaximize', () => scheduleSaveWindowState(mainWindow));
+  mainWindow.once('ready-to-show', () => updateLastNormalMainBounds(mainWindow));
+  mainWindow.on('resize', () => {
+    updateLastNormalMainBounds(mainWindow);
+    scheduleSaveWindowState(mainWindow);
+  });
+  mainWindow.on('move', () => {
+    updateLastNormalMainBounds(mainWindow);
+    scheduleSaveWindowState(mainWindow);
+  });
+  mainWindow.on('maximize', () => {
+    updateLastNormalMainBounds(mainWindow);
+    scheduleSaveWindowState(mainWindow);
+  });
+  mainWindow.on('unmaximize', () => {
+    updateLastNormalMainBounds(mainWindow);
+    scheduleSaveWindowState(mainWindow);
+  });
+  updateLastNormalMainBounds(mainWindow);
   mainWindow.on('enter-full-screen', () => {
     emitToWindow(mainWindow, 'window-fullscreen-changed', { fullscreen: true });
   });
@@ -936,33 +1060,41 @@ function createMainWindow() {
     emitToWindow(mainWindow, channel, payload);
   };
 
-  mainWindow.on('minimize', () => {
+  const clearAutoPipTimers = () => {
     if (autoPipBlurTimer) {
       clearTimeout(autoPipBlurTimer);
       autoPipBlurTimer = null;
     }
+    if (autoPipMinimizeTimer) {
+      clearTimeout(autoPipMinimizeTimer);
+      autoPipMinimizeTimer = null;
+    }
+  };
+
+  mainWindow.on('minimize', () => {
+    clearAutoPipTimers();
     if (SMOKE_TEST || quittingApp) return;
-    emitAutoPipEvent('window-auto-pip-trigger', { reason: 'minimize' });
+    // Wait briefly so Windows completes the iconic minimize transition cleanly before spawning the PiP HWND
+    autoPipMinimizeTimer = setTimeout(() => {
+      autoPipMinimizeTimer = null;
+      if (!mainWindow || mainWindow.isDestroyed() || quittingApp) return;
+      if (!mainWindow.isMinimized()) return;
+      emitAutoPipEvent('window-auto-pip-trigger', { reason: 'minimize' });
+    }, 140);
   });
   mainWindow.on('restore', () => {
-    if (autoPipBlurTimer) {
-      clearTimeout(autoPipBlurTimer);
-      autoPipBlurTimer = null;
-    }
+    clearAutoPipTimers();
+    updateLastNormalMainBounds(mainWindow);
     emitAutoPipEvent('window-auto-pip-restore', { reason: 'restore' });
   });
   mainWindow.on('show', () => {
-    if (autoPipBlurTimer) {
-      clearTimeout(autoPipBlurTimer);
-      autoPipBlurTimer = null;
-    }
+    clearAutoPipTimers();
+    updateLastNormalMainBounds(mainWindow);
     emitAutoPipEvent('window-auto-pip-restore', { reason: 'show' });
   });
   mainWindow.on('focus', () => {
-    if (autoPipBlurTimer) {
-      clearTimeout(autoPipBlurTimer);
-      autoPipBlurTimer = null;
-    }
+    clearAutoPipTimers();
+    updateLastNormalMainBounds(mainWindow);
     emitAutoPipEvent('window-auto-pip-restore', { reason: 'focus' });
   });
   mainWindow.on('blur', () => {
@@ -974,7 +1106,7 @@ function createMainWindow() {
     autoPipBlurTimer = setTimeout(() => {
       autoPipBlurTimer = null;
       if (!mainWindow || mainWindow.isDestroyed()) return;
-      if (mainWindow.isFocused() || !mainWindow.isVisible()) return;
+      if (mainWindow.isFocused() || !mainWindow.isVisible() || mainWindow.isMinimized()) return;
       if (BrowserWindow.getFocusedWindow()) return;
       emitAutoPipEvent('window-auto-pip-trigger', { reason: 'blur' });
     }, 180);
@@ -1005,6 +1137,7 @@ function createMainWindow() {
   attachPipWindowHandlers(mainWindow.webContents);
 
   mainWindow.on('closed', () => {
+    clearAutoPipTimers();
     setPowerSaveBlock(false);
     destroyTray();
     if (pipWindow && !pipWindow.isDestroyed()) {
@@ -1158,10 +1291,7 @@ function handleOpenPipWindow(args) {
     return null;
   }
 
-  const display =
-    mainWindow && !mainWindow.isDestroyed()
-      ? screen.getDisplayMatching(mainWindow.getBounds())
-      : screen.getPrimaryDisplay();
+  const display = getSafeMainDisplay();
   const wa = display.workArea;
   const pipW = 480;
   const pipH = 270;
@@ -1303,10 +1433,7 @@ function handleOpenStreamPopout(args = {}) {
     nativeTheme.themeSource = theme === 'light' ? 'light' : 'dark';
   } catch (_) {}
 
-  const display =
-    mainWindow && !mainWindow.isDestroyed()
-      ? screen.getDisplayMatching(mainWindow.getBounds())
-      : screen.getPrimaryDisplay();
+  const display = getSafeMainDisplay();
   const wa = display.workArea;
   const openCount = popoutWindows.size;
   const baseW = Math.min(withChat ? 1260 : 940, Math.max(640, wa.width - 80));
@@ -1956,10 +2083,11 @@ ipcMain.handle('xtra:invoke', async (ev, cmd, args = {}) => {
     case 'pip_start_dragging':
       return handlePipStartDragging();
     case 'pip_get_bounds':
-      if (pipWindow && !pipWindow.isDestroyed()) {
-        return pipWindow.getBounds();
-      }
-      return null;
+          if (pipWindow && !pipWindow.isDestroyed()) {
+            const b = pipWindow.getBounds();
+            return { ...b, opacity: typeof pipWindow.getOpacity === 'function' ? pipWindow.getOpacity() : 1 };
+          }
+          return null;
     case 'pip_set_bounds':
       if (pipWindow && !pipWindow.isDestroyed() && args) {
         const cur = pipWindow.getBounds();
@@ -2048,13 +2176,12 @@ ipcMain.handle('xtra:invoke', async (ev, cmd, args = {}) => {
         const ratio = Number.isFinite(raw) && raw >= 0.5 && raw <= 2.5 ? raw : 16 / 9;
         if (Math.abs((pipWindow._aspectRatio || 16 / 9) - ratio) > 0.02) {
           pipWindow._aspectRatio = ratio;
-          const cur = pipWindow._pipRevealed ? pipWindow.getBounds() : (pipWindow._pipTargetBounds || pipWindow.getBounds());
+          const cur = pipWindow._pipFullyVisible ? pipWindow.getBounds() : (pipWindow._pipTargetBounds || pipWindow.getBounds());
           const newH = Math.max(144, Math.round(cur.width / ratio));
           if (Math.abs(newH - cur.height) >= 4) {
             const nextB = { x: cur.x, y: cur.y, width: cur.width, height: newH };
             pipWindow._pipTargetBounds = nextB;
-            pipWindow.setBounds(nextB, false);
-            try { pipWindow.setContentSize(nextB.width, nextB.height); } catch (_) {}
+            enforcePipBounds(pipWindow, nextB);
           }
         }
       }
@@ -2301,8 +2428,8 @@ app.whenReady().then(async () => {
           const sys = await window.__TAURI__.core.invoke('get_system_static_info');
           const tel = await window.__TAURI__.core.invoke('sample_app_telemetry');
 
-          // Live test of frameless Electron PiP window creation + drag & locked 16:9 resize bounds (while keeping #mainVideo intact!)
-          let pipTest = { opened: false, videoIntact: false, exactInitialSize: false, dragged: false, resized16x9: false, closed: false };
+          // Live test of frameless Electron PiP (manual + auto-pip) creation, opacity reveal, drag & locked 16:9 resize bounds
+          let pipTest = { opened: false, videoIntact: false, exactInitialSize: false, revealedOpaque: false, dragged: false, resized16x9: false, autoPipExactSize: false, closed: false };
           const v = document.getElementById('mainVideo');
           const stage = document.getElementById('videoStage');
           const pw = window.open('about:blank', 'xtra-pip', 'width=480,height=270,popup=yes');
@@ -2313,10 +2440,11 @@ app.whenReady().then(async () => {
             pw.document.close();
             pipTest.videoIntact = v.parentElement === stage && v.ownerDocument === document;
             await window.__TAURI__.core.invoke('pip_reveal_window');
-            await new Promise((r) => setTimeout(r, 150));
+            await new Promise((r) => setTimeout(r, 180));
             const b1 = await window.__TAURI__.core.invoke('pip_get_bounds');
             if (b1 && b1.width > 0) {
               pipTest.exactInitialSize = b1.width === 480 && b1.height === 270;
+              pipTest.revealedOpaque = b1.opacity === 1;
               await window.__TAURI__.core.invoke('pip_set_bounds', { x: b1.x - 40, y: b1.y - 30, width: b1.width, height: b1.height });
               const b2 = await window.__TAURI__.core.invoke('pip_get_bounds');
               pipTest.dragged = Boolean(b2 && b2.x === b1.x - 40 && b2.y === b1.y - 30 && b2.width === b1.width && b2.height === b1.height);
@@ -2325,27 +2453,46 @@ app.whenReady().then(async () => {
               pipTest.resized16x9 = Boolean(b3 && b3.width === 640 && b3.height === 360);
             }
             pw.close();
+            await new Promise((r) => setTimeout(r, 80));
+            const pwAuto = window.open('about:blank', 'xtra-pip-auto', 'width=480,height=270,popup=yes');
+            if (pwAuto && pwAuto.document) {
+              pwAuto.document.open();
+              pwAuto.document.write('<!doctype html><html><body style="margin:0;background:#000"><video id="pipVideo" muted autoplay playsinline></video></body></html>');
+              pwAuto.document.close();
+              await window.__TAURI__.core.invoke('pip_reveal_window');
+              await new Promise((r) => setTimeout(r, 180));
+              const ba = await window.__TAURI__.core.invoke('pip_get_bounds');
+              pipTest.autoPipExactSize = Boolean(ba && ba.width >= 256 && ba.width <= 800 && ba.height >= 144 && ba.height <= 600 && ba.opacity === 1);
+              pwAuto.close();
+            }
             pipTest.closed = true;
           }
 
-          // Live test of Chat Overlay DOM/config, Auto PiP hooks, and same-origin iframe Stream Tabs lifecycle
+          // Live test of Chat Overlay DOM/config, Auto PiP hooks, and same-origin iframe Stream Tabs + Mini-Player lifecycle
           const topbarChildren = Array.from(document.querySelector('.topbar')?.children || []).map((el) => el.id || el.className);
           const tabBridge = window.__xtraTabBridge;
           let tabOpened = false;
           let tabMuted = false;
           let tabReplaced = false;
+          let tabFocusPersistsOffWatch = false;
+          let tabMiniDockedOffWatch = false;
+          let tabMiniUndockedOnWatch = false;
           let tabClosed = false;
           if (tabBridge && typeof tabBridge._smokeTest === 'function') {
             const tr = await tabBridge._smokeTest();
             tabOpened = Boolean(tr?.opened);
             tabMuted = Boolean(tr?.muted);
             tabReplaced = Boolean(tr?.replaced);
+            tabFocusPersistsOffWatch = Boolean(tr?.focusPersistsOffWatch);
+            tabMiniDockedOffWatch = Boolean(tr?.miniDockedOffWatch);
+            tabMiniUndockedOnWatch = Boolean(tr?.miniUndockedOnWatch);
             tabClosed = Boolean(tr?.closed);
           }
           const featuresTest = {
             chatOverlayDom: Boolean(document.getElementById('btnChatOverlay') && document.getElementById('chatOverlayBar') && document.getElementById('covAnchorGroup')),
             chatOverlayConfig: typeof boot?.config?.chat?.overlay_opacity === 'number' && typeof boot?.config?.chat?.overlay_anchor === 'string' && typeof boot?.config?.chat?.overlay_font_size === 'number',
             autoPipConfig: typeof boot?.config?.player?.auto_pip_mode === 'string',
+            bgTabQualityRemoved: !('bg_tab_quality' in (boot?.config?.player || {})),
             autoPipHooks: typeof window.triggerAutoPip === 'function' && typeof window.restoreFromAutoPip === 'function',
             tabsPlacementBetweenBrandAndSearch:
               topbarChildren.indexOf('topbar-left') >= 0 &&
@@ -2355,6 +2502,9 @@ app.whenReady().then(async () => {
             tabOpened,
             tabMuted,
             tabReplaced,
+            tabFocusPersistsOffWatch,
+            tabMiniDockedOffWatch,
+            tabMiniUndockedOnWatch,
             tabClosed,
           };
 

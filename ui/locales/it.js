@@ -1420,11 +1420,4 @@ export default {
   cov_per_channel_short: "Per canale",
   set_ch_overlay_per_ch: "Ricorda posizione per canale",
   set_ch_overlay_per_ch_desc: "Salva posizione, dimensioni e ancoraggio dell'overlay separatamente per ogni streamer.",
-  set_bg_tab_qual: "Qualità schede in background",
-  set_bg_tab_qual_desc: "Riduce GPU e banda sulle schede inattive dopo 4 s. 160p/360p/480p cambiano senza interruzioni; Solo audio risparmia al massimo ma causa una breve ricarica al ritorno.",
-  set_bg_tab_keep: "Invariata (predefinito)",
-  set_bg_tab_160: "160p (risparmio max, 0 tagli)",
-  set_bg_tab_360: "360p (bilanciato, 0 tagli)",
-  set_bg_tab_480: "480p (0 tagli)",
-  set_bg_tab_audio: "Solo audio (breve interruzione al ritorno)",
 };

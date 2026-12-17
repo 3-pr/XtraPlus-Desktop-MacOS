@@ -276,17 +276,17 @@ const state = {
   streamTabs: [],
   activeStreamTabId: '',
   lastActiveStreamTabId: '',
+  tabMiniPlayerTabId: '',
+  tabMiniPlayerRetryTimer: null,
+  tabMiniPlayerSourceVid: null,
+  tabMiniHiddenForPip: false,
   _tabSeq: 1,
   _justOpenedTabId: '',
   lastNonZeroVolume: 80,
   _volBeforeSliderDrag: null,
   _volBeforeWheelBurst: null,
   _volWheelBurstTimer: null,
-  _tabIsBackground: false,
-  _bgTabTimer: null,
-  _bgTabCapped: false,
-  _bgSavedQual: null,
-  _bgSavedAudioOnly: false,
+  _playerCtrl: null,
   pipRtcPc: null,
   pipRtcBc: null,
   activeHlsUrl: null,
@@ -785,8 +785,6 @@ async function init() {
 
     if (IS_TAB_WINDOW) {
       const cleanupTab = () => {
-        clearTimeout(state._bgTabTimer);
-        state._bgTabTimer = null;
         for (const id of tabIntervals) clearInterval(id);
         while (_tabUnlisteners.length) {
           const fn = _tabUnlisteners.pop();
@@ -798,14 +796,12 @@ async function init() {
       window.__xtraTabApi = {
         loadStream: async (nextStream, opts = {}) => {
           if (!nextStream || !nextStream.channel_login) return;
-          resetTabBackgroundCapState();
           if (opts?.fastHandoff) state._fastHandoffNext = true;
           await openStream(nextStream, { bypassPopoutCheck: true, bypassTabCheck: true });
           notifyTabMetaToParent();
         },
         loadVod: async (nextVod) => {
           if (!nextVod) return;
-          resetTabBackgroundCapState();
           await openVod(nextVod);
           notifyTabMetaToParent();
         },
@@ -828,8 +824,60 @@ async function init() {
           applyAudioSettings();
           notifyTabMetaToParent();
         },
-        setBackground: (isBg) => {
-          setTabBackgroundState(Boolean(isBg));
+        setVolume: (rawVal, source = 'slider') => {
+          if (state._playerCtrl?.applyVolumeValue) {
+            state._playerCtrl.applyVolumeValue(rawVal, false, source);
+          } else {
+            const maxVol = state.config?.player?.audio_boost_200 ? 200 : 100;
+            const v = Math.max(0, Math.min(maxVol, safeVolume(rawVal)));
+            if (v > 0) state.lastNonZeroVolume = v;
+            state.config.player.volume_percent = v;
+            state.userMuted = v === 0;
+            applyAudioSettings();
+          }
+          notifyTabMetaToParent();
+        },
+        beginVolumeDrag: () => {
+          const cur = state.userMuted ? 0 : safeVolume(state.config?.player?.volume_percent);
+          state._volBeforeSliderDrag = cur > 0 ? cur : (state.lastNonZeroVolume > 0 ? state.lastNonZeroVolume : null);
+        },
+        endVolumeDrag: () => {
+          const cur = safeVolume(state.config?.player?.volume_percent);
+          if (cur > 0) state.lastNonZeroVolume = cur;
+          state._volBeforeSliderDrag = null;
+        },
+        togglePlay: () => {
+          if (state._playerCtrl?.togglePlay) {
+            state._playerCtrl.togglePlay();
+          } else {
+            $('btnPlayPause')?.click();
+          }
+          notifyTabMetaToParent();
+        },
+        togglePip: () => {
+          $('btnPip')?.click();
+        },
+        getActiveVideoElement: () => {
+          return state.swapBackupActive && $('backupVideo') ? $('backupVideo') : $('mainVideo');
+        },
+        getMiniSnapshot: () => {
+          const v = $('mainVideo');
+          const maxVol = state.config?.player?.audio_boost_200 ? 200 : 100;
+          const vol = Math.min(maxVol, safeVolume(state.config?.player?.volume_percent));
+          return {
+            stream: state.activeStream ? { ...state.activeStream } : null,
+            isVod: Boolean(state.isVod),
+            audioOnly: Boolean(state.audioOnlyMode),
+            isOffline: Boolean(state.isChannelOffline),
+            paused: Boolean(v?.paused),
+            currentTime: v?.currentTime || 0,
+            duration: Number.isFinite(v?.duration) ? v.duration : 0,
+            volume: vol,
+            maxVol,
+            muted: Boolean(state.userMuted || vol === 0),
+            extPipActive: Boolean(state.extPipActive || state.extPipOpening || state.docPipWindow),
+            swapBackupActive: Boolean(state.swapBackupActive),
+          };
         },
         syncConfig: (nextCfg) => {
           if (!nextCfg || typeof nextCfg !== 'object') return;
@@ -845,7 +893,6 @@ async function init() {
           applyEnhancedSharpness();
           applyHudButtonVisibility();
           applyChatPlacement();
-          applyBackgroundTabPolicyNow();
         },
         onChatEvent: (payload) => {
           window.__xtraHandleChatEvent?.(payload);
@@ -893,9 +940,6 @@ async function init() {
       }
       if (IS_TAB_WINDOW) {
         notifyTabMetaToParent();
-        if (sess.start_in_background) {
-          setTabBackgroundState(true);
-        }
       }
     }
     return;
@@ -2294,9 +2338,15 @@ function navigate(view) {
   }
   if (state.view === 'watch' && view !== 'watch' && state.activeStream && state.hls && !state.msActive) {
     dockIntoMiniPlayer();
+  } else if (!IS_POPOUT_WINDOW && view !== 'watch' && !state.msActive && !state.inTray && state.streamTabs?.length > 0) {
+    const primaryTab = getPrimaryActiveStreamTab();
+    if (primaryTab) {
+      dockActiveTabIntoMiniPlayer(primaryTab.id);
+    }
   }
   if (view === 'watch' && state.inMiniPlayer) {
-    undockFromMiniPlayer();
+    if (state.tabMiniPlayerTabId) undockTabFromMiniPlayer();
+    else undockFromMiniPlayer();
   }
 
   if (state.view === 'channel' && view !== 'channel') {
@@ -2625,6 +2675,222 @@ function undockFromMiniPlayer() {
   const dock = $('miniPlayerDock');
   dock?.classList.add('hidden');
   dock?.classList.remove('audio-mode');
+  state.inMiniPlayer = false;
+}
+
+function attachTabMiniMirrorVideo(tab, attempt = 0) {
+  if (IS_POPOUT_WINDOW || !tab || state.tabMiniPlayerTabId !== tab.id) return false;
+  clearTimeout(state.tabMiniPlayerRetryTimer);
+  state.tabMiniPlayerRetryTimer = null;
+
+  const slot = $('miniPlayerSlot');
+  if (!slot) return false;
+  const api = tab.iframe?.contentWindow?.__xtraTabApi;
+  const snap = api?.getMiniSnapshot?.();
+  if (snap && (snap.audioOnly || snap.isOffline)) {
+    const existing = $('tabMiniMirrorVideo');
+    if (existing) {
+      try { existing.srcObject = null; } catch (_) {}
+      existing.remove();
+    }
+    state.tabMiniPlayerSourceVid = null;
+    return true;
+  }
+
+  let mirror = $('tabMiniMirrorVideo');
+  if (!mirror) {
+    mirror = document.createElement('video');
+    mirror.id = 'tabMiniMirrorVideo';
+    mirror.className = 'tab-mini-mirror-video';
+    mirror.playsInline = true;
+    mirror.autoplay = true;
+    mirror.muted = true;
+    slot.insertBefore(mirror, slot.firstChild);
+  }
+
+  const srcVid = api?.getActiveVideoElement?.();
+  const capFn = srcVid && (srcVid.captureStream || srcVid.mozCaptureStream);
+  if (srcVid && typeof capFn === 'function') {
+    try {
+      const cap = capFn.call(srcVid);
+      const vTracks = cap.getVideoTracks();
+      if (vTracks.length > 0) {
+        const curTracks = mirror.srcObject && typeof mirror.srcObject.getVideoTracks === 'function'
+          ? mirror.srcObject.getVideoTracks()
+          : [];
+        if (state.tabMiniPlayerSourceVid !== srcVid || !curTracks.length || curTracks[0]?.readyState === 'ended') {
+          mirror.srcObject = new MediaStream([vTracks[0]]);
+          mirror.muted = true;
+          mirror.play().catch(() => {});
+          state.tabMiniPlayerSourceVid = srcVid;
+        }
+        return true;
+      }
+    } catch (_) {}
+  }
+
+  if (attempt < 18) {
+    state.tabMiniPlayerRetryTimer = setTimeout(() => {
+      if (state.tabMiniPlayerTabId === tab.id && state.inMiniPlayer) {
+        attachTabMiniMirrorVideo(tab, attempt + 1);
+      }
+    }, 300);
+  }
+  return false;
+}
+
+function syncTabMiniPlayerUi() {
+  if (IS_POPOUT_WINDOW || !state.tabMiniPlayerTabId) return;
+  const tab = (state.streamTabs || []).find((tb) => tb.id === state.tabMiniPlayerTabId);
+  if (!tab) {
+    undockTabFromMiniPlayer();
+    return;
+  }
+  const api = tab.iframe?.contentWindow?.__xtraTabApi;
+  const snap = api?.getMiniSnapshot?.() || null;
+
+  // Hide mini-player cleanly while this tab has an active external PiP window (re-shown when PiP closes)
+  if (snap?.extPipActive) {
+    state.tabMiniHiddenForPip = true;
+    $('miniPlayerDock')?.classList.add('hidden');
+    return;
+  } else if (state.tabMiniHiddenForPip && state.view !== 'watch' && !state.msActive && !state.inTray) {
+    state.tabMiniHiddenForPip = false;
+    $('miniPlayerDock')?.classList.remove('hidden');
+  }
+
+  const s = snap?.stream || tab;
+  const isVod = Boolean(snap ? snap.isVod : tab.is_vod);
+  const isAudio = Boolean(snap?.audioOnly || snap?.isOffline);
+  const name = s?.channel_name || s?.channel_login || t('live_now');
+  if ($('miniPlayerTitle')) $('miniPlayerTitle').textContent = name;
+  if ($('miniIdleName')) $('miniIdleName').textContent = name;
+  if ($('miniIdleDot')) $('miniIdleDot').classList.toggle('hidden', isVod || Boolean(snap?.isOffline));
+
+  const login = (s?.channel_login || tab.channel_login || '').toLowerCase();
+  const av = s?.avatar_url || tab.avatar_url || (login ? findKnownAvatar(login) : '');
+  const avImg = $('miniAvatarImg');
+  if (avImg) {
+    if (av) {
+      avImg.src = av;
+      avImg.classList.remove('hidden');
+    } else {
+      avImg.classList.add('hidden');
+    }
+  }
+
+  const dock = $('miniPlayerDock');
+  const prevAudio = dock?.classList.contains('audio-mode');
+  if (dock) dock.classList.toggle('audio-mode', isAudio);
+  if (prevAudio !== isAudio && state.miniAnchor !== 'free') {
+    requestAnimationFrame(() => snapMiniPlayerToCorner(state.miniAnchor || 'br', false));
+  }
+
+  if ($('miniPlayerSub')) {
+    const gameOrVod = s?.game_name || tab.game_name || (isVod ? 'VOD' : '');
+    if (snap?.isOffline) {
+      $('miniPlayerSub').textContent = t('offline_badge');
+    } else if (snap?.audioOnly) {
+      $('miniPlayerSub').textContent = gameOrVod ? `${t('ps_audio_only')} · ${gameOrVod}` : t('ps_audio_only');
+    } else {
+      $('miniPlayerSub').textContent = gameOrVod;
+    }
+  }
+
+  const metaEl = $('miniPlayerMeta');
+  if (metaEl) {
+    if (isVod) {
+      const cur = snap?.currentTime || 0;
+      const dur = snap?.duration || 0;
+      metaEl.innerHTML = `<span>VOD${dur > 0 ? ` · ${fmtDurationSecs(cur)} / ${fmtDurationSecs(dur)}` : ''}</span>`;
+    } else {
+      const vc = Number(s?.viewer_count || tab.viewer_count) || 0;
+      const viewers = vc ? ` · ${fmtCompact(vc)}` : '';
+      metaEl.innerHTML = `<span class="live-dot"></span><span>${escapeHtml(t('live_badge'))}${escapeHtml(viewers)}</span>`;
+    }
+  }
+
+  const progWrap = $('miniVodProgressWrap');
+  const progFill = $('miniVodProgressFill');
+  if (progWrap && progFill) {
+    const dur = snap?.duration || 0;
+    if (isVod && dur > 0) {
+      progWrap.classList.remove('hidden');
+      progFill.style.width = `${Math.max(0, Math.min(100, ((snap?.currentTime || 0) / dur) * 100)).toFixed(1)}%`;
+    } else {
+      progWrap.classList.add('hidden');
+    }
+  }
+
+  const paused = Boolean(snap?.paused);
+  if ($('btnMiniPlayPause')) $('btnMiniPlayPause').innerHTML = paused ? Icons.play(20) : Icons.pause(20);
+  if ($('btnMiniAudioPlay')) $('btnMiniAudioPlay').innerHTML = paused ? Icons.play(13) : Icons.pause(13);
+  $('miniPlayerSlot')?.classList.toggle('is-paused', paused);
+
+  const maxVol = snap?.maxVol || (state.config?.player?.audio_boost_200 ? 200 : 100);
+  const vol = snap ? snap.volume : (tab.muted ? 0 : 80);
+  const effVol = snap?.muted || tab.muted ? 0 : Math.round(vol);
+  const miniSlider = $('miniVolumeSlider');
+  if (miniSlider) {
+    miniSlider.max = String(maxVol);
+    miniSlider.value = String(effVol);
+    paintSliderFill(miniSlider, effVol, maxVol);
+  }
+  const miniMuteBtn = $('btnMiniMute');
+  if (miniMuteBtn) {
+    miniMuteBtn.innerHTML =
+      effVol === 0
+        ? Icons.volumeOff(14)
+        : effVol < 50
+          ? Icons.volumeLow(14)
+          : Icons.volume(14);
+  }
+
+  const activeSrc = api?.getActiveVideoElement?.();
+  if (!isAudio && activeSrc && state.tabMiniPlayerSourceVid !== activeSrc) {
+    attachTabMiniMirrorVideo(tab, 0);
+  }
+}
+
+function dockActiveTabIntoMiniPlayer(tabId) {
+  if (IS_POPOUT_WINDOW || !tabId || state.msActive || state.inTray) return;
+  const tab = (state.streamTabs || []).find((tb) => tb.id === tabId);
+  if (!tab) return;
+  const alreadySame = state.tabMiniPlayerTabId === tab.id && state.inMiniPlayer;
+  state.tabMiniPlayerTabId = tab.id;
+  state.tabMiniHiddenForPip = false;
+  state.inMiniPlayer = true;
+
+  const snap = tab.iframe?.contentWindow?.__xtraTabApi?.getMiniSnapshot?.();
+  const dock = $('miniPlayerDock');
+  if (snap?.extPipActive) {
+    state.tabMiniHiddenForPip = true;
+    dock?.classList.add('hidden');
+  } else {
+    dock?.classList.remove('hidden');
+  }
+  attachTabMiniMirrorVideo(tab, 0);
+  syncTabMiniPlayerUi();
+  if (!alreadySame && state.miniAnchor !== 'free') {
+    requestAnimationFrame(() => snapMiniPlayerToCorner(state.miniAnchor || 'br', false));
+  }
+}
+
+function undockTabFromMiniPlayer() {
+  clearTimeout(state.tabMiniPlayerRetryTimer);
+  state.tabMiniPlayerRetryTimer = null;
+  state.tabMiniPlayerTabId = '';
+  state.tabMiniPlayerSourceVid = null;
+  state.tabMiniHiddenForPip = false;
+  const mirror = $('tabMiniMirrorVideo');
+  if (mirror) {
+    try { mirror.srcObject = null; } catch (_) {}
+    mirror.remove();
+  }
+  const dock = $('miniPlayerDock');
+  dock?.classList.add('hidden');
+  dock?.classList.remove('audio-mode');
+  $('miniPlayerSlot')?.classList.remove('is-paused');
   state.inMiniPlayer = false;
 }
 
@@ -5839,6 +6105,10 @@ async function startSwapBackupPlayer(opts = {}) {
       backup.classList.remove('hidden');
       if (loader) loader.classList.add('hidden');
       applyAudioSettings();
+      if (state.docPipAttachVideo) {
+        try { state.docPipAttachVideo(backup); } catch (_) {}
+      }
+      if (IS_TAB_WINDOW) notifyTabMetaToParent();
       if (!wasActive) {
         diagLog('SWAP', `[${channel}] #backupVideo affiché (key=${state.swapBackupCandidateKey || '?'} · ${backup.videoWidth}x${backup.videoHeight} en ${Math.round(performance.now() - t0)}ms)`);
       }
@@ -6044,6 +6314,10 @@ async function stopSwapBackupPlayer(smoothReturn = true) {
     backup.classList.add('hidden');
   }
   applyAudioSettings();
+  if (state.docPipAttachVideo && mainVideo) {
+    try { state.docPipAttachVideo(mainVideo); } catch (_) {}
+  }
+  if (IS_TAB_WINDOW) notifyTabMetaToParent();
 }
 
 function clearOfflineAutoResumeTimer() {
@@ -6389,9 +6663,11 @@ async function openStream(stream, opts = {}) {
       activateStreamTab(existingTab.id);
       return;
     }
-    if (state.view === 'watch' && state.activeStreamTabId) {
-      replaceStreamTab(state.activeStreamTabId, stream, { fastHandoff: Boolean(state._fastHandoffNext) });
+    const targetTab = getPrimaryActiveStreamTab();
+    if (targetTab) {
+      replaceStreamTab(targetTab.id, stream, { fastHandoff: Boolean(state._fastHandoffNext) });
       state._fastHandoffNext = false;
+      activateStreamTab(targetTab.id);
       return;
     }
     openStreamInNewTab(stream, { background: false, fastHandoff: Boolean(state._fastHandoffNext) });
@@ -6578,8 +6854,10 @@ async function openVod(vod) {
       exitMultiStream(false);
       stopMainPlayer();
     }
-    if (state.view === 'watch' && state.activeStreamTabId) {
-      replaceStreamTabWithVod(state.activeStreamTabId, vod);
+    const targetTab = getPrimaryActiveStreamTab();
+    if (targetTab) {
+      replaceStreamTabWithVod(targetTab.id, vod);
+      activateStreamTab(targetTab.id);
       return;
     }
     openVodInNewTab(vod, { background: false });
@@ -8102,6 +8380,7 @@ async function setAudioOnlyMode(enabled, targetVideoHeight = null) {
   state.pendingVideoTargetHeight = next ? null : targetVideoHeight;
   applyHudButtonVisibility();
   syncDiscordRichPresence(true);
+  if (IS_TAB_WINDOW) notifyTabMetaToParent();
   if (state.inMiniPlayer) {
     updateMiniPlayerMeta();
     if (state.miniAnchor !== 'free') {
@@ -8469,9 +8748,6 @@ function startHlsPlayback(playlistUrl, isVod) {
         qBtn.classList.remove('low-res');
       }
       renderAudioOnlyOverlay();
-    }
-    if (IS_TAB_WINDOW && state._tabIsBackground && !state._bgTabTimer) {
-      applyBackgroundTabPolicyNow();
     }
     applyAudioSettings();
     video.playbackRate = state.playbackSpeed;
@@ -10300,7 +10576,10 @@ function enterMultiStreamWith(extraStream = null, skipPicker = false) {
   }
   if (!state.activeStream) return;
   if (state.extPipActive) window.exitExternalPip?.(false);
-  if (state.inMiniPlayer) undockFromMiniPlayer();
+  if (state.inMiniPlayer) {
+    if (state.tabMiniPlayerTabId) undockTabFromMiniPlayer();
+    else undockFromMiniPlayer();
+  }
   clearAllPipOverlays();
 
   if (!state.msActive) {
@@ -19649,7 +19928,6 @@ function buildSettingsSearchIndex() {
     { key: 'sharpness', cat: 'player', sub: 'video', title: t('set_sharpness'), desc: t('set_sharpness_desc'), crumb: crumb('player', 'set_sub_video') },
     { key: 'card_prev', cat: 'player', sub: 'video', title: t('set_card_prev'), desc: t('set_card_prev_desc'), crumb: crumb('player', 'set_sub_video') },
     { key: 'auto_pip', cat: 'player', sub: 'video', title: t('set_auto_pip'), desc: t('set_auto_pip_desc'), crumb: crumb('player', 'set_sub_video') },
-    { key: 'bg_tab_quality', cat: 'player', sub: 'video', title: t('set_bg_tab_qual'), desc: t('set_bg_tab_qual_desc'), crumb: crumb('player', 'set_sub_video') },
     // Player - Audio
     { key: 'norm', cat: 'player', sub: 'audio', title: t('set_norm'), desc: t('set_norm_desc'), crumb: crumb('player', 'set_sub_audio') },
     { key: 'boost200', cat: 'player', sub: 'audio', title: t('set_boost200'), desc: t('set_boost200_desc'), crumb: crumb('player', 'set_sub_audio') },
@@ -20928,23 +21206,6 @@ function renderSettingsPane() {
             'auto_pip'
           );
         })()}
-        ${(() => {
-          const bgQ = String(c.player.bg_tab_quality || 'keep').toLowerCase();
-          return settingRow(
-            Icons.tabs(15),
-            'tone-green',
-            escapeHtml(t('set_bg_tab_qual')),
-            escapeHtml(t('set_bg_tab_qual_desc')),
-            `<select id="setBgTabQuality" class="pro-select">
-              <option value="keep" ${bgQ === 'keep' ? 'selected' : ''}>${escapeHtml(t('set_bg_tab_keep'))}</option>
-              <option value="160" ${bgQ === '160' ? 'selected' : ''}>${escapeHtml(t('set_bg_tab_160'))}</option>
-              <option value="360" ${bgQ === '360' ? 'selected' : ''}>${escapeHtml(t('set_bg_tab_360'))}</option>
-              <option value="480" ${bgQ === '480' ? 'selected' : ''}>${escapeHtml(t('set_bg_tab_480'))}</option>
-              <option value="audio" ${bgQ === 'audio' ? 'selected' : ''}>${escapeHtml(t('set_bg_tab_audio'))}</option>
-            </select>`,
-            'bg_tab_quality'
-          );
-        })()}
       </div>`;
     } else if (sub === 'audio') {
       bodyHtml = `<div class="settings-group">
@@ -21163,11 +21424,6 @@ function renderSettingsPane() {
       const val = String(e.target.value || 'off').toLowerCase();
       c.player.auto_pip_mode = val === 'minimize' || val === 'blur' ? val : 'off';
       state.autoPipDismissedUntilFocus = false;
-      await persistConfig();
-    });
-    $('setBgTabQuality')?.addEventListener('change', async (e) => {
-      const val = String(e.target.value || 'keep').toLowerCase();
-      c.player.bg_tab_quality = ['keep', '160', '360', '480', 'audio'].includes(val) ? val : 'keep';
       await persistConfig();
     });
     $('setMsQualityProfile')?.addEventListener('change', async (e) => {
@@ -24437,6 +24693,9 @@ async function onSecondTick() {
   tickSleepTimer();
   syncPowerSaveBlocker();
   syncMediaSession();
+  if (!IS_POPOUT_WINDOW && state.inMiniPlayer && state.tabMiniPlayerTabId) {
+    syncTabMiniPlayerUi();
+  }
 
   if (state.activeStream) {
     // Live 1s countdown for active Poll/Prediction + lightweight safety-net sync ONLY when ACTIVE & PubSub quiet
@@ -24977,10 +25236,17 @@ function bindTauriEvents() {
   if (!IS_TAB_WINDOW) {
     listen('window-auto-pip-trigger', (ev) => {
       const reason = String(ev.payload?.reason || 'blur');
-      if (!IS_POPOUT_WINDOW && state.activeStreamTabId) {
-        const activeTab = (state.streamTabs || []).find((tb) => tb.id === state.activeStreamTabId);
-        activeTab?.iframe?.contentWindow?.__xtraTabApi?.onAutoPipTrigger?.(reason);
-        return;
+      if (!IS_POPOUT_WINDOW && !state.msActive && state.streamTabs?.length > 0) {
+        // Trigger Auto-PiP on the active stream tab even when browsing Home/Following/Settings!
+        const targetTab =
+          (state.activeStreamTabId && state.streamTabs.find((tb) => tb.id === state.activeStreamTabId)) ||
+          (state.lastActiveStreamTabId && state.streamTabs.find((tb) => tb.id === state.lastActiveStreamTabId)) ||
+          state.streamTabs.find((tb) => tb.playing) ||
+          state.streamTabs[0];
+        if (targetTab) {
+          targetTab.iframe?.contentWindow?.__xtraTabApi?.onAutoPipTrigger?.(reason);
+          return;
+        }
       }
       window.triggerAutoPip?.(reason);
     });
@@ -26465,10 +26731,22 @@ function bindEvents() {
   $('btnPlayPause').onclick = togglePlay;
   $('btnMiniPlayPause')?.addEventListener('click', (e) => {
     e.stopPropagation();
+    if (state.tabMiniPlayerTabId) {
+      const tb = (state.streamTabs || []).find((x) => x.id === state.tabMiniPlayerTabId);
+      tb?.iframe?.contentWindow?.__xtraTabApi?.togglePlay?.();
+      syncTabMiniPlayerUi();
+      return;
+    }
     togglePlay();
   });
   $('btnMiniAudioPlay')?.addEventListener('click', (e) => {
     e.stopPropagation();
+    if (state.tabMiniPlayerTabId) {
+      const tb = (state.streamTabs || []).find((x) => x.id === state.tabMiniPlayerTabId);
+      tb?.iframe?.contentWindow?.__xtraTabApi?.togglePlay?.();
+      syncTabMiniPlayerUi();
+      return;
+    }
     togglePlay();
   });
   const syncAudioOnlyPaused = () => {
@@ -26698,6 +26976,12 @@ function bindEvents() {
       invoke('set_streamer_volume', { login: state.activeStream.channel_login, volume: val });
     }
     persistConfig();
+  };
+
+  state._playerCtrl = {
+    togglePlay,
+    toggleMute: togglePlayerMuteWithRestore,
+    applyVolumeValue,
   };
 
   const volSliderEl = $('volumeSlider');
@@ -27030,6 +27314,7 @@ function bindEvents() {
     hideExternalPipPlaceholder();
     setOverlayPipsSuspended(false);
     $('btnPip')?.classList.remove('active');
+    if (IS_TAB_WINDOW) notifyTabMetaToParent();
     if (usedDocPip) {
       applyAudioSettings();
       syncMiniPlayPauseBtn();
@@ -27084,7 +27369,11 @@ function bindEvents() {
       restoreMainFromExternalPip(resumePlayback, -1);
       if (focusMain) {
         invoke('focus_main_window').catch(() => {});
-        if (state.activeStream && state.view !== 'watch') navigate('watch');
+        if (IS_TAB_WINDOW) {
+          getTabParentBridge()?.focusTab?.(TAB_ID);
+        } else if (state.activeStream && state.view !== 'watch') {
+          navigate('watch');
+        }
       }
       return;
     }
@@ -27309,25 +27598,31 @@ function bindEvents() {
 
     // Reveal PiP ONLY after the first GPU frame is painted at the exact locked size (zero 1s black/top-left flash!)
     let pipRevealRequested = false;
+    let pipRevealIpcSent = false;
+    const sendPipReveal = () => {
+      if (pipRevealIpcSent) return;
+      pipRevealIpcSent = true;
+      invoke('pip_reveal_window').catch(() => {});
+    };
     const triggerPipReveal = () => {
       if (pipRevealRequested) return;
       pipRevealRequested = true;
       syncPipAspect();
+      // Fallback timer in case pipWin.requestAnimationFrame is throttled while show:false
+      setTimeout(sendPipReveal, 80);
       try {
-        pipWin.requestAnimationFrame(() => {
-          invoke('pip_reveal_window').catch(() => {});
-        });
+        pipWin.requestAnimationFrame(() => sendPipReveal());
       } catch (_) {
-        invoke('pip_reveal_window').catch(() => {});
+        sendPipReveal();
       }
     };
     if (!liveVideo.paused && typeof pipVideo.requestVideoFrameCallback === 'function') {
       pipVideo.requestVideoFrameCallback(() => triggerPipReveal());
-      setTimeout(triggerPipReveal, 360);
+      setTimeout(triggerPipReveal, 300);
     } else {
       pipVideo.addEventListener('playing', triggerPipReveal, { once: true });
       pipVideo.addEventListener('loadeddata', triggerPipReveal, { once: true });
-      setTimeout(triggerPipReveal, 160);
+      setTimeout(triggerPipReveal, 140);
     }
 
     let osdTimer = null;
@@ -27559,6 +27854,7 @@ function bindEvents() {
     $('btnPip')?.classList.add('active');
     invoke('pip_set_title', { title: chName }).catch(() => {});
     syncPipUi();
+    if (IS_TAB_WINDOW) notifyTabMetaToParent();
     diagLog('HLS', `[pip] Fenêtre PiP Electron 0ms ouverte (${chName}${isAuto ? ', auto' : ''})`);
     return true;
   };
@@ -27720,23 +28016,57 @@ function bindEvents() {
   };
   $('btnWatchMini').onclick = () => {
     if (isAppFullscreen()) exitAppFullscreen();
+    if (IS_TAB_WINDOW) {
+      getTabParentBridge()?.actionToMain(TAB_ID, { action: 'minimize_to_mini' });
+      return;
+    }
     navigate(state.lastNonWatchView || 'dashboard');
   };
-  $('btnStopStream').onclick = () => stopMainPlayer();
-  $('btnMiniExpand').onclick = (e) => { e?.stopPropagation(); navigate('watch'); };
-  $('btnMiniTitleExpand')?.addEventListener('click', (e) => { e.stopPropagation(); navigate('watch'); });
-  $('btnMiniExtPip')?.addEventListener('click', (e) => { e.stopPropagation(); $('btnPip')?.click(); });
-  $('btnMiniClose').onclick = (e) => { e?.stopPropagation(); stopMainPlayer(); };
+  $('btnStopStream').onclick = () => {
+    if (IS_TAB_WINDOW) {
+      getTabParentBridge()?.actionToMain(TAB_ID, { action: 'close_tab', id: TAB_ID });
+      return;
+    }
+    stopMainPlayer();
+  };
+  const expandFromMiniPlayer = (e) => {
+    e?.stopPropagation();
+    if (state.tabMiniPlayerTabId) {
+      activateStreamTab(state.tabMiniPlayerTabId);
+      return;
+    }
+    navigate('watch');
+  };
+  const closeFromMiniPlayer = (e) => {
+    e?.stopPropagation();
+    if (state.tabMiniPlayerTabId) {
+      closeStreamTab(state.tabMiniPlayerTabId, { fromMiniClose: true });
+      return;
+    }
+    stopMainPlayer();
+  };
+  $('btnMiniExpand').onclick = expandFromMiniPlayer;
+  $('btnMiniTitleExpand')?.addEventListener('click', expandFromMiniPlayer);
+  $('btnMiniExtPip')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (state.tabMiniPlayerTabId) {
+      const tb = (state.streamTabs || []).find((x) => x.id === state.tabMiniPlayerTabId);
+      tb?.iframe?.contentWindow?.__xtraTabApi?.togglePip?.();
+      return;
+    }
+    $('btnPip')?.click();
+  });
+  $('btnMiniClose').onclick = closeFromMiniPlayer;
   $('miniPlayerSlot')?.addEventListener('dblclick', (e) => {
     if (e.target.closest('button, input, .mini-resize-handle')) return;
     e.preventDefault();
     e.stopPropagation();
-    navigate('watch');
+    expandFromMiniPlayer(e);
   });
   $('miniPlayerDock')?.addEventListener('auxclick', (e) => {
     if (e.button === 1) {
       e.preventDefault();
-      stopMainPlayer();
+      closeFromMiniPlayer(e);
     }
   });
 
@@ -27753,17 +28083,57 @@ function bindEvents() {
   };
   $('btnMiniMute')?.addEventListener('click', (e) => {
     e.stopPropagation();
-    state.userMuted = !state.userMuted;
-    applyAudioSettings();
+    if (state.tabMiniPlayerTabId) {
+      const tabId = state.tabMiniPlayerTabId;
+      toggleStreamTabMute(tabId);
+      const tb = (state.streamTabs || []).find((x) => x.id === tabId);
+      const snap = tb?.iframe?.contentWindow?.__xtraTabApi?.getMiniSnapshot?.();
+      syncTabMiniPlayerUi();
+      flashMiniVolOsd(snap ? snap.volume : 0, Boolean(snap ? snap.muted : tb?.muted));
+      return;
+    }
+    togglePlayerMuteWithRestore();
     flashMiniVolOsd(state.config.player.volume_percent, state.userMuted);
   });
-  $('miniVolumeSlider')?.addEventListener('input', (e) => {
-    e.stopPropagation();
-    const maxVol = state.config?.player?.audio_boost_200 ? 200 : 100;
-    const v = Math.max(0, Math.min(maxVol, Number(e.target.value) || 0));
-    applyVolumeValue(v, false);
-    flashMiniVolOsd(v, state.userMuted);
-  });
+  const miniVolSliderEl = $('miniVolumeSlider');
+  if (miniVolSliderEl) {
+    miniVolSliderEl.addEventListener('pointerdown', (e) => {
+      e.stopPropagation();
+      if (state.tabMiniPlayerTabId) {
+        const tb = (state.streamTabs || []).find((x) => x.id === state.tabMiniPlayerTabId);
+        tb?.iframe?.contentWindow?.__xtraTabApi?.beginVolumeDrag?.();
+      } else {
+        const cur = state.userMuted ? 0 : safeVolume(state.config?.player?.volume_percent);
+        state._volBeforeSliderDrag = cur > 0 ? cur : (state.lastNonZeroVolume > 0 ? state.lastNonZeroVolume : null);
+      }
+    });
+    const finishMiniVolDrag = () => {
+      if (state.tabMiniPlayerTabId) {
+        const tb = (state.streamTabs || []).find((x) => x.id === state.tabMiniPlayerTabId);
+        tb?.iframe?.contentWindow?.__xtraTabApi?.endVolumeDrag?.();
+      } else {
+        const cur = safeVolume(state.config?.player?.volume_percent);
+        if (cur > 0) state.lastNonZeroVolume = cur;
+        state._volBeforeSliderDrag = null;
+      }
+    };
+    miniVolSliderEl.addEventListener('pointerup', finishMiniVolDrag);
+    miniVolSliderEl.addEventListener('change', finishMiniVolDrag);
+    miniVolSliderEl.addEventListener('input', (e) => {
+      e.stopPropagation();
+      const maxVol = state.config?.player?.audio_boost_200 ? 200 : 100;
+      const v = Math.max(0, Math.min(maxVol, Number(e.target.value) || 0));
+      if (state.tabMiniPlayerTabId) {
+        const tb = (state.streamTabs || []).find((x) => x.id === state.tabMiniPlayerTabId);
+        tb?.iframe?.contentWindow?.__xtraTabApi?.setVolume?.(v, 'slider');
+        syncTabMiniPlayerUi();
+        flashMiniVolOsd(v, v === 0);
+        return;
+      }
+      applyVolumeValue(v, false, 'slider');
+      flashMiniVolOsd(v, state.userMuted);
+    });
+  }
   $('miniPlayerSlot')?.addEventListener(
     'wheel',
     (e) => {
@@ -27773,9 +28143,20 @@ function bindEvents() {
       e.stopPropagation();
       const wheelStep = Math.max(1, Number(state.config?.player?.wheel_volume_step) || 5);
       const maxVol = state.config?.player?.audio_boost_200 ? 200 : 100;
+      if (state.tabMiniPlayerTabId) {
+        const tb = (state.streamTabs || []).find((x) => x.id === state.tabMiniPlayerTabId);
+        const api = tb?.iframe?.contentWindow?.__xtraTabApi;
+        const snap = api?.getMiniSnapshot?.();
+        const cur = snap ? (snap.muted ? 0 : Math.min(maxVol, safeVolume(snap.volume))) : 0;
+        const next = Math.max(0, Math.min(maxVol, cur + (e.deltaY < 0 ? wheelStep : -wheelStep)));
+        api?.setVolume?.(next, 'wheel');
+        syncTabMiniPlayerUi();
+        flashMiniVolOsd(next, next === 0);
+        return;
+      }
       const cur = state.userMuted ? 0 : Math.min(maxVol, safeVolume(state.config.player.volume_percent));
       const next = Math.max(0, Math.min(maxVol, cur + (e.deltaY < 0 ? wheelStep : -wheelStep)));
-      applyVolumeValue(next, false);
+      applyVolumeValue(next, false, 'wheel');
       flashMiniVolOsd(next, state.userMuted);
     },
     { passive: false }
@@ -30616,133 +30997,6 @@ async function openStreamInNewWindow(
 window.addEventListener('DOMContentLoaded', init);
 
 // ==================== BROWSER-STYLE STREAM TABS CONTROLLER (SAME-ORIGIN IFRAMES) ====================
-function resetTabBackgroundCapState() {
-  clearTimeout(state._bgTabTimer);
-  state._bgTabTimer = null;
-  state._bgTabCapped = false;
-  state._bgSavedQual = null;
-  state._bgSavedAudioOnly = false;
-}
-
-function pickBackgroundCapLevelIdx(levels, maxHeight) {
-  if (!Array.isArray(levels) || !levels.length) return -1;
-  const hit = pickHighestVideoLevel(levels, maxHeight);
-  if (hit >= 0) return hit;
-  // Fallback to lowest available non-audio video level
-  let lowestIdx = -1;
-  let lowestH = Infinity;
-  for (let i = 0; i < levels.length; i++) {
-    const h = levels[i]?.height || 0;
-    const isAudio = h === 0 || /audio/i.test(levels[i]?.name || '');
-    if (!isAudio && h > 0 && h < lowestH) {
-      lowestH = h;
-      lowestIdx = i;
-    }
-  }
-  return lowestIdx;
-}
-
-function applyBackgroundTabPolicyNow() {
-  if (!IS_TAB_WINDOW) return;
-  clearTimeout(state._bgTabTimer);
-  state._bgTabTimer = null;
-  const mode = String(state.config?.player?.bg_tab_quality || 'keep').toLowerCase();
-
-  // Foreground OR user switched setting back to "keep": restore full quality / video seamlessly!
-  if (!state._tabIsBackground || mode === 'keep') {
-    if (state._bgTabCapped) {
-      state._bgTabCapped = false;
-      const saved = state._bgSavedQual;
-      state._bgSavedQual = null;
-      const hls = state.hls;
-      if (hls && Array.isArray(hls.levels) && hls.levels.length) {
-        hls.autoLevelCapping = typeof saved?.autoLevelCapping === 'number' ? saved.autoLevelCapping : -1;
-        if (saved?.liveAutoQuality !== false && state.liveAutoQuality) {
-          const topIdx = pickHighestVideoLevel(hls.levels, Infinity);
-          if (topIdx >= 0) {
-            hls.nextLevel = topIdx;
-            hls.nextLoadLevel = topIdx;
-          } else {
-            hls.nextLevel = -1;
-          }
-        } else if (typeof saved?.currentLevel === 'number' && saved.currentLevel >= 0 && saved.currentLevel < hls.levels.length) {
-          hls.nextLevel = saved.currentLevel;
-          hls.nextLoadLevel = saved.currentLevel;
-        } else {
-          hls.nextLevel = -1;
-        }
-      }
-    }
-    if (state._bgSavedAudioOnly) {
-      state._bgSavedAudioOnly = false;
-      if (state.audioOnlyMode && state.activeStream && !state.isChannelOffline) {
-        setAudioOnlyMode(false);
-      }
-    }
-    return;
-  }
-
-  // Background active and mode !== 'keep': skip VODs, offline streams, or Swap ad breaks
-  if (!state.activeStream || state.isVod || state.isChannelOffline || state.swapBackupActive || state.swapHidingAd) {
-    return;
-  }
-
-  if (mode === 'audio') {
-    if (state._bgTabCapped) {
-      state._bgTabCapped = false;
-      state._bgSavedQual = null;
-    }
-    if (!state.audioOnlyMode) {
-      state._bgSavedAudioOnly = true;
-      setAudioOnlyMode(true);
-    }
-    return;
-  }
-
-  // Zero-cut video resolution cap via hls.js nextLevel + autoLevelCapping (0 ms audio cut!)
-  if (state._bgSavedAudioOnly) {
-    state._bgSavedAudioOnly = false;
-    if (state.audioOnlyMode) setAudioOnlyMode(false);
-  }
-  const capHeight = Number(mode);
-  const hls = state.hls;
-  if (!hls || !Array.isArray(hls.levels) || !hls.levels.length || !Number.isFinite(capHeight) || capHeight <= 0) {
-    return;
-  }
-  const capIdx = pickBackgroundCapLevelIdx(hls.levels, capHeight);
-  if (capIdx < 0) return;
-  if (!state._bgTabCapped) {
-    state._bgSavedQual = {
-      liveAutoQuality: Boolean(state.liveAutoQuality),
-      currentLevel: typeof hls.currentLevel === 'number' ? hls.currentLevel : -1,
-      autoLevelCapping: typeof hls.autoLevelCapping === 'number' ? hls.autoLevelCapping : -1,
-    };
-  }
-  state._bgTabCapped = true;
-  hls.autoLevelCapping = capIdx;
-  hls.nextLevel = capIdx;
-  hls.nextLoadLevel = capIdx;
-}
-
-function setTabBackgroundState(isBg) {
-  if (!IS_TAB_WINDOW) return;
-  const next = Boolean(isBg);
-  state._tabIsBackground = next;
-  clearTimeout(state._bgTabTimer);
-  state._bgTabTimer = null;
-  if (!next) {
-    applyBackgroundTabPolicyNow();
-    return;
-  }
-  const mode = String(state.config?.player?.bg_tab_quality || 'keep').toLowerCase();
-  if (mode === 'keep') return;
-  // Wait 4s before stepping down so quick tab peeks never churn quality
-  state._bgTabTimer = setTimeout(() => {
-    state._bgTabTimer = null;
-    if (state._tabIsBackground) applyBackgroundTabPolicyNow();
-  }, 4000);
-}
-
 function notifyTabMetaToParent(isFirstFrame = false) {
   if (!IS_TAB_WINDOW || !TAB_ID) return;
   const bridge = getTabParentBridge();
@@ -30762,8 +31016,14 @@ function notifyTabMetaToParent(isFirstFrame = false) {
     viewer_count: Number(s?.viewer_count) || 0,
     is_live: Boolean(!state.isVod && !state.isChannelOffline),
     is_vod: Boolean(state.isVod),
+    audio_only: Boolean(state.audioOnlyMode),
+    is_offline: Boolean(state.isChannelOffline),
     muted: Boolean(state.userMuted || effVol === 0),
+    volume_percent: vol,
+    paused: Boolean(v?.paused),
     playing: Boolean(s && !state.isChannelOffline && !state.audioOnlyMode && v && !v.paused && !v.ended),
+    ext_pip_active: Boolean(state.extPipActive || state.extPipOpening || state.docPipWindow),
+    swap_backup_active: Boolean(state.swapBackupActive),
     firstFrame: Boolean(isFirstFrame),
   });
 }
@@ -30789,6 +31049,9 @@ function showStreamTabStageFor(tabId) {
   const tab = (state.streamTabs || []).find((tb) => tb.id === tabId);
   if (!stage || !tab) return;
 
+  if (state.tabMiniPlayerTabId) {
+    undockTabFromMiniPlayer();
+  }
   state.activeStreamTabId = tab.id;
   state.lastActiveStreamTabId = tab.id;
 
@@ -30796,9 +31059,6 @@ function showStreamTabStageFor(tabId) {
   for (const tb of state.streamTabs) {
     const isAct = tb.id === tab.id;
     tb.iframe?.classList.toggle('is-active', isAct);
-    try {
-      tb.iframe?.contentWindow?.__xtraTabApi?.setBackground?.(!isAct);
-    } catch (_) {}
   }
   document.documentElement.classList.toggle('is-tab-theatre', Boolean(tab.theatre));
   try {
@@ -30824,15 +31084,15 @@ function hideStreamTabsStageForBackground() {
   document.documentElement.classList.remove('is-tab-theatre');
   for (const tb of state.streamTabs || []) {
     tb.iframe?.classList.remove('is-active');
-    try {
-      tb.iframe?.contentWindow?.__xtraTabApi?.setBackground?.(true);
-    } catch (_) {}
   }
   renderTopbarStreamTabs();
 }
 
 function destroyAllStreamTabIframes() {
   if (IS_POPOUT_WINDOW) return;
+  if (state.tabMiniPlayerTabId) {
+    undockTabFromMiniPlayer();
+  }
   const tabs = [...(state.streamTabs || [])];
   state.streamTabs = [];
   state.activeStreamTabId = '';
@@ -30912,9 +31172,18 @@ function initStreamTabsController() {
         renderTopbarStreamTabs();
         renderMainNav();
       }
+      if (state.tabMiniPlayerTabId === tabId) {
+        if (patch.firstFrame || patch.swap_backup_active !== undefined) {
+          attachTabMiniMirrorVideo(tb, 0);
+        }
+        syncTabMiniPlayerUi();
+      }
       if (tabId === state.activeStreamTabId) {
         syncDiscordRichPresence(false);
       }
+    },
+    focusTab: (tabId) => {
+      if (tabId) activateStreamTab(tabId);
     },
     setTabFullscreen: (tabId, enabled) => {
       const want = Boolean(enabled);
@@ -30959,7 +31228,15 @@ function initStreamTabsController() {
       }
     },
     _smokeTest: async () => {
-      const res = { opened: false, muted: false, replaced: false, closed: false };
+      const res = {
+        opened: false,
+        muted: false,
+        replaced: false,
+        focusPersistsOffWatch: false,
+        miniDockedOffWatch: false,
+        miniUndockedOnWatch: false,
+        closed: false,
+      };
       const id = openStreamInNewTab(
         {
           channel_login: 'xtraplus_smoke_a',
@@ -30980,9 +31257,23 @@ function initStreamTabsController() {
         res.muted = Boolean(tb.muted === true);
         replaceStreamTab(id, { channel_login: 'xtraplus_smoke_b', channel_name: 'SmokeB', is_live: false });
         res.replaced = Boolean(tb.channel_login === 'xtraplus_smoke_b' && state.streamTabs.length === 1);
+
+        navigate('dashboard');
+        const activePill = document.querySelector(`.stream-tab-pill[data-tab-id="${id}"]`);
+        const miniDock = $('miniPlayerDock');
+        res.focusPersistsOffWatch = Boolean(activePill && activePill.classList.contains('active'));
+        res.miniDockedOffWatch = Boolean(
+          state.inMiniPlayer &&
+          state.tabMiniPlayerTabId === id &&
+          miniDock &&
+          !miniDock.classList.contains('hidden')
+        );
+
+        activateStreamTab(id);
+        res.miniUndockedOnWatch = Boolean(!state.inMiniPlayer && !state.tabMiniPlayerTabId && miniDock && miniDock.classList.contains('hidden'));
       }
       await closeStreamTab(id);
-      res.closed = state.streamTabs.length === 0 && !state.activeStreamTabId;
+      res.closed = state.streamTabs.length === 0 && !state.activeStreamTabId && !state.tabMiniPlayerTabId;
       return res;
     },
   };
@@ -31247,9 +31538,11 @@ function renderTopbarStreamTabs() {
 
   const pulseId = state._justOpenedTabId || '';
   state._justOpenedTabId = '';
+  const primaryTabId = state.activeStreamTabId || state.lastActiveStreamTabId || entries[0]?.id || '';
 
   for (const entry of entries) {
-    const isActive = Boolean(state.activeStreamTabId && entry.id === state.activeStreamTabId && state.view === 'watch');
+    // Keep the accent focus on the active stream tab even when browsing Home/Following/Settings
+    const isActive = Boolean(primaryTabId && entry.id === primaryTabId);
     const pill = document.createElement('div');
     pill.className = `stream-tab-pill${isActive ? ' active' : ''}${pulseId && pulseId === entry.id ? ' just-opened' : ''}`;
     pill.dataset.tabId = entry.id;
@@ -31473,7 +31766,6 @@ function openStreamInNewTab(stream, { background = false, fastHandoff = false } 
       is_live: stream.is_live !== false,
       fast_handoff: Boolean(fastHandoff),
       initial_muted: false,
-      start_in_background: Boolean(background),
       stream,
     },
     { background }
@@ -31505,12 +31797,17 @@ function openVodInNewTab(vod, { background = false } = {}) {
   );
 }
 
-async function closeStreamTab(tabId) {
+async function closeStreamTab(tabId, opts = {}) {
   if (IS_POPOUT_WINDOW || !tabId) return;
   const idx = (state.streamTabs || []).findIndex((tb) => tb.id === tabId);
   if (idx < 0) return;
   const tab = state.streamTabs[idx];
   const wasActive = state.activeStreamTabId === tabId;
+  const wasMini = state.tabMiniPlayerTabId === tabId;
+
+  if (wasMini) {
+    undockTabFromMiniPlayer();
+  }
 
   state.streamTabs.splice(idx, 1);
   if (state.lastActiveStreamTabId === tabId) {
@@ -31540,6 +31837,10 @@ async function closeStreamTab(tabId) {
       }
     }
   } else {
+    if (wasMini && !opts.fromMiniClose && state.view !== 'watch' && !state.msActive && !state.inTray && state.streamTabs.length > 0) {
+      const nextPrimary = getPrimaryActiveStreamTab();
+      if (nextPrimary) dockActiveTabIntoMiniPlayer(nextPrimary.id);
+    }
     renderTopbarStreamTabs();
     renderMainNav();
   }
@@ -31558,6 +31859,9 @@ function toggleStreamTabMute(tabId) {
     tab.iframe?.contentWindow?.__xtraTabApi?.setMuted?.(nextMuted);
   } catch (_) {}
   renderTopbarStreamTabs();
+  if (state.tabMiniPlayerTabId === tabId) {
+    syncTabMiniPlayerUi();
+  }
 }
 
 function cycleStreamTabs(dir = 1) {
@@ -31578,6 +31882,8 @@ function handleTabActionFromChild(payload = {}) {
     cycleStreamTabs(Number(payload.dir) || 1);
   } else if (act === 'close_tab' && payload.id) {
     closeStreamTab(String(payload.id));
+  } else if (act === 'minimize_to_mini') {
+    navigate(state.lastNonWatchView || 'dashboard');
   } else if (act === 'browse_category' && payload.name) {
     hideStreamTabsStageForBackground();
     openBrowseCategory(String(payload.name), String(payload.box_art_url || ''));

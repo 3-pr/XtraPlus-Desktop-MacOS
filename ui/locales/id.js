@@ -1447,11 +1447,4 @@ export default {
   cov_per_channel_short: "Per channel",
   set_ch_overlay_per_ch: "Simpan tata letak per channel",
   set_ch_overlay_per_ch_desc: "Menyimpan posisi, ukuran, dan penempelan overlay secara terpisah untuk setiap streamer.",
-  set_bg_tab_qual: "Kualitas tab latar belakang",
-  set_bg_tab_qual_desc: "Mengurangi penggunaan GPU dan data pada tab tidak aktif setelah 4 dtk. 160p/360p/480p beralih tanpa jeda; Audio saja paling hemat tetapi ada jeda singkat saat kembali.",
-  set_bg_tab_keep: "Tidak berubah (bawaan)",
-  set_bg_tab_160: "160p (hemat maks., 0 jeda)",
-  set_bg_tab_360: "360p (seimbang, 0 jeda)",
-  set_bg_tab_480: "480p (0 jeda)",
-  set_bg_tab_audio: "Audio saja (jeda singkat saat kembali)",
 };

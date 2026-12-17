@@ -258,10 +258,6 @@ fn default_auto_pip_mode() -> String {
     "off".to_string()
 }
 
-fn default_bg_tab_quality() -> String {
-    "keep".to_string()
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlayerConfig {
     pub hwdec: HwDecMode,
@@ -347,9 +343,6 @@ pub struct PlayerConfig {
     /// Desktop Auto Picture-in-Picture mode: "off" (default) | "minimize" | "blur"
     #[serde(default = "default_auto_pip_mode")]
     pub auto_pip_mode: String,
-    /// Background stream tab quality mode: "keep" (default) | "160" | "360" | "480" | "audio"
-    #[serde(default = "default_bg_tab_quality")]
-    pub bg_tab_quality: String,
 }
 
 impl Default for PlayerConfig {
@@ -397,7 +390,6 @@ impl Default for PlayerConfig {
             multistream_quality_profile: default_ms_quality_profile(),
             multistream_custom_caps: default_ms_custom_caps(),
             auto_pip_mode: default_auto_pip_mode(),
-            bg_tab_quality: default_bg_tab_quality(),
         }
     }
 }

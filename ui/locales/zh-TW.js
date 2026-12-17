@@ -1422,11 +1422,4 @@ export default {
   cov_per_channel_short: "依頻道記憶",
   set_ch_overlay_per_ch: "依頻道記住位置與大小",
   set_ch_overlay_per_ch_desc: "為每位實況主分別保存懸浮聊天的位置、尺寸與對齊方式。",
-  set_bg_tab_qual: "背景分頁畫質",
-  set_bg_tab_qual_desc: "分頁切至背景 4 秒後自動降低 GPU 與頻寬佔用。160p/360p/480p 無縫切換零中斷；僅音訊最省流量，但切回時會有短暫重新載入。",
-  set_bg_tab_keep: "保持不變（預設）",
-  set_bg_tab_160: "160p（最省資源，零中斷）",
-  set_bg_tab_360: "360p（均衡，零中斷）",
-  set_bg_tab_480: "480p（零中斷）",
-  set_bg_tab_audio: "僅音訊（切回時有短暫中斷）",
 };

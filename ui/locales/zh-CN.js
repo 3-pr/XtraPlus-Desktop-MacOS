@@ -1422,11 +1422,4 @@ export default {
   cov_per_channel_short: "按频道保存",
   set_ch_overlay_per_ch: "按频道记住位置与大小",
   set_ch_overlay_per_ch_desc: "为每位主播分别保存悬浮聊天的位置、尺寸与停靠方式。",
-  set_bg_tab_qual: "后台标签页画质",
-  set_bg_tab_qual_desc: "标签页切至后台 4 秒后自动降低 GPU 和带宽占用。160p/360p/480p 无缝切换零卡顿；仅音频最省流量，但切回时会有短暂重新加载。",
-  set_bg_tab_keep: "保持不变（默认）",
-  set_bg_tab_160: "160p（最省资源，零中断）",
-  set_bg_tab_360: "360p（均衡，零中断）",
-  set_bg_tab_480: "480p（零中断）",
-  set_bg_tab_audio: "仅音频（切回时有短暂中断）",
 };

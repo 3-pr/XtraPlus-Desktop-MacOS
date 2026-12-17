@@ -1432,11 +1432,4 @@ export default {
   cov_per_channel_short: "Na kanał",
   set_ch_overlay_per_ch: "Zapamiętaj układ dla każdego kanału",
   set_ch_overlay_per_ch_desc: "Zapisuje osobną pozycję, rozmiar i kotwiczenie nakładki czatu dla każdego streamera.",
-  set_bg_tab_qual: "Jakość kart w tle",
-  set_bg_tab_qual_desc: "Zmniejsza zużycie GPU i sieci na nieaktywnych kartach po 4 s. 160p/360p/480p przełączają się bez przerw; Tylko audio oszczędza najwięcej, ale powoduje krótkie przeładowanie po powrocie.",
-  set_bg_tab_keep: "Bez zmian (domyślne)",
-  set_bg_tab_160: "160p (maks. oszczędność, 0 przerw)",
-  set_bg_tab_360: "360p (zbalansowana, 0 przerw)",
-  set_bg_tab_480: "480p (0 przerw)",
-  set_bg_tab_audio: "Tylko audio (krótka przerwa po powrocie)",
 };
