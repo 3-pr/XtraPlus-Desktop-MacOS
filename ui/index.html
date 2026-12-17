@@ -447,6 +447,8 @@
                 <div id="statsNerdsOverlay" class="nerds-overlay hidden"></div>
                 <!-- Twitch-style floating Reopen Chat arrow (ONLY visible when chat is collapsed!) -->
                 <button id="btnChatExpandFloat" class="chat-expand-float hidden" data-i18n-title="tt_show_chat" title="Afficher le chat"></button>
+                <!-- Subtle unlock pill ONLY shown when Chat Overlay is in click-through (read-only) mode -->
+                <button id="btnChatOverlayUnlock" type="button" class="chat-overlay-unlock-pill hidden" data-i18n-title="tt_chat_overlay_unlock" title="Déverrouiller l'overlay chat"></button>
 
                 <!-- Twitch + Twitch-Guard Grade Player HUD -->
                 <div id="playerHud" class="player-hud">
@@ -517,6 +519,7 @@
                       </div>
 
                       <button id="btnScreenshot" class="hud-btn" data-i18n-title="tt_screenshot" title="Capture d'écran PNG"></button>
+                      <button id="btnChatOverlay" class="hud-btn" data-i18n-title="tt_chat_overlay" title="Chat en overlay sur le stream"></button>
                       <button id="btnPip" class="hud-btn" data-i18n-title="tt_pip" title="Picture-in-Picture"></button>
                       <button id="btnTheatre" class="hud-btn" data-i18n-title="tt_theatre" title="Mode Théâtre (Alt+T)"></button>
                       <button id="btnFullscreen" class="hud-btn" data-i18n-title="tt_fullscreen" title="Plein écran (F)"></button>
@@ -607,9 +610,32 @@
                   <button id="chatSharedHeaderBtn" type="button" class="chat-shared-hdr-btn hidden"></button>
                 </div>
                 <div class="chat-header-actions">
+                  <button id="btnChatOverlayOpts" class="icon-btn small hidden" data-i18n-title="tt_chat_overlay_opts" title="Options de l'overlay chat"></button>
+                  <button id="btnChatOverlayLock" class="icon-btn small hidden" data-i18n-title="tt_chat_overlay_lock" title="Mode lecture seule (clic à travers)"></button>
+                  <button id="btnChatOverlayDock" class="icon-btn small hidden" data-i18n-title="tt_chat_overlay_dock" title="Rattacher le chat sur le côté"></button>
                   <button id="btnChatSideSwap" class="icon-btn small" data-i18n-title="tt_swap_chat" title="Inverser côté gauche / droite"></button>
                 </div>
               </div>
+              <div id="chatOverlayBar" class="chat-overlay-bar hidden">
+                <div class="cov-row">
+                  <span class="cov-lbl" data-i18n="cov_opacity">Opacité</span>
+                  <input id="covOpacityRange" class="cov-range" type="range" min="0" max="95" step="1" value="58" />
+                  <span id="covOpacityVal" class="cov-val">58%</span>
+                </div>
+                <div class="cov-toggles">
+                  <button type="button" id="btnCovToggleInput" class="cov-chip active"></button>
+                  <button type="button" id="btnCovToggleAutoFs" class="cov-chip"></button>
+                  <button type="button" id="btnCovResetPos" class="cov-chip"></button>
+                </div>
+              </div>
+              <div class="chat-ov-resize cov-rh-n" data-cov-edge="n"></div>
+              <div class="chat-ov-resize cov-rh-s" data-cov-edge="s"></div>
+              <div class="chat-ov-resize cov-rh-e" data-cov-edge="e"></div>
+              <div class="chat-ov-resize cov-rh-w" data-cov-edge="w"></div>
+              <div class="chat-ov-resize cov-rh-ne" data-cov-edge="ne"></div>
+              <div class="chat-ov-resize cov-rh-nw" data-cov-edge="nw"></div>
+              <div class="chat-ov-resize cov-rh-se" data-cov-edge="se"></div>
+              <div class="chat-ov-resize cov-rh-sw" data-cov-edge="sw"></div>
               <div id="chatSharedPopover" class="ch-collab-popover hidden"></div>
 
               <!-- Quick Chat Channel Switcher Pills (visible whenever PiP overlays or Multi-Stream are active!) -->

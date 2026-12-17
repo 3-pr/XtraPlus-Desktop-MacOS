@@ -363,10 +363,13 @@ const state = {
   pendingReturnPopoutId: '',
   popoutSession: null,
   popoutChatPlacement: 'Hidden',
+  popoutChatOverlay: false,
   popoutPinned: false,
   popoutHandoffDone: false,
   popoutParkedChannel: null,
   chatLastVisiblePlacement: 'Right',
+  chatOverlayFsDismissed: false,
+  chatOverlayBarOpen: false,
   _chatDirtyWhileHidden: false,
   _chatPendingRenderBatch: [],
   _chatFlushRaf: 0,
@@ -903,6 +906,7 @@ function mountStaticIcons() {
   if ($('btnHudClip')) $('btnHudClip').innerHTML = Icons.clip(18);
   if ($('btnHudSpeed')) $('btnHudSpeed').innerHTML = `${Icons.speed(14)}<span>1x</span>`;
   $('btnScreenshot').innerHTML = Icons.camera(20);
+  if ($('btnChatOverlay')) $('btnChatOverlay').innerHTML = Icons.chatOverlay(20);
   $('btnPlayerSettings').innerHTML = Icons.settingsFill(20);
   $('btnPip').innerHTML = Icons.pip(20);
   $('btnTheatre').innerHTML = Icons.theatre(20);
@@ -927,6 +931,13 @@ function mountStaticIcons() {
   if ($('btnMiniPlayPause')) $('btnMiniPlayPause').innerHTML = Icons.pause(20);
   if ($('btnMiniAudioPlay')) $('btnMiniAudioPlay').innerHTML = Icons.pause(13);
   $('btnChatQuickSettings').innerHTML = Icons.settings(16);
+  if ($('btnChatOverlayOpts')) $('btnChatOverlayOpts').innerHTML = Icons.sliders(13);
+  if ($('btnChatOverlayLock')) $('btnChatOverlayLock').innerHTML = state.config?.chat?.overlay_click_through ? Icons.lock(13) : Icons.unlock(13);
+  if ($('btnChatOverlayDock')) $('btnChatOverlayDock').innerHTML = Icons.dockPanel(14);
+  if ($('btnChatOverlayUnlock')) $('btnChatOverlayUnlock').innerHTML = `${Icons.unlock(13)}<span>${escapeHtml(t('cov_unlock_btn'))}</span>`;
+  if ($('btnCovToggleInput')) $('btnCovToggleInput').textContent = t('cov_input_toggle');
+  if ($('btnCovToggleAutoFs')) $('btnCovToggleAutoFs').textContent = t('cov_auto_fs_short');
+  if ($('btnCovResetPos')) $('btnCovResetPos').textContent = t('cov_reset_pos');
   $('btnChatSideSwap').innerHTML = Icons.swap(14);
   $('btnChatCollapse').innerHTML = IS_POPOUT_WINDOW ? Icons.collapseLeft(15) : Icons.collapseRight(16);
   $('btnChatExpandFloat').innerHTML = IS_POPOUT_WINDOW ? Icons.collapseRight(22, 2.2) : Icons.collapseLeft(25, 2.5);
@@ -996,6 +1007,7 @@ function applyHudButtonVisibility() {
   $('btnHudQuality')?.classList.toggle('hidden', p.hud_show_quality === false);
   $('btnHudClip')?.classList.toggle('hidden', p.hud_show_clip === false || state.isChannelOffline);
   $('btnScreenshot')?.classList.toggle('hidden', p.hud_show_screenshot === false || Boolean(state.audioOnlyMode));
+  $('btnChatOverlay')?.classList.toggle('hidden', p.hud_show_chat_overlay === false || Boolean(state.msActive));
   $('btnPip')?.classList.toggle('hidden', p.hud_show_pip === false || Boolean(state.audioOnlyMode));
   $('btnTheatre')?.classList.toggle('hidden', p.hud_show_theatre === false);
 }
@@ -2108,7 +2120,10 @@ function navigate(view) {
     loadFollowedLive();
   }
   if (view === 'watch') {
+    applyChatPlacement();
     flushHiddenChatRerenderIfNeeded();
+  } else {
+    applyChatPlacement();
   }
 }
 
@@ -9983,6 +9998,8 @@ function enterMultiStreamWith(extraStream = null, skipPicker = false) {
   if (!state.msActive) {
     window.exitExternalPip?.(false);
     state.msActive = true;
+    applyChatPlacement();
+    applyHudButtonVisibility();
     state.lastMsSession = null;
     state.preservingMsReturn = false;
     updateBackToMultiButton();
@@ -10242,6 +10259,8 @@ function exitMultiStream(switchToFocused = true) {
   $('channelLowerSection').classList.remove('hidden');
   renderMainNav();
   renderChatSourceSwitcher();
+  applyChatPlacement();
+  applyHudButtonVisibility();
   syncDiscordRichPresence(true);
 
   if (switchingToOther && focusedTile) {
@@ -15774,7 +15793,19 @@ function applyChatVisualOptions() {
   document.documentElement.setAttribute('data-chat-density', cc.message_density || 'normal');
 }
 
+function isChatOverlayEffective() {
+  const cc = state.config?.chat;
+  if (!cc) return false;
+  if (state.msActive || state.inMiniPlayer) return false;
+  if (!IS_POPOUT_WINDOW && state.view !== 'watch') return false;
+  if (IS_POPOUT_WINDOW) return Boolean(state.popoutChatOverlay);
+  if (cc.overlay_enabled) return true;
+  if (cc.overlay_auto_fullscreen && isAppFullscreen() && !state.chatOverlayFsDismissed) return true;
+  return false;
+}
+
 function isChatPanelVisible() {
+  if (isChatOverlayEffective()) return true;
   const pos = IS_POPOUT_WINDOW ? state.popoutChatPlacement : state.config?.chat?.placement;
   if (pos === 'Hidden') return false;
   if (!IS_POPOUT_WINDOW && state.view !== 'watch') return false;
@@ -16003,36 +16034,310 @@ function showChatReplyTooltipForLine(replyLine, row) {
   if (rtList) rtList.scrollTop = rtList.scrollHeight;
 }
 
+function applyChatOverlayGeometry() {
+  const panel = $('chatPanel');
+  const stage = $('videoStage');
+  const cc = state.config?.chat;
+  if (!panel || !stage || !cc || !panel.classList.contains('is-chat-overlay')) return;
+  const sw = stage.clientWidth || 0;
+  const sh = stage.clientHeight || 0;
+  if (sw < 200 || sh < 180) return;
+
+  const pad = 8;
+  const maxW = Math.max(220, Math.min(620, sw - pad * 2));
+  const w = Math.round(Math.max(220, Math.min(maxW, Number(cc.overlay_w_px) || 340)));
+  const hPct = Math.max(0.28, Math.min(0.96, Number(cc.overlay_h_pct) || 0.8));
+  const h = Math.round(Math.max(180, Math.min(sh - pad * 2, sh * hPct)));
+  const rawX = Math.round((typeof cc.overlay_x_pct === 'number' ? cc.overlay_x_pct : 0.72) * sw);
+  const rawY = Math.round((typeof cc.overlay_y_pct === 'number' ? cc.overlay_y_pct : 0.06) * sh);
+  const x = Math.max(pad, Math.min(sw - w - pad, rawX));
+  const y = Math.max(pad, Math.min(sh - h - pad, rawY));
+
+  panel.style.setProperty('--cov-x', `${x}px`);
+  panel.style.setProperty('--cov-y', `${y}px`);
+  panel.style.setProperty('--cov-w', `${w}px`);
+  panel.style.setProperty('--cov-h', `${h}px`);
+}
+
+function syncChatOverlayVisuals() {
+  const panel = $('chatPanel');
+  const cc = state.config?.chat;
+  if (!panel || !cc) return;
+  const active = panel.classList.contains('is-chat-overlay');
+  const btnHud = $('btnChatOverlay');
+  if (btnHud) btnHud.classList.toggle('active', active);
+  if (!active) {
+    panel.classList.remove('is-click-through', 'overlay-hide-input', 'cov-low-bg');
+    $('btnChatOverlayUnlock')?.classList.add('hidden');
+    $('chatOverlayBar')?.classList.add('hidden');
+    return;
+  }
+  const op = Math.max(0, Math.min(0.95, typeof cc.overlay_opacity === 'number' ? cc.overlay_opacity : 0.58));
+  const pct = Math.round(op * 100);
+  panel.style.setProperty('--cov-alpha', op.toFixed(2));
+  panel.style.setProperty('--cov-blur', op <= 0.04 ? '0px' : `${Math.round(4 + op * 10)}px`);
+  panel.style.setProperty('--cov-border-alpha', op <= 0.04 ? '0' : (0.06 + op * 0.14).toFixed(2));
+  panel.style.setProperty('--cov-shadow-alpha', op <= 0.04 ? '0' : (0.12 + op * 0.42).toFixed(2));
+  panel.classList.toggle('cov-low-bg', op < 0.48);
+
+  const clickThrough = Boolean(cc.overlay_click_through);
+  const showInput = cc.overlay_show_input !== false;
+  panel.classList.toggle('is-click-through', clickThrough);
+  panel.classList.toggle('overlay-hide-input', !showInput);
+  $('btnChatOverlayUnlock')?.classList.toggle('hidden', !clickThrough);
+
+  const lockBtn = $('btnChatOverlayLock');
+  if (lockBtn) {
+    lockBtn.classList.toggle('active', clickThrough);
+    lockBtn.innerHTML = clickThrough ? Icons.lock(13) : Icons.unlock(13);
+  }
+  const optsBtn = $('btnChatOverlayOpts');
+  if (optsBtn) optsBtn.classList.toggle('active', Boolean(state.chatOverlayBarOpen) && !clickThrough);
+  $('chatOverlayBar')?.classList.toggle('hidden', !state.chatOverlayBarOpen || clickThrough);
+
+  const rng = $('covOpacityRange');
+  const valEl = $('covOpacityVal');
+  if (rng) rng.value = String(pct);
+  if (valEl) valEl.textContent = `${pct}%`;
+  $('btnCovToggleInput')?.classList.toggle('active', showInput);
+  $('btnCovToggleAutoFs')?.classList.toggle('active', Boolean(cc.overlay_auto_fullscreen));
+}
+
+async function toggleChatOverlay(forceState = null) {
+  const cc = state.config?.chat;
+  if (!cc || state.msActive) return;
+  const currentlyActive = isChatOverlayEffective();
+  const next = forceState === null ? !currentlyActive : Boolean(forceState);
+
+  if (IS_POPOUT_WINDOW) {
+    state.popoutChatOverlay = next;
+    applyChatPlacement();
+    return;
+  }
+
+  if (next) {
+    state.chatOverlayFsDismissed = false;
+    cc.overlay_enabled = true;
+  } else {
+    cc.overlay_enabled = false;
+    if (isAppFullscreen() && cc.overlay_auto_fullscreen) {
+      state.chatOverlayFsDismissed = true;
+    }
+    state.chatOverlayBarOpen = false;
+  }
+  applyChatPlacement();
+  await persistConfig();
+}
+
+function resetChatOverlayPosition() {
+  const cc = state.config?.chat;
+  if (!cc) return;
+  cc.overlay_x_pct = 0.72;
+  cc.overlay_y_pct = 0.06;
+  cc.overlay_w_px = 340;
+  cc.overlay_h_pct = 0.8;
+  applyChatOverlayGeometry();
+  persistConfig().catch(() => {});
+}
+
+function initChatOverlayDragAndResize() {
+  const panel = $('chatPanel');
+  const header = $('chatHeader');
+  if (!panel || !header || panel.dataset.covDragBound) return;
+  panel.dataset.covDragBound = '1';
+
+  let dragMode = null; // 'move' | 'resize'
+  let resizeEdge = '';
+  let startX = 0;
+  let startY = 0;
+  let startRect = null;
+  let stageRect = null;
+
+  header.addEventListener('mousedown', (e) => {
+    if (e.button !== 0) return;
+    if (!panel.classList.contains('is-chat-overlay') || panel.classList.contains('is-click-through')) return;
+    if (e.target.closest('button, input, select, a')) return;
+    const stage = $('videoStage');
+    if (!stage) return;
+    e.preventDefault();
+    e.stopPropagation();
+    dragMode = 'move';
+    startX = e.clientX;
+    startY = e.clientY;
+    stageRect = stage.getBoundingClientRect();
+    const pr = panel.getBoundingClientRect();
+    startRect = {
+      x: pr.left - stageRect.left,
+      y: pr.top - stageRect.top,
+      w: pr.width,
+      h: pr.height,
+    };
+    panel.classList.add('is-dragging');
+  });
+
+  panel.querySelectorAll('.chat-ov-resize[data-cov-edge]').forEach((handle) => {
+    handle.addEventListener('mousedown', (e) => {
+      if (e.button !== 0) return;
+      if (!panel.classList.contains('is-chat-overlay') || panel.classList.contains('is-click-through')) return;
+      const stage = $('videoStage');
+      if (!stage) return;
+      e.preventDefault();
+      e.stopPropagation();
+      dragMode = 'resize';
+      resizeEdge = handle.dataset.covEdge || '';
+      startX = e.clientX;
+      startY = e.clientY;
+      stageRect = stage.getBoundingClientRect();
+      const pr = panel.getBoundingClientRect();
+      startRect = {
+        x: pr.left - stageRect.left,
+        y: pr.top - stageRect.top,
+        w: pr.width,
+        h: pr.height,
+      };
+      panel.classList.add('is-resizing');
+    });
+  });
+
+  window.addEventListener('mousemove', (e) => {
+    if (!dragMode || !startRect || !stageRect) return;
+    const cc = state.config?.chat;
+    if (!cc) return;
+    const sw = Math.max(240, stageRect.width);
+    const sh = Math.max(200, stageRect.height);
+    const pad = 8;
+    const dx = e.clientX - startX;
+    const dy = e.clientY - startY;
+
+    if (dragMode === 'move') {
+      const nx = Math.max(pad, Math.min(sw - startRect.w - pad, startRect.x + dx));
+      const ny = Math.max(pad, Math.min(sh - startRect.h - pad, startRect.y + dy));
+      cc.overlay_x_pct = nx / sw;
+      cc.overlay_y_pct = ny / sh;
+      panel.style.setProperty('--cov-x', `${Math.round(nx)}px`);
+      panel.style.setProperty('--cov-y', `${Math.round(ny)}px`);
+      return;
+    }
+
+    const minW = 220;
+    const maxW = Math.max(minW, Math.min(620, sw - pad * 2));
+    const minH = 180;
+    const maxH = Math.max(minH, sh - pad * 2);
+
+    let nx = startRect.x;
+    let ny = startRect.y;
+    let nw = startRect.w;
+    let nh = startRect.h;
+
+    if (resizeEdge.includes('e')) {
+      nw = Math.max(minW, Math.min(Math.min(maxW, sw - pad - nx), startRect.w + dx));
+    }
+    if (resizeEdge.includes('w')) {
+      const right = startRect.x + startRect.w;
+      nw = Math.max(minW, Math.min(Math.min(maxW, right - pad), startRect.w - dx));
+      nx = right - nw;
+    }
+    if (resizeEdge.includes('s')) {
+      nh = Math.max(minH, Math.min(Math.min(maxH, sh - pad - ny), startRect.h + dy));
+    }
+    if (resizeEdge.includes('n')) {
+      const bottom = startRect.y + startRect.h;
+      nh = Math.max(minH, Math.min(Math.min(maxH, bottom - pad), startRect.h - dy));
+      ny = bottom - nh;
+    }
+
+    cc.overlay_x_pct = nx / sw;
+    cc.overlay_y_pct = ny / sh;
+    cc.overlay_w_px = Math.round(nw);
+    cc.overlay_h_pct = Math.max(0.28, Math.min(0.96, nh / sh));
+
+    panel.style.setProperty('--cov-x', `${Math.round(nx)}px`);
+    panel.style.setProperty('--cov-y', `${Math.round(ny)}px`);
+    panel.style.setProperty('--cov-w', `${Math.round(nw)}px`);
+    panel.style.setProperty('--cov-h', `${Math.round(nh)}px`);
+  });
+
+  window.addEventListener('mouseup', () => {
+    if (!dragMode) return;
+    dragMode = null;
+    resizeEdge = '';
+    startRect = null;
+    stageRect = null;
+    panel.classList.remove('is-dragging', 'is-resizing');
+    persistConfig().catch(() => {});
+  });
+}
+
 function applyChatPlacement() {
   const layout = $('watchLayout');
+  const panel = $('chatPanel');
+  const stage = $('videoStage');
+  const hud = $('playerHud');
   const pos = IS_POPOUT_WINDOW ? state.popoutChatPlacement : state.config.chat.placement;
   if (pos === 'Left' || pos === 'Right') {
     state.chatLastVisiblePlacement = pos;
   }
+
+  const overlayActive = isChatOverlayEffective();
+  layout.classList.toggle('chat-overlay-active', overlayActive);
   layout.classList.remove('chat-left', 'chat-hidden');
-  if (pos === 'Left') layout.classList.add('chat-left');
-  if (pos === 'Hidden') layout.classList.add('chat-hidden');
+  if (!overlayActive) {
+    if (pos === 'Left') layout.classList.add('chat-left');
+    if (pos === 'Hidden') layout.classList.add('chat-hidden');
+  }
+
+  if (panel && stage && layout) {
+    const box = $('chatMessages');
+    const wasAtBottom = box ? box.scrollHeight - box.scrollTop - box.clientHeight < 48 : true;
+    if (overlayActive) {
+      if (panel.parentElement !== stage) {
+        if (hud && hud.parentElement === stage) stage.insertBefore(panel, hud);
+        else stage.appendChild(panel);
+      }
+      panel.classList.add('is-chat-overlay');
+    } else {
+      panel.classList.remove('is-chat-overlay', 'is-click-through', 'overlay-hide-input', 'cov-low-bg', 'is-dragging', 'is-resizing');
+      panel.style.removeProperty('--cov-x');
+      panel.style.removeProperty('--cov-y');
+      panel.style.removeProperty('--cov-w');
+      panel.style.removeProperty('--cov-h');
+      if (panel.parentElement !== layout) {
+        layout.appendChild(panel);
+      }
+    }
+    if (wasAtBottom && box && isChatPanelVisible()) {
+      requestAnimationFrame(() => {
+        if (box) box.scrollTop = box.scrollHeight;
+      });
+    }
+  }
+
   applyChatVisualOptions();
+  syncChatOverlayVisuals();
+  if (overlayActive) {
+    requestAnimationFrame(() => applyChatOverlayGeometry());
+  }
 
   const isLeft = pos === 'Left';
   // In detached popout windows, opening chat EXPANDS the window outward (+340px) and closing SHRINKS it back (-340px),
   // so arrows point in the real physical expand/collapse direction (inverted vs main fixed-width window).
-  $('btnChatCollapse').innerHTML = IS_POPOUT_WINDOW
-    ? (isLeft ? Icons.collapseRight(15) : Icons.collapseLeft(15))
-    : (isLeft ? Icons.collapseLeft(15) : Icons.collapseRight(15));
+  $('btnChatCollapse').innerHTML = overlayActive
+    ? Icons.x(14)
+    : IS_POPOUT_WINDOW
+      ? (isLeft ? Icons.collapseRight(15) : Icons.collapseLeft(15))
+      : (isLeft ? Icons.collapseLeft(15) : Icons.collapseRight(15));
   const floatBtn = $('btnChatExpandFloat');
   if (floatBtn) {
-    floatBtn.classList.toggle('hidden', pos !== 'Hidden');
+    floatBtn.classList.toggle('hidden', overlayActive || pos !== 'Hidden');
     floatBtn.innerHTML = IS_POPOUT_WINDOW
       ? (isLeft ? Icons.collapseLeft(22, 2.2) : Icons.collapseRight(22, 2.2))
       : (isLeft ? Icons.collapseRight(25, 2.5) : Icons.collapseLeft(25, 2.5));
   }
-  const stage = $('videoStage');
   if (stage) {
-    stage.classList.toggle('chat-collapsed-right', pos === 'Hidden' && !isLeft);
-    stage.classList.toggle('chat-collapsed-left', pos === 'Hidden' && isLeft);
+    stage.classList.toggle('chat-collapsed-right', !overlayActive && pos === 'Hidden' && !isLeft);
+    stage.classList.toggle('chat-collapsed-left', !overlayActive && pos === 'Hidden' && isLeft);
   }
-  if (pos === 'Hidden') {
+  if (!overlayActive && pos === 'Hidden') {
     hideChatRowHoverBar();
     hideChatBadgeTooltip();
   } else {
@@ -17247,6 +17552,16 @@ function renderChatSettingsDrawer(preserveScroll = true) {
           <button type="button" class="seg-btn ${cc.placement === 'Hidden' ? 'active' : ''}" data-cs-pos="Hidden" style="flex:1">${escapeHtml(t('pos_hidden'))}</button>
         </div>
       </div>
+      ${toggleRow(Icons.chatOverlay(13), 'overlay_enabled', escapeHtml(t('set_ch_overlay')), escapeHtml(t('set_ch_overlay_short')))}
+      ${toggleRow(Icons.maximize(13), 'overlay_auto_fullscreen', escapeHtml(t('set_ch_overlay_autofs')), '')}
+      ${toggleRow(Icons.lock(13), 'overlay_click_through', escapeHtml(t('set_ch_overlay_clickthrough')), '')}
+      <div class="cs-row">
+        <div class="cs-row-main">
+          <span class="cs-row-ico">${Icons.eye(13)}</span>
+          <div><div class="cs-lbl">${escapeHtml(t('cov_opacity'))}</div><div class="cs-sub" id="csCovOpacityVal">${Math.round((typeof cc.overlay_opacity === 'number' ? cc.overlay_opacity : 0.58) * 100)}%</div></div>
+        </div>
+        <input id="csCovOpacityRange" type="range" min="0" max="95" value="${Math.round((typeof cc.overlay_opacity === 'number' ? cc.overlay_opacity : 0.58) * 100)}" style="width:110px" />
+      </div>
       <div class="cs-row-col">
         <div class="cs-row-main">
           <span class="cs-row-ico">${Icons.sliders(13)}</span>
@@ -17469,6 +17784,19 @@ function renderChatSettingsDrawer(preserveScroll = true) {
   });
   $('csDelaySecRange')?.addEventListener('change', async (e) => {
     cc.delay_seconds = Number(e.target.value) || 5;
+    await persistConfig();
+  });
+  $('csCovOpacityRange')?.addEventListener('input', (e) => {
+    const pct = Math.max(0, Math.min(95, Number(e.target.value) || 0));
+    cc.overlay_opacity = pct / 100;
+    const lbl = $('csCovOpacityVal');
+    if (lbl) lbl.textContent = `${pct}%`;
+    syncChatOverlayVisuals();
+  });
+  $('csCovOpacityRange')?.addEventListener('change', async (e) => {
+    const pct = Math.max(0, Math.min(95, Number(e.target.value) || 0));
+    cc.overlay_opacity = pct / 100;
+    syncChatOverlayVisuals();
     await persistConfig();
   });
   drawer.querySelectorAll('[data-cs-toggle]').forEach((sw) => {
@@ -18794,6 +19122,7 @@ function buildSettingsSearchIndex() {
     { key: 'hud_dvr', cat: 'player', sub: 'hud', title: t('set_hud_dvr'), desc: t('set_hud_dvr_desc'), crumb: crumb('player', 'set_sub_hud') },
     { key: 'hud_clip', cat: 'player', sub: 'hud', title: t('set_hud_clip'), desc: t('set_hud_clip_desc'), crumb: crumb('player', 'set_sub_hud') },
     { key: 'hud_shot', cat: 'player', sub: 'hud', title: t('set_hud_shot'), desc: t('set_pl_sec_hud'), crumb: crumb('player', 'set_sub_hud') },
+    { key: 'hud_chat_overlay', cat: 'player', sub: 'hud', title: t('set_hud_chat_overlay'), desc: t('set_ch_overlay_desc'), crumb: crumb('player', 'set_sub_hud') },
     { key: 'hud_pip', cat: 'player', sub: 'hud', title: t('set_hud_pip'), desc: t('set_pl_sec_hud'), crumb: crumb('player', 'set_sub_hud') },
     { key: 'hud_theatre', cat: 'player', sub: 'hud', title: t('set_hud_theatre'), desc: t('set_pl_sec_hud'), crumb: crumb('player', 'set_sub_hud') },
     // Player - Advanced
@@ -18811,6 +19140,8 @@ function buildSettingsSearchIndex() {
     { key: 'shortcuts', cat: 'player', sub: 'shortcuts', title: t('kbd_title'), desc: t('kbd_fullscreen'), crumb: crumb('player', 'set_sub_shortcuts') },
     // Chat - Display
     { key: 'ch_pos', cat: 'chat', sub: 'display', title: t('set_ch_pos'), desc: t('set_ch_pos_desc'), crumb: crumb('chat', 'set_sub_chat_display') },
+    { key: 'ch_overlay', cat: 'chat', sub: 'display', title: t('set_ch_overlay'), desc: t('set_ch_overlay_desc'), crumb: crumb('chat', 'set_sub_chat_display') },
+    { key: 'ch_overlay_autofs', cat: 'chat', sub: 'display', title: t('set_ch_overlay_autofs'), desc: t('set_ch_overlay_autofs_desc'), crumb: crumb('chat', 'set_sub_chat_display') },
     { key: 'ch_font_size', cat: 'chat', sub: 'display', title: t('set_ch_font_size'), desc: t('set_ch_font_size_desc'), crumb: crumb('chat', 'set_sub_chat_display') },
     { key: 'ch_emote_size', cat: 'chat', sub: 'display', title: t('set_ch_emote_size'), desc: t('set_ch_emote_size_desc'), crumb: crumb('chat', 'set_sub_chat_display') },
     { key: 'ch_msg_density', cat: 'chat', sub: 'display', title: t('set_ch_msg_density'), desc: t('set_ch_msg_density_desc'), crumb: crumb('chat', 'set_sub_chat_display') },
@@ -20071,6 +20402,7 @@ function renderSettingsPane() {
         { rowKey: 'hud_dvr', toggle: 'hud_show_dvr_skip', icon: Icons.rewind30(15), tone: '', title: t('set_hud_dvr'), desc: t('set_hud_dvr_desc'), on: c.player.hud_show_dvr_skip !== false },
         { rowKey: 'hud_clip', toggle: 'hud_show_clip', icon: Icons.clip(15), tone: '', title: t('set_hud_clip'), desc: t('set_hud_clip_desc'), on: c.player.hud_show_clip !== false },
         { rowKey: 'hud_shot', toggle: 'hud_show_screenshot', icon: Icons.camera(15), tone: '', title: t('set_hud_shot'), desc: '', on: c.player.hud_show_screenshot !== false },
+        { rowKey: 'hud_chat_overlay', toggle: 'hud_show_chat_overlay', icon: Icons.chatOverlay(15), tone: 'tone-purple', title: t('set_hud_chat_overlay'), desc: '', on: c.player.hud_show_chat_overlay !== false },
         { rowKey: 'hud_pip', toggle: 'hud_show_pip', icon: Icons.pip(15), tone: '', title: t('set_hud_pip'), desc: '', on: c.player.hud_show_pip !== false },
         { rowKey: 'hud_theatre', toggle: 'hud_show_theatre', icon: Icons.theatre(15), tone: '', title: t('set_hud_theatre'), desc: '', on: c.player.hud_show_theatre !== false },
       ];
@@ -20449,6 +20781,25 @@ function renderSettingsPane() {
         ${settingRow(Icons.award(15), 'tone-amber', escapeHtml(t('set_ch_roles')), '', `<button class="switch ${c.chat.highlight_roles !== false ? 'on' : ''}" data-ct="highlight_roles"></button>`, 'ch_roles')}
         ${settingRow(Icons.bell(15), 'tone-pink', escapeHtml(t('set_ch_mentions')), escapeHtml(t('set_ch_mentions_desc')), `<button class="switch ${c.chat.highlight_mentions_red !== false ? 'on' : ''}" data-ct="highlight_mentions_red"></button>`, 'ch_mentions')}
         ${settingRow(Icons.terminal(15), '', escapeHtml(t('set_ch_bot_badge')), '', `<button class="switch ${c.chat.show_bot_badge !== false ? 'on' : ''}" data-ct="show_bot_badge"></button>`, 'ch_bot_badge')}
+      </div>
+      <div class="settings-group">
+        ${settingsGroupHead(Icons.chatOverlay(14), escapeHtml(t('set_ch_sec_overlay')))}
+        ${settingRow(Icons.chatOverlay(15), 'tone-accent', escapeHtml(t('set_ch_overlay')), escapeHtml(t('set_ch_overlay_desc')), `<button class="switch ${c.chat.overlay_enabled ? 'on' : ''}" data-ct="overlay_enabled"></button>`, 'ch_overlay')}
+        ${settingRow(Icons.maximize(15), 'tone-purple', escapeHtml(t('set_ch_overlay_autofs')), escapeHtml(t('set_ch_overlay_autofs_desc')), `<button class="switch ${c.chat.overlay_auto_fullscreen ? 'on' : ''}" data-ct="overlay_auto_fullscreen"></button>`, 'ch_overlay_autofs')}
+        ${settingRow(
+          Icons.eye(15),
+          'tone-green',
+          escapeHtml(t('cov_opacity')),
+          escapeHtml(t('set_ch_overlay_opacity_desc')),
+          `<div class="toolbar-group" style="gap:8px;align-items:center">
+            <input id="setChatOvOpacity" type="range" min="0" max="95" value="${Math.round((typeof c.chat.overlay_opacity === 'number' ? c.chat.overlay_opacity : 0.58) * 100)}" style="width:120px;accent-color:var(--accent)" />
+            <span id="setChatOvOpacityVal" style="min-width:34px;text-align:right;font-size:12px;font-weight:700">${Math.round((typeof c.chat.overlay_opacity === 'number' ? c.chat.overlay_opacity : 0.58) * 100)}%</span>
+          </div>`,
+          'ch_overlay_opacity'
+        )}
+        ${settingRow(Icons.lock(15), 'tone-amber', escapeHtml(t('set_ch_overlay_clickthrough')), escapeHtml(t('set_ch_overlay_clickthrough_desc')), `<button class="switch ${c.chat.overlay_click_through ? 'on' : ''}" data-ct="overlay_click_through"></button>`, 'ch_overlay_ct')}
+        ${settingRow(Icons.chat(15), '', escapeHtml(t('set_ch_overlay_input')), escapeHtml(t('set_ch_overlay_input_desc')), `<button class="switch ${c.chat.overlay_show_input !== false ? 'on' : ''}" data-ct="overlay_show_input"></button>`, 'ch_overlay_input')}
+        ${settingRow(Icons.refresh(15), '', escapeHtml(t('cov_reset_pos')), escapeHtml(t('set_ch_overlay_reset_desc')), `<button type="button" id="btnSetChatOvReset" class="btn secondary small">${escapeHtml(t('cov_reset_pos'))}</button>`, 'ch_overlay_reset')}
       </div>`;
     } else if (sub === 'behavior') {
       bodyHtml = `<div class="settings-group">
@@ -20570,6 +20921,23 @@ function renderSettingsPane() {
     $('setChatSlowRate')?.addEventListener('change', async (e) => {
       c.chat.slow_rate_per_sec = Number(e.target.value) || 0;
       await persistConfig();
+    });
+    $('setChatOvOpacity')?.addEventListener('input', (e) => {
+      const pct = Math.max(0, Math.min(95, Number(e.target.value) || 0));
+      c.chat.overlay_opacity = pct / 100;
+      const lbl = $('setChatOvOpacityVal');
+      if (lbl) lbl.textContent = `${pct}%`;
+      syncChatOverlayVisuals();
+    });
+    $('setChatOvOpacity')?.addEventListener('change', async (e) => {
+      const pct = Math.max(0, Math.min(95, Number(e.target.value) || 0));
+      c.chat.overlay_opacity = pct / 100;
+      syncChatOverlayVisuals();
+      await persistConfig();
+    });
+    $('btnSetChatOvReset')?.addEventListener('click', () => {
+      resetChatOverlayPosition();
+      showToast(t('cov_pos_reset_toast'));
     });
     pane.querySelectorAll('[data-chat-pos]').forEach((b) => {
       b.onclick = async () => { c.chat.placement = b.dataset.chatPos; await persistConfig(); applyChatPlacement(); renderSettingsPane(); };
@@ -24122,10 +24490,15 @@ function isAppFullscreen() {
 function syncFullscreenUi(isFs) {
   const btn = $('btnFullscreen');
   if (btn) btn.innerHTML = isFs ? Icons.minimize(20) : Icons.maximize(20);
+  if (!isFs) {
+    state.chatOverlayFsDismissed = false;
+  }
+  applyChatPlacement();
   if (isFs) {
     $('videoStage')?._scheduleHudAutoHide?.();
     $('msGrid')?._scheduleHudAutoHide?.();
   }
+  requestAnimationFrame(() => applyChatOverlayGeometry());
 }
 
 function enterAppFullscreen() {
@@ -24252,6 +24625,7 @@ function attachHudAutoHide(stageEl, opts = {}) {
   stageEl.addEventListener(
     'mousemove',
     (e) => {
+      if (e.target?.closest?.('#chatPanel.is-chat-overlay')) return;
       // Ignore synthetic mousemove at identical coordinates triggered by cursor:none / pointer-events toggles
       if (lastX !== null && lastY !== null && Math.abs(e.clientX - lastX) < 2 && Math.abs(e.clientY - lastY) < 2) {
         return;
@@ -24266,6 +24640,7 @@ function attachHudAutoHide(stageEl, opts = {}) {
   stageEl.addEventListener(
     'mouseenter',
     (e) => {
+      if (e.target?.closest?.('#chatPanel.is-chat-overlay')) return;
       lastX = e.clientX;
       lastY = e.clientY;
       wake();
@@ -24275,7 +24650,8 @@ function attachHudAutoHide(stageEl, opts = {}) {
 
   stageEl.addEventListener(
     'mousedown',
-    () => {
+    (e) => {
+      if (e.target?.closest?.('#chatPanel.is-chat-overlay')) return;
       pointerDown = true;
       wake();
     },
@@ -24321,6 +24697,9 @@ function initResponsiveLayoutObservers() {
       applyResponsiveSidebar();
       syncChannelBarLayout();
       positionViewerCard();
+      if ($('chatPanel')?.classList.contains('is-chat-overlay')) {
+        applyChatOverlayGeometry();
+      }
     });
   }
   const bar = $('watchChannelBar');
@@ -24329,6 +24708,15 @@ function initResponsiveLayoutObservers() {
       syncChannelBarLayout();
     });
     state._chBarResizeObs.observe(bar);
+  }
+  const stageElObs = $('videoStage');
+  if (stageElObs && typeof ResizeObserver !== 'undefined' && !state._stageResizeObs) {
+    state._stageResizeObs = new ResizeObserver(() => {
+      if ($('chatPanel')?.classList.contains('is-chat-overlay')) {
+        applyChatOverlayGeometry();
+      }
+    });
+    state._stageResizeObs.observe(stageElObs);
   }
   syncChannelBarLayout();
   attachHudAutoHide($('videoStage'), {
@@ -25636,7 +26024,7 @@ function bindEvents() {
   $('videoStage').addEventListener(
     'wheel',
     (e) => {
-      if (e.target.closest('#statsNerdsOverlay, #playerSettingsMenu, #hudSpeedMenu, .pip-ov-card')) return;
+      if (e.target.closest('#statsNerdsOverlay, #playerSettingsMenu, #hudSpeedMenu, .pip-ov-card, #chatPanel')) return;
       if (state.msActive) return;
       if (state.loupeEnabled && e.ctrlKey) {
         e.preventDefault();
@@ -26624,6 +27012,10 @@ function bindEvents() {
   };
   $('btnCancelReply').onclick = () => clearChatReplyTarget();
   $('btnChatCollapse').onclick = async () => {
+    if (isChatOverlayEffective()) {
+      await toggleChatOverlay(false);
+      return;
+    }
     if (IS_POPOUT_WINDOW) {
       if (state.popoutChatPlacement !== 'Hidden') {
         state.popoutChatPlacement = 'Hidden';
@@ -26636,6 +27028,74 @@ function bindEvents() {
     applyChatPlacement();
     await persistConfig();
   };
+  $('btnChatOverlay')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    toggleChatOverlay();
+  });
+  $('btnChatOverlayOpts')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    state.chatOverlayBarOpen = !state.chatOverlayBarOpen;
+    syncChatOverlayVisuals();
+  });
+  $('btnChatOverlayLock')?.addEventListener('click', async (e) => {
+    e.stopPropagation();
+    const cc = state.config?.chat;
+    if (!cc) return;
+    cc.overlay_click_through = !cc.overlay_click_through;
+    syncChatOverlayVisuals();
+    await persistConfig();
+  });
+  $('btnChatOverlayUnlock')?.addEventListener('click', async (e) => {
+    e.stopPropagation();
+    const cc = state.config?.chat;
+    if (!cc) return;
+    cc.overlay_click_through = false;
+    syncChatOverlayVisuals();
+    await persistConfig();
+  });
+  $('btnChatOverlayDock')?.addEventListener('click', async (e) => {
+    e.stopPropagation();
+    if (!IS_POPOUT_WINDOW && state.config?.chat?.placement === 'Hidden') {
+      state.config.chat.placement = state.chatLastVisiblePlacement === 'Left' ? 'Left' : 'Right';
+    }
+    await toggleChatOverlay(false);
+  });
+  $('covOpacityRange')?.addEventListener('input', (e) => {
+    const cc = state.config?.chat;
+    if (!cc) return;
+    const pct = Math.max(0, Math.min(95, Number(e.target.value) || 0));
+    cc.overlay_opacity = pct / 100;
+    syncChatOverlayVisuals();
+  });
+  $('covOpacityRange')?.addEventListener('change', async (e) => {
+    const cc = state.config?.chat;
+    if (!cc) return;
+    const pct = Math.max(0, Math.min(95, Number(e.target.value) || 0));
+    cc.overlay_opacity = pct / 100;
+    syncChatOverlayVisuals();
+    await persistConfig();
+  });
+  $('btnCovToggleInput')?.addEventListener('click', async (e) => {
+    e.stopPropagation();
+    const cc = state.config?.chat;
+    if (!cc) return;
+    cc.overlay_show_input = cc.overlay_show_input === false;
+    syncChatOverlayVisuals();
+    await persistConfig();
+  });
+  $('btnCovToggleAutoFs')?.addEventListener('click', async (e) => {
+    e.stopPropagation();
+    const cc = state.config?.chat;
+    if (!cc) return;
+    cc.overlay_auto_fullscreen = !cc.overlay_auto_fullscreen;
+    syncChatOverlayVisuals();
+    await persistConfig();
+  });
+  $('btnCovResetPos')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    resetChatOverlayPosition();
+  });
+  initChatOverlayDragAndResize();
   $('btnChatExpandFloat').onclick = async () => {
     if (IS_POPOUT_WINDOW) {
       if (state.popoutChatPlacement === 'Hidden') {

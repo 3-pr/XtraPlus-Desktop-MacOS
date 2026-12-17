@@ -289,6 +289,8 @@ pub struct PlayerConfig {
     #[serde(default = "default_true")]
     pub hud_show_pip: bool,
     #[serde(default = "default_true")]
+    pub hud_show_chat_overlay: bool,
+    #[serde(default = "default_true")]
     pub hud_show_theatre: bool,
     #[serde(default)]
     pub audio_boost_200: bool,
@@ -363,6 +365,7 @@ impl Default for PlayerConfig {
             hud_show_clip: true,
             hud_show_screenshot: true,
             hud_show_pip: true,
+            hud_show_chat_overlay: true,
             hud_show_theatre: true,
             audio_boost_200: false,
             video_engine: default_video_engine(),
@@ -461,6 +464,53 @@ pub struct ChatConfig {
     pub message_density: String,
     #[serde(default = "default_true")]
     pub show_hype_train: bool,
+    /// Overlay Twitch chat on top of the stream video player (Anu-style transparent overlay)
+    #[serde(default)]
+    pub overlay_enabled: bool,
+    /// Automatically switch chat into floating overlay mode when entering fullscreen
+    #[serde(default)]
+    pub overlay_auto_fullscreen: bool,
+    /// Chat overlay background opacity (0.0 = fully transparent .. 0.95 = frosted dark)
+    #[serde(default = "default_chat_overlay_opacity")]
+    pub overlay_opacity: f32,
+    /// Read-only / click-through mode so clicks and wheel pass through to the video
+    #[serde(default)]
+    pub overlay_click_through: bool,
+    /// Show the chat composer footer inside the overlay so messages can be sent without leaving fullscreen
+    #[serde(default = "default_true")]
+    pub overlay_show_input: bool,
+    /// Overlay X position as fraction of video stage width (0.0..=1.0)
+    #[serde(default = "default_chat_overlay_x_pct")]
+    pub overlay_x_pct: f32,
+    /// Overlay Y position as fraction of video stage height (0.0..=1.0)
+    #[serde(default = "default_chat_overlay_y_pct")]
+    pub overlay_y_pct: f32,
+    /// Overlay width in pixels (240..=620)
+    #[serde(default = "default_chat_overlay_w_px")]
+    pub overlay_w_px: f32,
+    /// Overlay height as fraction of video stage height (0.28..=0.96)
+    #[serde(default = "default_chat_overlay_h_pct")]
+    pub overlay_h_pct: f32,
+}
+
+fn default_chat_overlay_opacity() -> f32 {
+    0.58
+}
+
+fn default_chat_overlay_x_pct() -> f32 {
+    0.72
+}
+
+fn default_chat_overlay_y_pct() -> f32 {
+    0.06
+}
+
+fn default_chat_overlay_w_px() -> f32 {
+    340.0
+}
+
+fn default_chat_overlay_h_pct() -> f32 {
+    0.80
 }
 
 fn default_normal_str() -> String {
@@ -534,6 +584,15 @@ impl Default for ChatConfig {
             highlight_color: default_highlight_color(),
             message_density: default_normal_str(),
             show_hype_train: true,
+            overlay_enabled: false,
+            overlay_auto_fullscreen: false,
+            overlay_opacity: default_chat_overlay_opacity(),
+            overlay_click_through: false,
+            overlay_show_input: true,
+            overlay_x_pct: default_chat_overlay_x_pct(),
+            overlay_y_pct: default_chat_overlay_y_pct(),
+            overlay_w_px: default_chat_overlay_w_px(),
+            overlay_h_pct: default_chat_overlay_h_pct(),
         }
     }
 }

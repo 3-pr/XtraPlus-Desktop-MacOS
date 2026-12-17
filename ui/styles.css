@@ -12710,3 +12710,236 @@ kbd.xtra-kbd {
 .ms-cap-item select {
   width: 100%;
 }
+
+/* =========================================================================
+   Chat Overlay Mode (Anu-Style Floating Transparent Chat Over Video Stage)
+   ========================================================================= */
+.hud-btn.active {
+  color: var(--accent-light);
+  background: rgba(var(--accent-rgb), 0.22);
+}
+.watch-layout.chat-overlay-active .chat-expand-float {
+  display: none !important;
+}
+.chat-ov-resize {
+  display: none;
+}
+.chat-panel.is-chat-overlay,
+html.is-borderless-fs .chat-panel.is-chat-overlay,
+.watch-layout:fullscreen .chat-panel.is-chat-overlay,
+html.is-popout-window .chat-panel.is-chat-overlay {
+  position: absolute !important;
+  z-index: 12;
+  left: var(--cov-x, auto);
+  top: var(--cov-y, 24px);
+  width: var(--cov-w, 340px) !important;
+  height: var(--cov-h, 80%) !important;
+  max-height: calc(100% - 16px) !important;
+  max-width: calc(100% - 16px) !important;
+  border-radius: 12px !important;
+  border: 1px solid rgba(255, 255, 255, calc(var(--cov-border-alpha, 0.14))) !important;
+  background: rgba(12, 12, 18, var(--cov-alpha, 0.58)) !important;
+  backdrop-filter: blur(var(--cov-blur, 10px));
+  box-shadow: 0 14px 36px rgba(0, 0, 0, var(--cov-shadow-alpha, 0.45));
+  overflow: visible;
+  display: flex !important;
+  flex-direction: column;
+  transition: box-shadow 0.16s ease, border-color 0.16s ease;
+}
+html[data-theme="light"] .chat-panel.is-chat-overlay,
+html[data-theme="light"].is-borderless-fs .chat-panel.is-chat-overlay {
+  background: rgba(248, 249, 252, var(--cov-alpha, 0.65)) !important;
+  border-color: rgba(15, 23, 42, calc(var(--cov-border-alpha, 0.14))) !important;
+}
+.chat-panel.is-chat-overlay.is-dragging,
+.chat-panel.is-chat-overlay.is-resizing {
+  transition: none !important;
+  user-select: none !important;
+  box-shadow: 0 18px 46px rgba(0, 0, 0, 0.7), 0 0 0 1.5px rgba(var(--accent-rgb), 0.72) !important;
+}
+.chat-panel.is-chat-overlay .chat-header {
+  cursor: grab;
+  background: rgba(12, 12, 18, calc(min(0.82, var(--cov-alpha, 0.58) + 0.16)));
+  border-bottom: 1px solid rgba(255, 255, 255, 0.09);
+  border-radius: 11px 11px 0 0;
+  padding: 6px 8px;
+  min-height: 36px;
+  user-select: none;
+}
+html[data-theme="light"] .chat-panel.is-chat-overlay .chat-header {
+  background: rgba(242, 244, 248, calc(min(0.88, var(--cov-alpha, 0.65) + 0.14)));
+  border-bottom-color: rgba(15, 23, 42, 0.1);
+}
+.chat-panel.is-chat-overlay.is-dragging .chat-header {
+  cursor: grabbing;
+}
+.chat-panel.is-chat-overlay .chat-messages {
+  background: transparent !important;
+}
+.chat-panel.is-chat-overlay.cov-low-bg .chat-row {
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.94), 0 0 7px rgba(0, 0, 0, 0.72);
+  color: #f8fafc;
+}
+.chat-panel.is-chat-overlay.cov-low-bg .chat-row.split {
+  background: rgba(10, 10, 16, 0.22);
+}
+.chat-panel.is-chat-overlay .chat-composer {
+  background: rgba(12, 12, 18, calc(min(0.84, var(--cov-alpha, 0.58) + 0.18)));
+  border-top: 1px solid rgba(255, 255, 255, 0.09);
+  border-radius: 0 0 11px 11px;
+}
+html[data-theme="light"] .chat-panel.is-chat-overlay .chat-composer {
+  background: rgba(242, 244, 248, calc(min(0.9, var(--cov-alpha, 0.65) + 0.14)));
+  border-top-color: rgba(15, 23, 42, 0.1);
+}
+.chat-panel.is-chat-overlay.overlay-hide-input .chat-composer,
+.chat-panel.is-chat-overlay.overlay-hide-input .chat-reply-banner,
+.chat-panel.is-chat-overlay.overlay-hide-input .chat-codetv-hint {
+  display: none !important;
+}
+/* Click-through (read-only) mode: full video interaction passes straight through chat */
+.chat-panel.is-chat-overlay.is-click-through {
+  pointer-events: none !important;
+  border-color: transparent !important;
+  box-shadow: none !important;
+}
+.chat-panel.is-chat-overlay.is-click-through .chat-header,
+.chat-panel.is-chat-overlay.is-click-through .chat-overlay-bar,
+.chat-panel.is-chat-overlay.is-click-through .chat-composer,
+.chat-panel.is-chat-overlay.is-click-through .chat-ov-resize,
+.chat-panel.is-chat-overlay.is-click-through .chat-scroll-pill,
+.chat-panel.is-chat-overlay.is-click-through .chat-row-hover-actions {
+  display: none !important;
+}
+.chat-overlay-unlock-pill {
+  position: absolute;
+  top: 12px;
+  right: 54px;
+  z-index: 15;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 999px;
+  background: rgba(12, 12, 18, 0.76);
+  border: 1px solid rgba(var(--accent-rgb), 0.55);
+  color: #f4f4f8;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  backdrop-filter: blur(8px);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.18s ease, background 0.14s ease;
+}
+.video-stage:hover:not(.hud-idle) .chat-overlay-unlock-pill:not(.hidden),
+.video-stage.hud-pinned .chat-overlay-unlock-pill:not(.hidden),
+.chat-overlay-unlock-pill:hover {
+  opacity: 1;
+  pointer-events: auto;
+}
+.chat-overlay-unlock-pill:hover {
+  background: rgba(var(--accent-rgb), 0.34);
+}
+/* Quick inline controls bar inside Chat Overlay */
+.chat-overlay-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 8px 10px;
+  background: rgba(10, 10, 16, 0.78);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.09);
+  font-size: 11.5px;
+}
+html[data-theme="light"] .chat-overlay-bar {
+  background: rgba(242, 244, 248, 0.92);
+  border-bottom-color: rgba(15, 23, 42, 0.1);
+}
+.chat-overlay-bar.hidden { display: none !important; }
+.cov-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.cov-lbl {
+  color: var(--muted);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.cov-range {
+  flex: 1;
+  min-width: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+.cov-val {
+  min-width: 32px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  font-weight: 700;
+  color: var(--text);
+}
+.cov-toggles {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.cov-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-2);
+  background: rgba(255, 255, 255, 0.07);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+html[data-theme="light"] .cov-chip {
+  background: rgba(15, 23, 42, 0.06);
+  border-color: rgba(15, 23, 42, 0.12);
+}
+.cov-chip:hover {
+  background: rgba(255, 255, 255, 0.14);
+  color: var(--text);
+}
+.cov-chip.active {
+  background: rgba(var(--accent-rgb), 0.24);
+  border-color: rgba(var(--accent-rgb), 0.55);
+  color: var(--accent-light);
+}
+html[data-theme="light"] .cov-chip.active {
+  color: var(--accent);
+}
+/* 8-direction resize handles for Chat Overlay */
+.chat-panel.is-chat-overlay .chat-ov-resize {
+  display: block;
+  position: absolute;
+  z-index: 25;
+}
+.cov-rh-n  { top: -4px; left: 10px; right: 10px; height: 8px; cursor: ns-resize; }
+.cov-rh-s  { bottom: -4px; left: 10px; right: 10px; height: 8px; cursor: ns-resize; }
+.cov-rh-e  { right: -4px; top: 10px; bottom: 10px; width: 8px; cursor: ew-resize; }
+.cov-rh-w  { left: -4px; top: 10px; bottom: 10px; width: 8px; cursor: ew-resize; }
+.cov-rh-ne { top: -5px; right: -5px; width: 12px; height: 12px; cursor: nesw-resize; }
+.cov-rh-nw { top: -5px; left: -5px; width: 12px; height: 12px; cursor: nwse-resize; }
+.cov-rh-se { bottom: -5px; right: -5px; width: 12px; height: 12px; cursor: nwse-resize; }
+.cov-rh-sw { bottom: -5px; left: -5px; width: 12px; height: 12px; cursor: nesw-resize; }
+.chat-panel.is-chat-overlay #btnChatSideSwap {
+  display: none !important;
+}
+.chat-panel.is-chat-overlay #btnChatOverlayOpts,
+.chat-panel.is-chat-overlay #btnChatOverlayLock,
+.chat-panel.is-chat-overlay #btnChatOverlayDock {
+  display: inline-flex !important;
+}
+.chat-panel.is-chat-overlay #btnChatOverlayOpts.active,
+.chat-panel.is-chat-overlay #btnChatOverlayLock.active {
+  color: var(--accent-light);
+  background: rgba(var(--accent-rgb), 0.22);
+}
