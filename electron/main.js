@@ -754,6 +754,10 @@ function attachPipWindowHandlers(wc) {
   if (!wc || wc.isDestroyed()) return;
   wc.setWindowOpenHandler(({ url, frameName }) => {
     if (frameName === 'xtra-pip' || frameName === 'xtra-pip-auto') {
+      if (pipWindow && !pipWindow.isDestroyed()) {
+        try { pipWindow.destroy(); } catch (_) {}
+        pipWindow = null;
+      }
       const isAutoPip = frameName === 'xtra-pip-auto';
       const display =
         mainWindow && !mainWindow.isDestroyed()
@@ -2694,12 +2698,42 @@ app.whenReady().then(async () => {
             pipTest.closed = true;
           }
 
+          // Live test of Chat Overlay DOM/config, Auto PiP hooks, and WebContentsView Stream Tabs lifecycle
+          const topbarChildren = Array.from(document.querySelector('.topbar')?.children || []).map((el) => el.id || el.className);
+          const tabOpen = await window.__TAURI__.core.invoke('open_stream_tab', {
+            channel_login: 'xtraplus_smoke_a',
+            channel_name: 'SmokeA',
+            background: false,
+          });
+          const tabMute = tabOpen?.id
+            ? await window.__TAURI__.core.invoke('set_stream_tab_muted', { id: tabOpen.id, muted: true })
+            : null;
+          const tabDeact = await window.__TAURI__.core.invoke('activate_stream_tab', { id: '' });
+          const tabClose = tabOpen?.id
+            ? await window.__TAURI__.core.invoke('close_stream_tab', { id: tabOpen.id })
+            : null;
+          const featuresTest = {
+            chatOverlayDom: Boolean(document.getElementById('btnChatOverlay') && document.getElementById('chatOverlayBar')),
+            chatOverlayConfig: typeof boot?.config?.chat?.overlay_opacity === 'number' && typeof boot?.config?.player?.hud_show_chat_overlay === 'boolean',
+            autoPipConfig: typeof boot?.config?.player?.auto_pip_mode === 'string',
+            autoPipHooks: typeof window.triggerAutoPip === 'function' && typeof window.restoreFromAutoPip === 'function',
+            tabsPlacementBetweenBrandAndSearch:
+              topbarChildren.indexOf('topbar-left') >= 0 &&
+              topbarChildren.indexOf('topbarStreamTabs') === topbarChildren.indexOf('topbar-left') + 1 &&
+              topbarChildren.indexOf('search-wrap') === topbarChildren.indexOf('topbarStreamTabs') + 1,
+            tabOpened: Boolean(tabOpen?.id && tabOpen.tabs?.length === 1 && tabOpen.activeId === tabOpen.id),
+            tabMuted: Boolean(tabMute?.muted === true),
+            tabDeactivated: Boolean(tabDeact && tabDeact.activeId === ''),
+            tabClosed: Boolean(tabClose?.closed === true && tabClose.tabs?.length === 0),
+          };
+
           return {
             title: document.title,
             runtime: window.__XTRA_RUNTIME__,
             hlsSupported,
             hlsWorkerOk,
             pipTest,
+            featuresTest,
             codecs: { h264, hevcHvc1, hevcHev1, hevcMain10, av1, mcHevc },
             bootstrap: { version: boot.version, proxy_port: boot.proxy_port, accounts: boot.accounts.length },
             sys: { gpu: sys.gpu_name, cpu: sys.cpu_name },

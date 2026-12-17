@@ -30011,6 +30011,7 @@ function getAllTopbarTabEntries() {
       avatar_url: s.avatar_url || state.avatarCache?.[login] || '',
       game_name: s.game_name || '',
       title: s.title || '',
+      is_live: Boolean(!state.isVod && !state.isChannelOffline),
       muted: Boolean(state.userMuted || vol === 0),
       active: !state.activeStreamTabId && state.view === 'watch' && !state.inMiniPlayer,
     });
@@ -30246,7 +30247,7 @@ function renderTopbarStreamTabs() {
     const audioTitle = entry.muted ? t('tab_unmute') : t('tab_mute');
 
     pill.innerHTML = `
-      <span class="stream-tab-avatar-wrap">${avHtml}<span class="stream-tab-live-dot"></span></span>
+      <span class="stream-tab-avatar-wrap">${avHtml}${entry.is_live === false ? '' : '<span class="stream-tab-live-dot"></span>'}</span>
       <span class="stream-tab-name">${escapeHtml(entry.channel_name || entry.channel_login)}</span>
       <span class="stream-tab-actions">
         <button type="button" class="stream-tab-btn ${entry.muted ? 'is-muted' : 'is-audio-live'}" data-tab-mute="1" title="${escapeHtml(audioTitle)}">${audioIcon}</button>
