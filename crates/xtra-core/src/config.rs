@@ -499,6 +499,18 @@ pub struct ChatConfig {
     /// Overlay height as fraction of video stage height (0.28..=0.96)
     #[serde(default = "default_chat_overlay_h_pct")]
     pub overlay_h_pct: f32,
+    /// Overlay anchor preset: "" / "free" | "left" | "right" | "tl" | "tr" | "bl" | "br"
+    #[serde(default)]
+    pub overlay_anchor: String,
+    /// Custom overlay background hex color (empty = theme default dark/light)
+    #[serde(default)]
+    pub overlay_bg_color: String,
+    /// Overlay-specific chat font size in px (0.0 = inherit global chat font size)
+    #[serde(default)]
+    pub overlay_font_size: f32,
+    /// Remember overlay position, size and anchor separately per channel
+    #[serde(default)]
+    pub overlay_per_channel: bool,
 }
 
 fn default_chat_overlay_opacity() -> f32 {
@@ -601,6 +613,10 @@ impl Default for ChatConfig {
             overlay_y_pct: default_chat_overlay_y_pct(),
             overlay_w_px: default_chat_overlay_w_px(),
             overlay_h_pct: default_chat_overlay_h_pct(),
+            overlay_anchor: String::new(),
+            overlay_bg_color: String::new(),
+            overlay_font_size: 0.0,
+            overlay_per_channel: false,
         }
     }
 }

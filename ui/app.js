@@ -2,9 +2,6 @@ import { Icons } from './icons.js';
 import { SUPPORTED_LANGS, STREAM_LANGS, setAppLanguage, getAppLanguage, t } from './i18n.js';
 const tr = t;
 
-const { invoke } = window.__TAURI__.core;
-const { listen } = window.__TAURI__.event;
-
 const _xtraUrlParams = new URLSearchParams(window.location.search);
 const POPOUT_ID = _xtraUrlParams.get('popout') || '';
 const TAB_ID = _xtraUrlParams.get('tab') || '';
@@ -12,6 +9,28 @@ const IS_POPOUT_ONLY = Boolean(POPOUT_ID);
 const IS_TAB_WINDOW = Boolean(TAB_ID);
 const CHILD_SESSION_ID = POPOUT_ID || TAB_ID;
 const IS_POPOUT_WINDOW = IS_POPOUT_ONLY || IS_TAB_WINDOW;
+
+const _xtraTauriBridge = window.__TAURI__ || (IS_TAB_WINDOW ? window.parent?.__TAURI__ : null);
+if (!window.__XTRA_RUNTIME__ && IS_TAB_WINDOW && window.parent?.__XTRA_RUNTIME__) {
+  window.__XTRA_RUNTIME__ = window.parent.__XTRA_RUNTIME__;
+}
+const invoke = (cmd, args) => _xtraTauriBridge.core.invoke(cmd, args);
+const _tabUnlisteners = [];
+const listen = async (eventName, callback) => {
+  const unlisten = await _xtraTauriBridge.event.listen(eventName, callback);
+  if (IS_TAB_WINDOW && typeof unlisten === 'function') {
+    _tabUnlisteners.push(unlisten);
+  }
+  return unlisten;
+};
+function getTabParentBridge() {
+  try {
+    return IS_TAB_WINDOW && window.parent && window.parent !== window ? window.parent.__xtraTabBridge || null : null;
+  } catch (_) {
+    return null;
+  }
+}
+
 if (IS_POPOUT_ONLY) {
   document.documentElement.classList.add('is-popout-window');
 }
@@ -256,7 +275,8 @@ const state = {
   autoPipDismissedUntilFocus: false,
   streamTabs: [],
   activeStreamTabId: '',
-  _tabOverlayObscured: false,
+  lastActiveStreamTabId: '',
+  _tabSeq: 1,
   _justOpenedTabId: '',
   pipRtcPc: null,
   pipRtcBc: null,
@@ -711,7 +731,7 @@ async function init() {
     bindEvents();
     bindTauriEvents();
     const sess = IS_TAB_WINDOW
-      ? await invoke('get_tab_session', { id: TAB_ID }).catch(() => null)
+      ? getTabParentBridge()?.getSession(TAB_ID) || null
       : await invoke('get_popout_session', { id: POPOUT_ID }).catch(() => null);
     if (!sess) return;
     state.popoutSession = sess;
@@ -731,25 +751,93 @@ async function init() {
         if (!state.popoutHandoffDone) completePopoutInitialHandoff();
       }, 3500);
     }
-    document.title = `${sess.channel_name || sess.channel_login} — XtraPlus Desktop`;
+    document.title = `${sess.channel_name || sess.channel_login || 'XtraPlus'} — XtraPlus Desktop`;
     if (IS_POPOUT_ONLY) {
       setupPopoutTopBar(sess);
     } else if (IS_TAB_WINDOW) {
       initResponsiveLayoutObservers();
     }
 
-    setInterval(onSecondTick, 1000);
-    setInterval(tickLiveLatencyController, 250);
-    setInterval(syncAdblockStatus, 250);
-    setInterval(tickAdblockProgressBar, 100);
-    setInterval(flushChatQueue, 140);
-    setInterval(tickChatSlowBar, 100);
-    setInterval(refreshActiveStreamMeta, 30_000);
-    setInterval(refreshActiveChannelInteractions, 45_000);
-    setInterval(sendActiveWatchHeartbeat, 60_000);
+    const tabIntervals = [
+      setInterval(onSecondTick, 1000),
+      setInterval(tickLiveLatencyController, 250),
+      setInterval(syncAdblockStatus, 250),
+      setInterval(tickAdblockProgressBar, 100),
+      setInterval(flushChatQueue, 140),
+      setInterval(tickChatSlowBar, 100),
+      setInterval(refreshActiveStreamMeta, 30_000),
+      setInterval(refreshActiveChannelInteractions, 45_000),
+      setInterval(sendActiveWatchHeartbeat, 60_000),
+    ];
 
-    await openStream(
-      {
+    if (IS_TAB_WINDOW) {
+      const cleanupTab = () => {
+        for (const id of tabIntervals) clearInterval(id);
+        while (_tabUnlisteners.length) {
+          const fn = _tabUnlisteners.pop();
+          try { fn(); } catch (_) {}
+        }
+        try { stopMainPlayer(); } catch (_) {}
+      };
+      window.addEventListener('beforeunload', cleanupTab);
+      window.__xtraTabApi = {
+        loadStream: async (nextStream, opts = {}) => {
+          if (!nextStream || !nextStream.channel_login) return;
+          if (opts?.fastHandoff) state._fastHandoffNext = true;
+          await openStream(nextStream, { bypassPopoutCheck: true, bypassTabCheck: true });
+          notifyTabMetaToParent();
+        },
+        loadVod: async (nextVod) => {
+          if (!nextVod) return;
+          await openVod(nextVod);
+          notifyTabMetaToParent();
+        },
+        setMuted: (muted) => {
+          const want = Boolean(muted);
+          state.userMuted = want;
+          if (!want && safeVolume(state.config?.player?.volume_percent) === 0) {
+            state.config.player.volume_percent = 50;
+          }
+          applyAudioSettings();
+          notifyTabMetaToParent();
+        },
+        syncConfig: (nextCfg) => {
+          if (!nextCfg || typeof nextCfg !== 'object') return;
+          state.config = { ...state.config, ...nextCfg };
+          applyLanguageFromConfig();
+          applyThemeFromConfig();
+          applyEnhancedSharpness();
+          applyHudButtonVisibility();
+          applyChatPlacement();
+        },
+        onChatEvent: (payload) => {
+          window.__xtraHandleChatEvent?.(payload);
+        },
+        onFullscreenChanged: (isWinFs) => {
+          if (!isWinFs) {
+            if (state.borderlessFullscreen || document.documentElement.classList.contains('is-borderless-fs')) {
+              state.borderlessFullscreen = false;
+              document.documentElement.classList.remove('is-borderless-fs');
+            }
+            syncFullscreenUi(Boolean(document.fullscreenElement));
+          }
+        },
+        onAutoPipTrigger: (reason) => window.triggerAutoPip?.(reason),
+        onAutoPipRestore: (reason) => window.restoreFromAutoPip?.(reason),
+        getDiscordContext: () => getDiscordLiveContext(false),
+        isPlaying: () => {
+          const v = $('mainVideo');
+          return Boolean(state.activeStream && !state.isChannelOffline && !state.audioOnlyMode && v && !v.paused && !v.ended);
+        },
+        cleanup: cleanupTab,
+      };
+    }
+
+    if (IS_TAB_WINDOW && sess.kind === 'vod' && sess.vod) {
+      await openVod(sess.vod);
+      notifyTabMetaToParent();
+    } else {
+      const targetStream = sess.stream || {
         stream_id: '',
         channel_id: sess.channel_id || '',
         channel_login: sess.channel_login,
@@ -760,12 +848,13 @@ async function init() {
         started_at: sess.started_at || null,
         thumbnail_url: '',
         avatar_url: sess.avatar_url || '',
-        is_live: true,
-      },
-      { bypassPopoutCheck: true }
-    );
-    if (sess.audio_only) {
-      setAudioOnlyMode(true);
+        is_live: sess.is_live !== false,
+      };
+      await openStream(targetStream, { bypassPopoutCheck: true, bypassTabCheck: true });
+      if (sess.audio_only) {
+        setAudioOnlyMode(true);
+      }
+      if (IS_TAB_WINDOW) notifyTabMetaToParent();
     }
     return;
   }
@@ -959,7 +1048,20 @@ function mountStaticIcons() {
   if ($('btnChatOverlayUnlock')) $('btnChatOverlayUnlock').innerHTML = `${Icons.unlock(13)}<span>${escapeHtml(t('cov_unlock_btn'))}</span>`;
   if ($('btnCovToggleInput')) $('btnCovToggleInput').textContent = t('cov_input_toggle');
   if ($('btnCovToggleAutoFs')) $('btnCovToggleAutoFs').textContent = t('cov_auto_fs_short');
+  if ($('btnCovTogglePerCh')) $('btnCovTogglePerCh').textContent = t('cov_per_channel_short');
   if ($('btnCovResetPos')) $('btnCovResetPos').textContent = t('cov_reset_pos');
+  const covAnchorTips = {
+    left: t('cov_anchor_left'),
+    right: t('cov_anchor_right'),
+    tl: t('cov_anchor_tl'),
+    tr: t('cov_anchor_tr'),
+    bl: t('cov_anchor_bl'),
+    br: t('cov_anchor_br'),
+  };
+  document.querySelectorAll('#covAnchorGroup [data-cov-anchor]').forEach((btn) => {
+    const key = btn.dataset.covAnchor;
+    if (covAnchorTips[key]) btn.title = covAnchorTips[key];
+  });
   $('btnChatSideSwap').innerHTML = Icons.swap(14);
   $('btnChatCollapse').innerHTML = IS_POPOUT_ONLY ? Icons.collapseLeft(15) : Icons.collapseRight(16);
   $('btnChatExpandFloat').innerHTML = IS_POPOUT_ONLY ? Icons.collapseRight(22, 2.2) : Icons.collapseLeft(25, 2.5);
@@ -1041,14 +1143,29 @@ function isNavTabHidden(tabId) {
 
 function buildWatchNavMetaHtml() {
   const activeList = [];
+  let anyLive = false;
+  let allVod = true;
   if (state.msActive && state.msTiles.length > 1) {
     for (const tile of state.msTiles) {
+      anyLive = true;
+      allVod = false;
       activeList.push({
         name: tile.name || tile.login,
         av: tile.avatarUrl || tile.avatar || findKnownAvatar(tile.login),
       });
     }
+  } else if (!IS_POPOUT_WINDOW && state.streamTabs.length > 0) {
+    for (const tb of state.streamTabs) {
+      if (tb.is_live !== false && !tb.is_vod) anyLive = true;
+      if (!tb.is_vod) allVod = false;
+      activeList.push({
+        name: tb.channel_name || tb.channel_login,
+        av: tb.avatar_url || findKnownAvatar(tb.channel_login),
+      });
+    }
   } else if (state.activeStream) {
+    if (!state.isChannelOffline && !state.isVod) anyLive = true;
+    if (!state.isVod) allVod = false;
     activeList.push({
       name: state.activeStream.channel_name || state.activeStream.channel_login,
       av: state.activeStream.avatar_url || findKnownAvatar(state.activeStream.channel_login),
@@ -1067,11 +1184,11 @@ function buildWatchNavMetaHtml() {
     .filter((x) => x.av)
     .map((x) => `<img class="nav-watch-av" src="${escapeHtml(x.av)}" alt="" />`)
     .join('');
-  const dotCls = state.isChannelOffline
-    ? 'nav-watch-dot is-offline'
-    : state.isVod
-      ? 'nav-watch-dot is-vod'
-      : 'nav-watch-dot';
+  const dotCls = allVod
+    ? 'nav-watch-dot is-vod'
+    : anyLive
+      ? 'nav-watch-dot'
+      : 'nav-watch-dot is-offline';
   const html = `<span class="nav-watch-meta">
     <span class="${dotCls}"></span>
     ${avsHtml ? `<span class="nav-watch-avatars">${avsHtml}</span>` : ''}
@@ -1093,15 +1210,21 @@ function renderMainNav() {
   if (state.config?.ui?.debug_logs_enabled) {
     items.splice(5, 0, { id: 'logs', label: t('nav_logs'), icon: Icons.terminal(16) });
   }
-  if (state.activeStream) {
+  const hasAnyWatch = Boolean(state.activeStream || state.msActive || (!IS_POPOUT_WINDOW && state.streamTabs.length > 0));
+  if (hasAnyWatch) {
     const watchMeta = buildWatchNavMetaHtml();
+    const isLiveNav = state.msActive
+      ? true
+      : state.streamTabs.length > 0
+        ? state.streamTabs.some((tb) => tb.is_live !== false && !tb.is_vod)
+        : !state.isChannelOffline;
     items.splice(4, 0, {
       id: 'watch',
       label: state.msActive ? t('nav_multistream') : t('nav_watch'),
       icon: state.msActive ? Icons.grid(16) : Icons.tv(16),
       extraHtml: watchMeta.html,
       tip: watchMeta.tip,
-      isLiveWatch: !state.isChannelOffline,
+      isLiveWatch: isLiveNav,
     });
   }
   const visibleItems = items.filter((it) => !isNavTabHidden(it.id));
@@ -1335,6 +1458,10 @@ function syncDesktopPrefs() {
 }
 
 function syncPowerSaveBlocker() {
+  if (IS_TAB_WINDOW) {
+    notifyTabMetaToParent();
+    return;
+  }
   const video = $('mainVideo');
   const mainPlaying = Boolean(
     state.activeStream &&
@@ -1351,7 +1478,16 @@ function syncPowerSaveBlocker() {
   const pipPlaying = Boolean(
     state.pipOverlays?.some((p) => p.videoEl && !p.videoEl.paused && !p.videoEl.ended)
   );
-  const active = mainPlaying || msPlaying || pipPlaying;
+  const tabsPlaying = Boolean(
+    state.streamTabs?.some((tb) => {
+      try {
+        return tb.iframe?.contentWindow?.__xtraTabApi?.isPlaying?.() ?? Boolean(tb.playing);
+      } catch (_) {
+        return Boolean(tb.playing);
+      }
+    })
+  );
+  const active = mainPlaying || msPlaying || pipPlaying || tabsPlaying;
   if (state._lastPowerSaveActive === active) return;
   state._lastPowerSaveActive = active;
   invoke('set_power_save_block', { active }).catch(() => {});
@@ -1761,8 +1897,10 @@ async function persistConfig() {
   await invoke('save_config', { config: state.config });
   applyThemeFromConfig();
   updateTopbarAccount();
-  if (!IS_POPOUT_WINDOW && state.streamTabs?.length) {
-    invoke('tab_broadcast_config', { config: state.config }).catch(() => {});
+  if (IS_TAB_WINDOW) {
+    getTabParentBridge()?.syncConfigFromTab(TAB_ID, state.config);
+  } else if (!IS_POPOUT_WINDOW && state.streamTabs?.length) {
+    broadcastConfigToStreamTabs(state.config);
   }
 }
 
@@ -2090,9 +2228,7 @@ function setTheatreMode(enabled) {
   $('videoStage')?.classList.toggle('theatre-stage', next);
   $('btnTheatre')?.classList.toggle('active', next);
   if (IS_TAB_WINDOW) {
-    invoke('tab_set_theatre', { id: TAB_ID, enabled: next }).catch(() => {});
-  } else if (state.streamTabs?.length) {
-    requestAnimationFrame(() => syncStreamTabsBounds());
+    getTabParentBridge()?.setTabTheatre(TAB_ID, next);
   }
 }
 
@@ -2100,8 +2236,8 @@ function navigate(view) {
   stopCardHoverPreview();
   hideChatEmoteTooltip();
   $('watchAdblockPopover')?.classList.add('hidden');
-  if (!IS_POPOUT_WINDOW && state.activeStreamTabId && !state._navigatingFromTabSwitch) {
-    deactivateActiveStreamTab();
+  if (!IS_POPOUT_WINDOW && view !== 'watch') {
+    hideStreamTabsStageForBackground();
   }
   if (view !== 'watch' && state.theatreMode) {
     setTheatreMode(false);
@@ -2153,6 +2289,10 @@ function navigate(view) {
     loadFollowedLive();
   }
   if (view === 'watch') {
+    if (!IS_POPOUT_WINDOW && !state.msActive && !state.popoutParkedChannel && state.streamTabs.length > 0 && !state._navigatingFromTabSwitch) {
+      const targetTabId = state.activeStreamTabId || state.lastActiveStreamTabId || state.streamTabs[0]?.id || '';
+      if (targetTabId) showStreamTabStageFor(targetTabId);
+    }
     applyChatPlacement();
     flushHiddenChatRerenderIfNeeded();
   } else {
@@ -2648,11 +2788,11 @@ async function unhideChannelByLogin(channelLogin) {
 
 async function openBrowseCategory(gameName, boxArtUrl = '') {
   if (IS_TAB_WINDOW) {
-    invoke('tab_action_to_main', {
+    getTabParentBridge()?.actionToMain(TAB_ID, {
       action: 'browse_category',
       name: gameName,
       box_art_url: boxArtUrl || '',
-    }).catch(() => {});
+    });
     return;
   }
   stopCardHoverPreview();
@@ -3156,12 +3296,11 @@ function bindSidebarHoverPreview(btn, stream) {
     if (e.button === 1 && s) {
       e.preventDefault();
       hideSidebarHoverPreview();
-      openStreamInNewTab(s, { background: Boolean(state.activeStream || state.activeStreamTabId) });
+      openStreamInNewTab(s, { background: Boolean(state.activeStreamTabId || state.activeStream) });
     }
   });
   btn.addEventListener('mouseenter', () => {
     if (state.config?.ui?.sidebar_hover_preview === false) return;
-    if (state.activeStreamTabId) return;
     clearTimeout(state.sidebarHoverTimer);
     state.sidebarHoverTimer = setTimeout(async () => {
       const s = btn._sbStream;
@@ -4773,13 +4912,13 @@ async function openChannelProfile(ch) {
   const login = (ch?.login || ch?.channel_login || '').trim().toLowerCase();
   if (!login) return;
   if (IS_TAB_WINDOW) {
-    invoke('tab_action_to_main', {
+    getTabParentBridge()?.actionToMain(TAB_ID, {
       action: 'open_channel',
       login,
       display_name: ch?.display_name || ch?.channel_name || login,
       channel_id: ch?.channel_id || '',
       avatar_url: ch?.avatar_url || '',
-    }).catch(() => {});
+    });
     return;
   }
   const candidateLive = ch?.liveStream || state.followedLive.find((s) => s.channel_login.toLowerCase() === login) || null;
@@ -5420,9 +5559,7 @@ function applyAudioSettings() {
     invoke('pip_sync_volume', { volumePercent: vol, muted: state.userMuted }).catch(() => {});
   }
   if (IS_TAB_WINDOW && TAB_ID) {
-    invoke('tab_sync_state', { id: TAB_ID, muted: Boolean(state.userMuted || effVol === 0) }).catch(() => {});
-  } else if (!IS_POPOUT_WINDOW && state.streamTabs?.length) {
-    renderTopbarStreamTabs();
+    notifyTabMetaToParent();
   }
 
   // Lazy WebAudio: ONLY attach AudioContext when compressor is ON or boost > 100%
@@ -6132,14 +6269,7 @@ async function refreshActiveStreamMeta() {
     $('watchUptime').textContent = fmtUptime(state.activeStream.started_at);
     if (state.inMiniPlayer) updateMiniPlayerMeta();
     if (IS_TAB_WINDOW && TAB_ID) {
-      invoke('tab_sync_state', {
-        id: TAB_ID,
-        channel_name: state.activeStream.channel_name || state.activeStream.channel_login,
-        avatar_url: state.activeStream.avatar_url || '',
-        game_name: state.activeStream.game_name || '',
-        title: state.activeStream.title || '',
-        viewer_count: state.activeStream.viewer_count || 0,
-      }).catch(() => {});
+      notifyTabMetaToParent();
     }
     if (!IS_POPOUT_WINDOW && state.config?.discord_rpc?.enabled) {
       const nowSec = Math.floor(Date.now() / 1000);
@@ -6196,27 +6326,34 @@ async function openByLogin(login, displayName, avatarUrl = '') {
 
 async function openStream(stream, opts = {}) {
   const targetLogin = (stream?.channel_login || '').trim().toLowerCase();
-  if (!IS_POPOUT_WINDOW && !opts?.bypassTabCheck && targetLogin && state.streamTabs?.length) {
-    if (
-      state.activeStreamTabId &&
-      hasMainStreamTabEntry() &&
-      !state.isVod &&
-      (state.activeStream.channel_login || '').toLowerCase() === targetLogin
-    ) {
-      await activateMainStreamTab();
-      return;
-    }
-    const existingTab = state.streamTabs.find((tb) => (tb.channel_login || '').toLowerCase() === targetLogin);
-    if (existingTab) {
-      await activateStreamTab(existingTab.id);
-      return;
-    }
-  }
-  if (!IS_POPOUT_WINDOW && state.activeStreamTabId) {
-    await deactivateActiveStreamTab();
-  }
   if (!IS_POPOUT_WINDOW && !opts?.bypassPopoutCheck && targetLogin && state.openPopoutChannels?.has(targetLogin)) {
+    hideStreamTabsStageForBackground();
     showStreamParkedInPopout(stream);
+    return;
+  }
+  // Browser-style tabs in mainWindow: EVERY opened stream is a real tab (starting from the 1st stream!).
+  // When already viewing a tab, clicking another streamer replaces THAT active tab (or focuses it if already open elsewhere).
+  if (!IS_POPOUT_WINDOW && !opts?._inMainHost && targetLogin) {
+    if (state.msActive) {
+      exitMultiStream(false);
+      stopMainPlayer();
+    }
+    if (state.popoutParkedChannel) {
+      hidePopoutStagePlaceholder();
+      state.activeStream = null;
+    }
+    const existingTab = (state.streamTabs || []).find((tb) => (tb.channel_login || '').toLowerCase() === targetLogin);
+    if (existingTab) {
+      activateStreamTab(existingTab.id);
+      return;
+    }
+    if (state.view === 'watch' && state.activeStreamTabId) {
+      replaceStreamTab(state.activeStreamTabId, stream, { fastHandoff: Boolean(state._fastHandoffNext) });
+      state._fastHandoffNext = false;
+      return;
+    }
+    openStreamInNewTab(stream, { background: false, fastHandoff: Boolean(state._fastHandoffNext) });
+    state._fastHandoffNext = false;
     return;
   }
   if (!opts?.keepPopoutPlaceholder) {
@@ -6303,9 +6440,7 @@ async function openStream(stream, opts = {}) {
           $('watchAvatar').style.visibility = 'visible';
           if (state.audioOnlyMode) renderAudioOnlyOverlay();
           if (IS_TAB_WINDOW && TAB_ID) {
-            invoke('tab_sync_state', { id: TAB_ID, avatar_url: p.avatar_url }).catch(() => {});
-          } else if (!IS_POPOUT_WINDOW && state.streamTabs?.length) {
-            renderTopbarStreamTabs();
+            notifyTabMetaToParent();
           }
         }
       })
@@ -6316,8 +6451,8 @@ async function openStream(stream, opts = {}) {
   if (IS_POPOUT_ONLY && state.popoutSession) {
     updatePopoutTopBarMeta(state.activeStream);
   }
-  if (!IS_POPOUT_WINDOW && state.streamTabs?.length) {
-    renderTopbarStreamTabs();
+  if (IS_TAB_WINDOW) {
+    notifyTabMetaToParent();
   }
   if (stream.is_live !== false && !opts?.keepPopoutPlaceholder) showVideoLoader(t('connecting_stream'), stream);
   navigate('watch');
@@ -6394,6 +6529,18 @@ async function openStream(stream, opts = {}) {
 }
 
 async function openVod(vod) {
+  if (!IS_POPOUT_WINDOW && vod) {
+    if (state.msActive) {
+      exitMultiStream(false);
+      stopMainPlayer();
+    }
+    if (state.view === 'watch' && state.activeStreamTabId) {
+      replaceStreamTabWithVod(state.activeStreamTabId, vod);
+      return;
+    }
+    openVodInNewTab(vod, { background: false });
+    return;
+  }
   flushWatchStatsTick();
   flushVodProgressNow();
   if (state.msActive) exitMultiStream(false);
@@ -9505,7 +9652,7 @@ function searchByStreamTag(tag) {
   const clean = String(tag || '').trim();
   if (!clean) return;
   if (IS_TAB_WINDOW) {
-    invoke('tab_action_to_main', { action: 'search_tag', tag: clean }).catch(() => {});
+    getTabParentBridge()?.actionToMain(TAB_ID, { action: 'search_tag', tag: clean });
     return;
   }
   if (typeof window._triggerFullSearch === 'function') {
@@ -10092,9 +10239,17 @@ function hydrateTileAvatar(tile) {
 }
 
 function enterMultiStreamWith(extraStream = null, skipPicker = false) {
+  if (!IS_POPOUT_WINDOW) {
+    hideStreamTabsStageForBackground();
+  }
   if (!state.activeStream && extraStream) {
-    openStream(extraStream).then(() => enterMultiStreamWith(null));
-    return;
+    return openStream(extraStream, { _inMainHost: true }).then(() => enterMultiStreamWith(null, skipPicker));
+  }
+  if (!state.activeStream && !IS_POPOUT_WINDOW && state.streamTabs?.length > 0) {
+    const primaryTab = getPrimaryActiveStreamTab();
+    if (primaryTab?.session?.stream) {
+      return openStream(primaryTab.session.stream, { _inMainHost: true }).then(() => enterMultiStreamWith(extraStream, skipPicker));
+    }
   }
   if (!state.activeStream) return;
   if (state.extPipActive) window.exitExternalPip?.(false);
@@ -16148,6 +16303,104 @@ function showChatReplyTooltipForLine(replyLine, row) {
   if (rtList) rtList.scrollTop = rtList.scrollHeight;
 }
 
+const COV_PER_CH_KEY = 'xtraplus_cov_per_channel_v1';
+
+function getCovActiveChannelKey() {
+  const login = (state.activeStream?.channel_login || state.chatChannelLogin || '').trim().toLowerCase();
+  return login || '';
+}
+
+function readCovPerChannelMap() {
+  try {
+    const raw = localStorage.getItem(COV_PER_CH_KEY);
+    const parsed = raw ? JSON.parse(raw) : {};
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch (_) {
+    return {};
+  }
+}
+
+function getEffectiveCovLayout() {
+  const cc = state.config?.chat || {};
+  const base = {
+    x_pct: typeof cc.overlay_x_pct === 'number' ? cc.overlay_x_pct : 0.72,
+    y_pct: typeof cc.overlay_y_pct === 'number' ? cc.overlay_y_pct : 0.06,
+    w_px: Number(cc.overlay_w_px) || 340,
+    h_pct: typeof cc.overlay_h_pct === 'number' ? cc.overlay_h_pct : 0.8,
+    anchor: String(cc.overlay_anchor || ''),
+  };
+  if (!cc.overlay_per_channel) return base;
+  const ch = getCovActiveChannelKey();
+  if (!ch) return base;
+  const saved = readCovPerChannelMap()[ch];
+  if (!saved || typeof saved !== 'object') return base;
+  return {
+    x_pct: typeof saved.x_pct === 'number' ? saved.x_pct : base.x_pct,
+    y_pct: typeof saved.y_pct === 'number' ? saved.y_pct : base.y_pct,
+    w_px: Number(saved.w_px) || base.w_px,
+    h_pct: typeof saved.h_pct === 'number' ? saved.h_pct : base.h_pct,
+    anchor: typeof saved.anchor === 'string' ? saved.anchor : base.anchor,
+  };
+}
+
+function saveCovLayout(patch) {
+  const cc = state.config?.chat;
+  if (!cc) return;
+  const cur = getEffectiveCovLayout();
+  const next = { ...cur, ...patch };
+  if (cc.overlay_per_channel) {
+    const ch = getCovActiveChannelKey();
+    if (ch) {
+      const map = readCovPerChannelMap();
+      map[ch] = next;
+      try { localStorage.setItem(COV_PER_CH_KEY, JSON.stringify(map)); } catch (_) {}
+      return;
+    }
+  }
+  cc.overlay_x_pct = next.x_pct;
+  cc.overlay_y_pct = next.y_pct;
+  cc.overlay_w_px = next.w_px;
+  cc.overlay_h_pct = next.h_pct;
+  cc.overlay_anchor = next.anchor || '';
+}
+
+function parseHexColorRgb(hex) {
+  const clean = String(hex || '').trim().replace(/^#/, '');
+  if (!/^[0-9a-fA-F]{6}$/.test(clean)) return null;
+  return [
+    parseInt(clean.slice(0, 2), 16),
+    parseInt(clean.slice(2, 4), 16),
+    parseInt(clean.slice(4, 6), 16),
+  ];
+}
+
+function applyCovAnchorPreset(anchor) {
+  const cc = state.config?.chat;
+  if (!cc) return;
+  const a = String(anchor || '').trim().toLowerCase();
+  const cur = getEffectiveCovLayout();
+  let patch = { anchor: a, w_px: cur.w_px || 340 };
+  if (a === 'left') {
+    patch = { ...patch, x_pct: 0, y_pct: 0, h_pct: 1.0 };
+  } else if (a === 'right') {
+    patch = { ...patch, x_pct: 1.0, y_pct: 0, h_pct: 1.0 };
+  } else if (a === 'tl') {
+    patch = { ...patch, x_pct: 0.015, y_pct: 0.03, h_pct: 0.56 };
+  } else if (a === 'tr') {
+    patch = { ...patch, x_pct: 0.985, y_pct: 0.03, h_pct: 0.56 };
+  } else if (a === 'bl') {
+    patch = { ...patch, x_pct: 0.015, y_pct: 0.92, h_pct: 0.56 };
+  } else if (a === 'br') {
+    patch = { ...patch, x_pct: 0.985, y_pct: 0.92, h_pct: 0.56 };
+  } else {
+    patch = { ...patch, anchor: '' };
+  }
+  saveCovLayout(patch);
+  applyChatOverlayGeometry();
+  syncChatOverlayVisuals();
+  if (!cc.overlay_per_channel) persistConfig().catch(() => {});
+}
+
 function applyChatOverlayGeometry() {
   const panel = $('chatPanel');
   const stage = $('videoStage');
@@ -16157,16 +16410,46 @@ function applyChatOverlayGeometry() {
   const sh = stage.clientHeight || 0;
   if (sw < 200 || sh < 180) return;
 
+  const lay = getEffectiveCovLayout();
+  const anchor = String(lay.anchor || '').toLowerCase();
   const pad = 8;
+  const hudClearBottom = 56;
   const maxW = Math.max(220, Math.min(620, sw - pad * 2));
-  const w = Math.round(Math.max(220, Math.min(maxW, Number(cc.overlay_w_px) || 340)));
-  const hPct = Math.max(0.28, Math.min(0.96, Number(cc.overlay_h_pct) || 0.8));
-  const h = Math.round(Math.max(180, Math.min(sh - pad * 2, sh * hPct)));
-  const rawX = Math.round((typeof cc.overlay_x_pct === 'number' ? cc.overlay_x_pct : 0.72) * sw);
-  const rawY = Math.round((typeof cc.overlay_y_pct === 'number' ? cc.overlay_y_pct : 0.06) * sh);
-  const x = Math.max(pad, Math.min(sw - w - pad, rawX));
-  const y = Math.max(pad, Math.min(sh - h - pad, rawY));
+  const w = Math.round(Math.max(220, Math.min(maxW, Number(lay.w_px) || 340)));
 
+  let x = 0;
+  let y = 0;
+  let h = 0;
+
+  if (anchor === 'left' || anchor === 'right') {
+    h = sh;
+    y = 0;
+    x = anchor === 'left' ? 0 : Math.max(0, sw - w);
+  } else {
+    const hPct = Math.max(0.28, Math.min(0.96, Number(lay.h_pct) || 0.8));
+    h = Math.round(Math.max(180, Math.min(sh - pad * 2, sh * hPct)));
+    if (anchor === 'tl') {
+      x = pad;
+      y = pad;
+    } else if (anchor === 'tr') {
+      x = Math.max(pad, sw - w - pad);
+      y = pad;
+    } else if (anchor === 'bl') {
+      x = pad;
+      y = Math.max(pad, sh - h - hudClearBottom);
+    } else if (anchor === 'br') {
+      x = Math.max(pad, sw - w - pad);
+      y = Math.max(pad, sh - h - hudClearBottom);
+    } else {
+      const rawX = Math.round(lay.x_pct * sw);
+      const rawY = Math.round(lay.y_pct * sh);
+      x = Math.max(pad, Math.min(sw - w - pad, rawX));
+      y = Math.max(pad, Math.min(sh - h - pad, rawY));
+    }
+  }
+
+  panel.classList.toggle('is-anchored-left', anchor === 'left');
+  panel.classList.toggle('is-anchored-right', anchor === 'right');
   panel.style.setProperty('--cov-x', `${x}px`);
   panel.style.setProperty('--cov-y', `${y}px`);
   panel.style.setProperty('--cov-w', `${w}px`);
@@ -16181,7 +16464,18 @@ function syncChatOverlayVisuals() {
   const btnHud = $('btnChatOverlay');
   if (btnHud) btnHud.classList.toggle('active', active);
   if (!active) {
-    panel.classList.remove('is-click-through', 'overlay-hide-input', 'cov-low-bg');
+    panel.classList.remove(
+      'is-click-through',
+      'overlay-hide-input',
+      'cov-low-bg',
+      'has-custom-bg',
+      'cov-light-bg',
+      'has-cov-font',
+      'is-anchored-left',
+      'is-anchored-right'
+    );
+    panel.style.removeProperty('--cov-rgb');
+    panel.style.removeProperty('--cov-font-size');
     $('btnChatOverlayUnlock')?.classList.add('hidden');
     $('chatOverlayBar')?.classList.add('hidden');
     return;
@@ -16192,7 +16486,43 @@ function syncChatOverlayVisuals() {
   panel.style.setProperty('--cov-blur', op <= 0.04 ? '0px' : `${Math.round(4 + op * 10)}px`);
   panel.style.setProperty('--cov-border-alpha', op <= 0.04 ? '0' : (0.06 + op * 0.14).toFixed(2));
   panel.style.setProperty('--cov-shadow-alpha', op <= 0.04 ? '0' : (0.12 + op * 0.42).toFixed(2));
-  panel.classList.toggle('cov-low-bg', op < 0.48);
+
+  const bgHex = String(cc.overlay_bg_color || '').trim().toLowerCase();
+  const rgb = parseHexColorRgb(bgHex);
+  let isLightBg = false;
+  if (rgb) {
+    panel.style.setProperty('--cov-rgb', `${rgb[0]}, ${rgb[1]}, ${rgb[2]}`);
+    panel.classList.add('has-custom-bg');
+    const lum = 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2];
+    isLightBg = lum > 165 && op >= 0.42;
+  } else {
+    panel.style.removeProperty('--cov-rgb');
+    panel.classList.remove('has-custom-bg');
+  }
+  panel.classList.toggle('cov-light-bg', isLightBg);
+  panel.classList.toggle('cov-low-bg', op < 0.48 && !isLightBg);
+
+  const covFs = Number(cc.overlay_font_size) || 0;
+  if (covFs >= 10 && covFs <= 24) {
+    panel.style.setProperty('--cov-font-size', `${covFs}px`);
+    panel.classList.add('has-cov-font');
+  } else {
+    panel.style.removeProperty('--cov-font-size');
+    panel.classList.remove('has-cov-font');
+  }
+  const fontValEl = $('covFontVal');
+  if (fontValEl) fontValEl.textContent = covFs >= 10 ? `${Math.round(covFs)}px` : 'Auto';
+
+  document.querySelectorAll('#covBgSwatches [data-cov-bg]').forEach((sw) => {
+    sw.classList.toggle('active', String(sw.dataset.covBg || '').toLowerCase() === bgHex);
+  });
+  if ($('covBgCustom') && rgb) $('covBgCustom').value = bgHex;
+
+  const lay = getEffectiveCovLayout();
+  const curAnchor = String(lay.anchor || '').toLowerCase();
+  document.querySelectorAll('#covAnchorGroup [data-cov-anchor]').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.covAnchor === curAnchor);
+  });
 
   const clickThrough = Boolean(cc.overlay_click_through);
   const showInput = cc.overlay_show_input !== false;
@@ -16215,6 +16545,7 @@ function syncChatOverlayVisuals() {
   if (valEl) valEl.textContent = `${pct}%`;
   $('btnCovToggleInput')?.classList.toggle('active', showInput);
   $('btnCovToggleAutoFs')?.classList.toggle('active', Boolean(cc.overlay_auto_fullscreen));
+  $('btnCovTogglePerCh')?.classList.toggle('active', Boolean(cc.overlay_per_channel));
 }
 
 async function toggleChatOverlay(forceState = null) {
@@ -16249,11 +16580,21 @@ async function toggleChatOverlay(forceState = null) {
 function resetChatOverlayPosition() {
   const cc = state.config?.chat;
   if (!cc) return;
+  const ch = getCovActiveChannelKey();
+  if (cc.overlay_per_channel && ch) {
+    const map = readCovPerChannelMap();
+    delete map[ch];
+    try { localStorage.setItem(COV_PER_CH_KEY, JSON.stringify(map)); } catch (_) {}
+  }
   cc.overlay_x_pct = 0.72;
   cc.overlay_y_pct = 0.06;
   cc.overlay_w_px = 340;
   cc.overlay_h_pct = 0.8;
+  cc.overlay_anchor = '';
+  cc.overlay_bg_color = '';
+  cc.overlay_font_size = 0;
   applyChatOverlayGeometry();
+  syncChatOverlayVisuals();
   persistConfig().catch(() => {});
 }
 
@@ -16327,10 +16668,28 @@ function initChatOverlayDragAndResize() {
     const dy = e.clientY - startY;
 
     if (dragMode === 'move') {
-      const nx = Math.max(pad, Math.min(sw - startRect.w - pad, startRect.x + dx));
-      const ny = Math.max(pad, Math.min(sh - startRect.h - pad, startRect.y + dy));
-      cc.overlay_x_pct = nx / sw;
-      cc.overlay_y_pct = ny / sh;
+      const snapDist = 18;
+      let nx = Math.max(0, Math.min(sw - startRect.w, startRect.x + dx));
+      let ny = Math.max(0, Math.min(sh - startRect.h, startRect.y + dy));
+      let snappedAnchor = '';
+      if (nx <= snapDist) {
+        nx = pad;
+      } else if (sw - (nx + startRect.w) <= snapDist) {
+        nx = sw - startRect.w - pad;
+      }
+      if (ny <= snapDist) {
+        ny = pad;
+      } else if (sh - (ny + startRect.h) <= snapDist) {
+        ny = sh - startRect.h - pad;
+      }
+      saveCovLayout({
+        x_pct: nx / sw,
+        y_pct: ny / sh,
+        w_px: Math.round(startRect.w),
+        h_pct: Math.max(0.28, Math.min(0.96, startRect.h / sh)),
+        anchor: snappedAnchor,
+      });
+      panel.classList.remove('is-anchored-left', 'is-anchored-right');
       panel.style.setProperty('--cov-x', `${Math.round(nx)}px`);
       panel.style.setProperty('--cov-y', `${Math.round(ny)}px`);
       return;
@@ -16339,7 +16698,7 @@ function initChatOverlayDragAndResize() {
     const minW = 220;
     const maxW = Math.max(minW, Math.min(620, sw - pad * 2));
     const minH = 180;
-    const maxH = Math.max(minH, sh - pad * 2);
+    const maxH = Math.max(minH, sh);
 
     let nx = startRect.x;
     let ny = startRect.y;
@@ -16347,26 +16706,38 @@ function initChatOverlayDragAndResize() {
     let nh = startRect.h;
 
     if (resizeEdge.includes('e')) {
-      nw = Math.max(minW, Math.min(Math.min(maxW, sw - pad - nx), startRect.w + dx));
+      nw = Math.max(minW, Math.min(Math.min(maxW, sw - nx), startRect.w + dx));
     }
     if (resizeEdge.includes('w')) {
       const right = startRect.x + startRect.w;
-      nw = Math.max(minW, Math.min(Math.min(maxW, right - pad), startRect.w - dx));
+      nw = Math.max(minW, Math.min(Math.min(maxW, right), startRect.w - dx));
       nx = right - nw;
     }
     if (resizeEdge.includes('s')) {
-      nh = Math.max(minH, Math.min(Math.min(maxH, sh - pad - ny), startRect.h + dy));
+      nh = Math.max(minH, Math.min(Math.min(maxH, sh - ny), startRect.h + dy));
     }
     if (resizeEdge.includes('n')) {
       const bottom = startRect.y + startRect.h;
-      nh = Math.max(minH, Math.min(Math.min(maxH, bottom - pad), startRect.h - dy));
+      nh = Math.max(minH, Math.min(Math.min(maxH, bottom), startRect.h - dy));
       ny = bottom - nh;
     }
 
-    cc.overlay_x_pct = nx / sw;
-    cc.overlay_y_pct = ny / sh;
-    cc.overlay_w_px = Math.round(nw);
-    cc.overlay_h_pct = Math.max(0.28, Math.min(0.96, nh / sh));
+    const curLay = getEffectiveCovLayout();
+    const keepSideAnchor =
+      (curLay.anchor === 'left' || curLay.anchor === 'right') &&
+      !resizeEdge.includes('n') &&
+      !resizeEdge.includes('s')
+        ? curLay.anchor
+        : '';
+
+    saveCovLayout({
+      x_pct: nx / sw,
+      y_pct: ny / sh,
+      w_px: Math.round(nw),
+      h_pct: keepSideAnchor ? 1.0 : Math.max(0.28, Math.min(0.96, nh / sh)),
+      anchor: keepSideAnchor,
+    });
+    if (!keepSideAnchor) panel.classList.remove('is-anchored-left', 'is-anchored-right');
 
     panel.style.setProperty('--cov-x', `${Math.round(nx)}px`);
     panel.style.setProperty('--cov-y', `${Math.round(ny)}px`);
@@ -16381,7 +16752,10 @@ function initChatOverlayDragAndResize() {
     startRect = null;
     stageRect = null;
     panel.classList.remove('is-dragging', 'is-resizing');
-    persistConfig().catch(() => {});
+    syncChatOverlayVisuals();
+    if (!state.config?.chat?.overlay_per_channel) {
+      persistConfig().catch(() => {});
+    }
   });
 }
 
@@ -20938,6 +21312,7 @@ function renderSettingsPane() {
         )}
         ${settingRow(Icons.lock(15), 'tone-amber', escapeHtml(t('set_ch_overlay_clickthrough')), escapeHtml(t('set_ch_overlay_clickthrough_desc')), `<button class="switch ${c.chat.overlay_click_through ? 'on' : ''}" data-ct="overlay_click_through"></button>`, 'ch_overlay_ct')}
         ${settingRow(Icons.chat(15), '', escapeHtml(t('set_ch_overlay_input')), escapeHtml(t('set_ch_overlay_input_desc')), `<button class="switch ${c.chat.overlay_show_input !== false ? 'on' : ''}" data-ct="overlay_show_input"></button>`, 'ch_overlay_input')}
+        ${settingRow(Icons.bookmark(15), 'tone-purple', escapeHtml(t('set_ch_overlay_per_ch')), escapeHtml(t('set_ch_overlay_per_ch_desc')), `<button class="switch ${c.chat.overlay_per_channel ? 'on' : ''}" data-ct="overlay_per_channel"></button>`, 'ch_overlay_per_ch')}
         ${settingRow(Icons.refresh(15), '', escapeHtml(t('cov_reset_pos')), escapeHtml(t('set_ch_overlay_reset_desc')), `<button type="button" id="btnSetChatOvReset" class="btn secondary small">${escapeHtml(t('cov_reset_pos'))}</button>`, 'ch_overlay_reset')}
       </div>`;
     } else if (sub === 'behavior') {
@@ -21623,6 +21998,15 @@ function getDiscordLiveContext(useSampleFallback = false) {
       startTimestamp: !isPaused ? state._drpcWatchStartSec : null,
       endTimestamp: null,
     };
+  }
+
+  // Case 1.5: Active Stream Tab iframe (same-origin live context!)
+  if (!IS_POPOUT_WINDOW && state.streamTabs?.length > 0) {
+    const primaryTab = getPrimaryActiveStreamTab();
+    try {
+      const tabCtx = primaryTab?.iframe?.contentWindow?.__xtraTabApi?.getDiscordContext?.();
+      if (tabCtx && tabCtx.hasActivity) return tabCtx;
+    } catch (_) {}
   }
 
   // Case 2: Active Live / DVR / VOD / Audio-Only stream
@@ -24345,8 +24729,7 @@ async function onSecondTick() {
 
 // ==================== EVENTS & SHORTCUTS ====================
 function bindTauriEvents() {
-  listen(IS_POPOUT_WINDOW ? 'popout-chat-event' : 'chat-event', (ev) => {
-    const payload = ev.payload;
+  const handleIncomingChatEvent = (payload) => {
     if (!payload) return;
     if (state.chatReplay?.active) return;
     if (payload.kind === 'Connected') {
@@ -24465,7 +24848,13 @@ function bindTauriEvents() {
         renderHypeTrainBar();
       }
     }
-  });
+  };
+  window.__xtraHandleChatEvent = handleIncomingChatEvent;
+  if (!IS_TAB_WINDOW) {
+    listen(IS_POPOUT_ONLY ? 'popout-chat-event' : 'chat-event', (ev) => {
+      handleIncomingChatEvent(ev.payload);
+    });
+  }
 
   listen('auth-updated', async (ev) => {
     state.accounts = ev.payload || [];
@@ -24515,15 +24904,27 @@ function bindTauriEvents() {
     window.handleNativePipClosed?.(Boolean(p.return_to_main), Number(p.current_time));
   });
 
-  listen('window-auto-pip-trigger', (ev) => {
-    const reason = String(ev.payload?.reason || 'blur');
-    window.triggerAutoPip?.(reason);
-  });
+  if (!IS_TAB_WINDOW) {
+    listen('window-auto-pip-trigger', (ev) => {
+      const reason = String(ev.payload?.reason || 'blur');
+      if (!IS_POPOUT_WINDOW && state.activeStreamTabId) {
+        const activeTab = (state.streamTabs || []).find((tb) => tb.id === state.activeStreamTabId);
+        activeTab?.iframe?.contentWindow?.__xtraTabApi?.onAutoPipTrigger?.(reason);
+        return;
+      }
+      window.triggerAutoPip?.(reason);
+    });
 
-  listen('window-auto-pip-restore', (ev) => {
-    const reason = String(ev.payload?.reason || 'focus');
-    window.restoreFromAutoPip?.(reason);
-  });
+    listen('window-auto-pip-restore', (ev) => {
+      const reason = String(ev.payload?.reason || 'focus');
+      if (!IS_POPOUT_WINDOW && state.streamTabs?.length) {
+        for (const tb of state.streamTabs) {
+          try { tb.iframe?.contentWindow?.__xtraTabApi?.onAutoPipRestore?.(reason); } catch (_) {}
+        }
+      }
+      window.restoreFromAutoPip?.(reason);
+    });
+  }
 
   listen('pip-volume-changed', (ev) => {
     const p = ev.payload;
@@ -24593,9 +24994,7 @@ function bindTauriEvents() {
   listen('app-entered-tray', () => {
     if (IS_POPOUT_WINDOW) return;
     state.inTray = true;
-    state.streamTabs = [];
-    state.activeStreamTabId = '';
-    renderTopbarStreamTabs();
+    destroyAllStreamTabIframes();
     flushWatchStatsTick();
     if (state.msActive) exitMultiStream(false);
     clearAllPipOverlays();
@@ -24616,56 +25015,45 @@ function bindTauriEvents() {
     }
   });
 
-  listen('window-fullscreen-changed', (ev) => {
-    const isWinFs = Boolean(ev.payload?.fullscreen);
-    if (!isWinFs) {
-      if (state.borderlessFullscreen || document.documentElement.classList.contains('is-borderless-fs')) {
-        state.borderlessFullscreen = false;
-        document.documentElement.classList.remove('is-borderless-fs');
+  if (!IS_TAB_WINDOW) {
+    listen('window-fullscreen-changed', (ev) => {
+      const isWinFs = Boolean(ev.payload?.fullscreen);
+      if (!isWinFs) {
+        if (document.documentElement.classList.contains('is-tab-fs')) {
+          document.documentElement.classList.remove('is-tab-fs');
+          for (const tb of state.streamTabs || []) {
+            try { tb.iframe?.contentWindow?.__xtraTabApi?.onFullscreenChanged?.(false); } catch (_) {}
+          }
+        }
+        if (state.borderlessFullscreen || document.documentElement.classList.contains('is-borderless-fs')) {
+          state.borderlessFullscreen = false;
+          document.documentElement.classList.remove('is-borderless-fs');
+        }
+        syncFullscreenUi(Boolean(document.fullscreenElement));
+        return;
       }
-      syncFullscreenUi(Boolean(document.fullscreenElement));
-      return;
-    }
-    if (document.fullscreenElement || Date.now() < (state._nativeFsPendingUntil || 0)) return;
-    if (state.view === 'watch' || IS_POPOUT_WINDOW || state.borderlessFullscreen) {
-      state.borderlessFullscreen = true;
-      document.documentElement.classList.add('is-borderless-fs');
-      syncFullscreenUi(true);
-    }
-  });
+      if (document.fullscreenElement || Date.now() < (state._nativeFsPendingUntil || 0)) return;
+      if (state.view === 'watch' || IS_POPOUT_WINDOW || state.borderlessFullscreen) {
+        if (!IS_POPOUT_WINDOW && state.activeStreamTabId) {
+          document.documentElement.classList.add('is-tab-fs');
+        } else {
+          state.borderlessFullscreen = true;
+          document.documentElement.classList.add('is-borderless-fs');
+          syncFullscreenUi(true);
+        }
+      }
+    });
+  }
 
-  if (IS_TAB_WINDOW) {
-    listen('tab-set-muted', (ev) => {
-      const wantMuted = Boolean(ev.payload?.muted);
-      if (state.userMuted !== wantMuted) {
-        state.userMuted = wantMuted;
-        applyAudioSettings();
-      }
-    });
-    listen('tab-config-sync', (ev) => {
-      const nextCfg = ev.payload?.config;
-      if (!nextCfg || typeof nextCfg !== 'object') return;
-      state.config = { ...state.config, ...nextCfg };
-      applyLanguageFromConfig();
-      applyThemeFromConfig();
-      applyEnhancedSharpness();
-      applyHudButtonVisibility();
-      applyChatPlacement();
-    });
-  } else if (!IS_POPOUT_WINDOW) {
-    listen('stream-tabs-changed', (ev) => {
-      const p = ev.payload || {};
-      state.streamTabs = Array.isArray(p.tabs) ? p.tabs : [];
-      state.activeStreamTabId = String(p.activeId || '');
-      renderTopbarStreamTabs();
-      updateTabObscuredVeil();
-    });
-    listen('stream-tab-closed', (ev) => {
-      const login = String(ev.payload?.channel_login || '').trim().toLowerCase();
-      if (login) stopProxyChannelIfUnused(login);
-    });
-    listen('tab-action-from-child', (ev) => {
-      handleTabActionFromChild(ev.payload || {});
+  if (!IS_POPOUT_WINDOW) {
+    listen('tab-chat-event', (ev) => {
+      const sid = String(ev.payload?.sessionId || '');
+      if (!sid) return;
+      const tab = (state.streamTabs || []).find((tb) => tb.id === sid);
+      if (!tab) return;
+      try {
+        tab.iframe?.contentWindow?.__xtraTabApi?.onChatEvent?.(ev.payload?.payload);
+      } catch (_) {}
     });
   }
 }
@@ -24699,9 +25087,13 @@ function enterAppFullscreen() {
   state.borderlessFullscreen = true;
   document.documentElement.classList.add('is-borderless-fs');
   syncFullscreenUi(true);
+  if (IS_TAB_WINDOW) {
+    getTabParentBridge()?.setTabFullscreen(TAB_ID, true);
+    return;
+  }
   invoke('set_window_fullscreen', {
     enabled: true,
-    id: IS_POPOUT_WINDOW ? CHILD_SESSION_ID : '',
+    id: IS_POPOUT_ONLY ? POPOUT_ID : '',
   }).catch(() => {});
 }
 
@@ -24713,9 +25105,13 @@ function exitAppFullscreen() {
     state.borderlessFullscreen = false;
     document.documentElement.classList.remove('is-borderless-fs');
     syncFullscreenUi(Boolean(document.fullscreenElement));
+    if (IS_TAB_WINDOW) {
+      getTabParentBridge()?.setTabFullscreen(TAB_ID, false);
+      return;
+    }
     invoke('set_window_fullscreen', {
       enabled: false,
-      id: IS_POPOUT_WINDOW ? CHILD_SESSION_ID : '',
+      id: IS_POPOUT_ONLY ? POPOUT_ID : '',
     }).catch(() => {});
   }
 }
@@ -26008,18 +26404,19 @@ function bindEvents() {
   const syncAudioOnlyPaused = () => {
     $('audioOnlyOverlay')?.classList.toggle('is-paused', Boolean(video.paused));
   };
-  video.addEventListener('play', () => { syncMiniPlayPauseBtn(); syncAudioOnlyPaused(); syncDiscordRichPresence(true); notifyChatReplayPosition(); });
+  video.addEventListener('play', () => { syncMiniPlayPauseBtn(); syncAudioOnlyPaused(); syncDiscordRichPresence(true); notifyChatReplayPosition(); if (IS_TAB_WINDOW) notifyTabMetaToParent(); });
   video.addEventListener('playing', syncAudioOnlyPaused);
   video.addEventListener('playing', () => {
-    if (IS_POPOUT_WINDOW && state.popoutSession?.handoff_from_main && !state.popoutHandoffDone) {
+    if (IS_POPOUT_ONLY && state.popoutSession?.handoff_from_main && !state.popoutHandoffDone) {
       completePopoutInitialHandoff();
     }
     if (!IS_POPOUT_WINDOW && state.pendingReturnPopoutId) {
       completeReturnFromPopoutHandoff();
     }
+    if (IS_TAB_WINDOW) notifyTabMetaToParent(true);
     syncDiscordRichPresence();
   });
-  video.addEventListener('pause', () => { syncMiniPlayPauseBtn(); syncAudioOnlyPaused(); syncDiscordRichPresence(true); });
+  video.addEventListener('pause', () => { syncMiniPlayPauseBtn(); syncAudioOnlyPaused(); syncDiscordRichPresence(true); if (IS_TAB_WINDOW) notifyTabMetaToParent(); });
   video.addEventListener('seeked', () => { syncDiscordRichPresence(); notifyChatReplayPosition(); });
   video.addEventListener('ratechange', () => {
     const r = video.playbackRate || 1.0;
@@ -26336,6 +26733,15 @@ function bindEvents() {
       const target = { ...state.activeStream };
       const targetLogin = (target.channel_login || '').toLowerCase();
       const wasAudioOnly = Boolean(state.audioOnlyMode);
+      if (IS_TAB_WINDOW) {
+        getTabParentBridge()?.detachToPopout(TAB_ID, target, {
+          withChat: state.popoutChatPlacement !== 'Hidden',
+          audioOnly: wasAudioOnly,
+          volumePercent: safeVolume(state.config?.player?.volume_percent),
+          muted: Boolean(state.userMuted),
+        });
+        return;
+      }
       const ok = await openStreamInNewWindow(target, {
         withChat: state.config?.chat?.placement !== 'Hidden',
         audioOnly: wasAudioOnly,
@@ -26567,7 +26973,11 @@ function bindEvents() {
   const enterElectronZeroCutPip = (opts = {}) => {
     if (!state.activeStream) return false;
     const isAuto = Boolean(opts && opts.auto);
-    const pipWin = window.open('about:blank', isAuto ? 'xtra-pip-auto' : 'xtra-pip');
+    const pipWin = window.open(
+      'about:blank',
+      isAuto ? 'xtra-pip-auto' : 'xtra-pip',
+      'width=480,height=270,popup=yes'
+    );
     if (!pipWin || !pipWin.document) return false;
 
     const s = state.activeStream;
@@ -26766,6 +27176,29 @@ function bindEvents() {
     pipVideo.addEventListener('loadedmetadata', syncPipAspect);
     pipVideo.addEventListener('resize', syncPipAspect);
     syncPipAspect();
+
+    // Reveal PiP ONLY after the first GPU frame is painted at the exact locked size (zero 1s black/top-left flash!)
+    let pipRevealRequested = false;
+    const triggerPipReveal = () => {
+      if (pipRevealRequested) return;
+      pipRevealRequested = true;
+      syncPipAspect();
+      try {
+        pipWin.requestAnimationFrame(() => {
+          invoke('pip_reveal_window').catch(() => {});
+        });
+      } catch (_) {
+        invoke('pip_reveal_window').catch(() => {});
+      }
+    };
+    if (!liveVideo.paused && typeof pipVideo.requestVideoFrameCallback === 'function') {
+      pipVideo.requestVideoFrameCallback(() => triggerPipReveal());
+      setTimeout(triggerPipReveal, 360);
+    } else {
+      pipVideo.addEventListener('playing', triggerPipReveal, { once: true });
+      pipVideo.addEventListener('loadeddata', triggerPipReveal, { once: true });
+      setTimeout(triggerPipReveal, 160);
+    }
 
     let osdTimer = null;
     const flashOsd = (text) => {
@@ -27311,6 +27744,64 @@ function bindEvents() {
     cc.overlay_auto_fullscreen = !cc.overlay_auto_fullscreen;
     syncChatOverlayVisuals();
     await persistConfig();
+  });
+  $('btnCovTogglePerCh')?.addEventListener('click', async (e) => {
+    e.stopPropagation();
+    const cc = state.config?.chat;
+    if (!cc) return;
+    cc.overlay_per_channel = !cc.overlay_per_channel;
+    applyChatOverlayGeometry();
+    syncChatOverlayVisuals();
+    await persistConfig();
+  });
+  const stepCovFontSize = async (delta) => {
+    const cc = state.config?.chat;
+    if (!cc) return;
+    const baseFs = Number(cc.font_size) || 13.5;
+    const cur = Number(cc.overlay_font_size) || 0;
+    let next = cur < 10 ? Math.round(baseFs) + delta : Math.round(cur) + delta;
+    if (next < 10) next = 0; // back to Auto
+    if (next > 22) next = 22;
+    cc.overlay_font_size = next;
+    syncChatOverlayVisuals();
+    await persistConfig();
+  };
+  $('btnCovFontDown')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    stepCovFontSize(-1);
+  });
+  $('btnCovFontUp')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    stepCovFontSize(1);
+  });
+  $('covBgSwatches')?.querySelectorAll('[data-cov-bg]').forEach((btn) => {
+    btn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      const cc = state.config?.chat;
+      if (!cc) return;
+      cc.overlay_bg_color = String(btn.dataset.covBg || '');
+      syncChatOverlayVisuals();
+      await persistConfig();
+    });
+  });
+  $('covBgCustom')?.addEventListener('input', (e) => {
+    const cc = state.config?.chat;
+    if (!cc) return;
+    cc.overlay_bg_color = String(e.target.value || '');
+    syncChatOverlayVisuals();
+  });
+  $('covBgCustom')?.addEventListener('change', async (e) => {
+    const cc = state.config?.chat;
+    if (!cc) return;
+    cc.overlay_bg_color = String(e.target.value || '');
+    syncChatOverlayVisuals();
+    await persistConfig();
+  });
+  $('covAnchorGroup')?.querySelectorAll('[data-cov-anchor]').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      applyCovAnchorPreset(btn.dataset.covAnchor || '');
+    });
   });
   $('btnCovResetPos')?.addEventListener('click', (e) => {
     e.stopPropagation();
@@ -28141,7 +28632,7 @@ function bindEvents() {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
       e.preventDefault();
       if (IS_TAB_WINDOW) {
-        invoke('tab_action_to_main', { action: 'focus_search' }).catch(() => {});
+        getTabParentBridge()?.actionToMain(TAB_ID, { action: 'focus_search' });
         return;
       }
       $('searchInput')?.focus();
@@ -28152,7 +28643,7 @@ function bindEvents() {
       e.preventDefault();
       const dir = e.shiftKey ? -1 : 1;
       if (IS_TAB_WINDOW) {
-        invoke('tab_action_to_main', { action: 'cycle_tab', dir }).catch(() => {});
+        getTabParentBridge()?.actionToMain(TAB_ID, { action: 'cycle_tab', dir });
       } else if (!IS_POPOUT_WINDOW && state.streamTabs?.length) {
         cycleStreamTabs(dir);
       }
@@ -28160,7 +28651,7 @@ function bindEvents() {
     }
     if (IS_TAB_WINDOW && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'w') {
       e.preventDefault();
-      invoke('tab_action_to_main', { action: 'close_tab', id: TAB_ID }).catch(() => {});
+      getTabParentBridge()?.actionToMain(TAB_ID, { action: 'close_tab', id: TAB_ID });
       return;
     }
     if (document.activeElement && (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName) || document.activeElement.isContentEditable)) return;
@@ -29986,104 +30477,106 @@ async function openStreamInNewWindow(
 
 window.addEventListener('DOMContentLoaded', init);
 
-// ==================== BROWSER-STYLE STREAM TABS CONTROLLER ====================
-function hasMainStreamTabEntry() {
-  return Boolean(
-    !IS_POPOUT_WINDOW &&
-      state.activeStream &&
-      !state.msActive &&
-      !state.popoutParkedChannel &&
-      (state.hls || state.isChannelOffline || state.activeStream.channel_login)
-  );
+// ==================== BROWSER-STYLE STREAM TABS CONTROLLER (SAME-ORIGIN IFRAMES) ====================
+function notifyTabMetaToParent(isFirstFrame = false) {
+  if (!IS_TAB_WINDOW || !TAB_ID) return;
+  const bridge = getTabParentBridge();
+  if (!bridge) return;
+  const s = state.activeStream;
+  const v = $('mainVideo');
+  const vol = safeVolume(state.config?.player?.volume_percent);
+  bridge.syncMeta(TAB_ID, {
+    channel_login: (s?.channel_login || '').toLowerCase(),
+    channel_name: s?.channel_name || s?.channel_login || '',
+    channel_id: s?.channel_id || '',
+    avatar_url: s?.avatar_url || '',
+    game_name: s?.game_name || '',
+    title: s?.title || '',
+    viewer_count: Number(s?.viewer_count) || 0,
+    is_live: Boolean(!state.isVod && !state.isChannelOffline),
+    is_vod: Boolean(state.isVod),
+    muted: Boolean(state.userMuted || vol === 0),
+    playing: Boolean(s && !state.isChannelOffline && !state.audioOnlyMode && v && !v.paused && !v.ended),
+    firstFrame: Boolean(isFirstFrame),
+  });
 }
 
-function getAllTopbarTabEntries() {
-  const list = [];
-  if (hasMainStreamTabEntry() && state.streamTabs.length > 0) {
-    const s = state.activeStream;
-    const login = (s.channel_login || '').toLowerCase();
-    const vol = safeVolume(state.config?.player?.volume_percent);
-    list.push({
-      id: '__main__',
-      isMain: true,
-      channel_login: login,
-      channel_name: s.channel_name || login,
-      avatar_url: s.avatar_url || state.avatarCache?.[login] || '',
-      game_name: s.game_name || '',
-      title: s.title || '',
-      is_live: Boolean(!state.isVod && !state.isChannelOffline),
-      muted: Boolean(state.userMuted || vol === 0),
-      active: !state.activeStreamTabId && state.view === 'watch' && !state.inMiniPlayer,
-    });
-  }
+function getPrimaryActiveStreamTab() {
+  if (!state.streamTabs?.length) return null;
+  const targetId = state.activeStreamTabId || state.lastActiveStreamTabId || state.streamTabs[0]?.id;
+  return state.streamTabs.find((tb) => tb.id === targetId) || state.streamTabs[0] || null;
+}
+
+function broadcastConfigToStreamTabs(cfg) {
+  if (IS_POPOUT_WINDOW || !cfg) return;
   for (const tb of state.streamTabs || []) {
-    list.push({
-      ...tb,
-      isMain: false,
-      active: Boolean(state.activeStreamTabId && tb.id === state.activeStreamTabId),
-    });
+    try {
+      tb.iframe?.contentWindow?.__xtraTabApi?.syncConfig?.(cfg);
+    } catch (_) {}
   }
-  return list;
 }
 
-function syncStreamTabsBounds() {
+function showStreamTabStageFor(tabId) {
   if (IS_POPOUT_WINDOW) return;
-  const mainEl = $('mainContent');
-  if (!mainEl) return;
-  const r = mainEl.getBoundingClientRect();
-  invoke('set_stream_tabs_bounds', {
-    x: Math.max(0, Math.round(r.left)),
-    y: Math.max(0, Math.round(r.top)),
-    width: Math.max(0, Math.round(r.width)),
-    height: Math.max(0, Math.round(r.height)),
-  }).catch(() => {});
-}
+  const stage = $('streamTabsStage');
+  const tab = (state.streamTabs || []).find((tb) => tb.id === tabId);
+  if (!stage || !tab) return;
 
-function isMainOverlayObscuringTabs() {
-  if (IS_POPOUT_WINDOW) return false;
-  const overlayIds = [
-    'searchAutocomplete',
-    'dropsPopover',
-    'whispersPopover',
-    'accountDropdown',
-    'streamCtxMenu',
-  ];
-  for (const id of overlayIds) {
-    const el = $(id);
-    if (el && !el.classList.contains('hidden')) return true;
+  state.activeStreamTabId = tab.id;
+  state.lastActiveStreamTabId = tab.id;
+
+  stage.classList.remove('is-bg');
+  for (const tb of state.streamTabs) {
+    const isAct = tb.id === tab.id;
+    tb.iframe?.classList.toggle('is-active', isAct);
   }
-  const openModal = document.querySelector('.modal-backdrop:not(.hidden)');
-  if (openModal) return true;
-  return false;
+  document.documentElement.classList.toggle('is-tab-theatre', Boolean(tab.theatre));
+  try {
+    tab.iframe?.contentWindow?.focus?.();
+  } catch (_) {}
+  renderTopbarStreamTabs();
+  renderMainNav();
+  syncDiscordRichPresence(true);
 }
 
-function updateTabObscuredVeil() {
-  const veil = $('tabObscuredVeil');
-  if (!veil) return;
-  const show = Boolean(!IS_POPOUT_WINDOW && state.activeStreamTabId && state._tabOverlayObscured);
-  if (!show) {
-    veil.classList.add('hidden');
-    return;
-  }
-  const activeTab = (state.streamTabs || []).find((tb) => tb.id === state.activeStreamTabId);
-  const name = activeTab?.channel_name || activeTab?.channel_login || 'Twitch';
-  const av = activeTab?.avatar_url || state.avatarCache?.[(activeTab?.channel_login || '').toLowerCase()] || '';
-  veil.innerHTML = `<div class="tab-obscured-card">
-    ${av ? `<img class="tab-obscured-av" src="${escapeHtml(av)}" alt="" />` : ''}
-    <div class="tab-obscured-name">${escapeHtml(name)}</div>
-    <div class="tab-obscured-sub">${escapeHtml(t('tab_playing_bg'))}</div>
-  </div>`;
-  veil.classList.remove('hidden');
-}
-
-function syncMainOverlayObscuredForTabs() {
+function hideStreamTabsStageForBackground() {
   if (IS_POPOUT_WINDOW) return;
-  const obscured = Boolean(state.activeStreamTabId && isMainOverlayObscuringTabs());
-  if (state._tabOverlayObscured !== obscured) {
-    state._tabOverlayObscured = obscured;
-    invoke('set_stream_tabs_overlay_obscured', { obscured }).catch(() => {});
-    updateTabObscuredVeil();
+  const stage = $('streamTabsStage');
+  if (stage) stage.classList.add('is-bg');
+  if (state.activeStreamTabId) {
+    state.lastActiveStreamTabId = state.activeStreamTabId;
+    state.activeStreamTabId = '';
   }
+  if (document.documentElement.classList.contains('is-tab-fs')) {
+    document.documentElement.classList.remove('is-tab-fs');
+    invoke('set_window_fullscreen', { enabled: false, id: '' }).catch(() => {});
+  }
+  document.documentElement.classList.remove('is-tab-theatre');
+  for (const tb of state.streamTabs || []) {
+    tb.iframe?.classList.remove('is-active');
+  }
+  renderTopbarStreamTabs();
+}
+
+function destroyAllStreamTabIframes() {
+  if (IS_POPOUT_WINDOW) return;
+  const tabs = [...(state.streamTabs || [])];
+  state.streamTabs = [];
+  state.activeStreamTabId = '';
+  state.lastActiveStreamTabId = '';
+  document.documentElement.classList.remove('is-tab-fs', 'is-tab-theatre');
+  const stage = $('streamTabsStage');
+  if (stage) stage.classList.add('is-bg');
+  for (const tb of tabs) {
+    try { tb.iframe?.contentWindow?.__xtraTabApi?.cleanup?.(); } catch (_) {}
+    try { tb.iframe?.remove(); } catch (_) {}
+    invoke('popout_disconnect_chat', { session_id: tb.id }).catch(() => {});
+    if (tb.channel_login) stopProxyChannelIfUnused(tb.channel_login);
+  }
+  renderTopbarStreamTabs();
+  renderMainNav();
+  syncPowerSaveBlocker();
+  syncDiscordRichPresence(true);
 }
 
 function initStreamTabsController() {
@@ -30102,45 +30595,119 @@ function initStreamTabsController() {
       { passive: false }
     );
   }
-  const veil = $('tabObscuredVeil');
-  if (veil && !veil._clickBound) {
-    veil._clickBound = true;
-    veil.addEventListener('click', () => {
-      $('searchAutocomplete')?.classList.add('hidden');
-      $('dropsPopover')?.classList.add('hidden');
-      $('whispersPopover')?.classList.add('hidden');
-      $('accountDropdown')?.classList.add('hidden');
-      hideStreamContextMenu();
-      syncMainOverlayObscuredForTabs();
-    });
-  }
-  const mainEl = $('mainContent');
-  if (mainEl && typeof ResizeObserver !== 'undefined' && !state._mainContentTabObs) {
-    state._mainContentTabObs = new ResizeObserver(() => {
-      syncStreamTabsBounds();
-    });
-    state._mainContentTabObs.observe(mainEl);
-  }
-  if (!state._tabOverlayMutObs && typeof MutationObserver !== 'undefined') {
-    const obs = new MutationObserver(() => {
-      if (state.activeStreamTabId || state._tabOverlayObscured) {
-        syncMainOverlayObscuredForTabs();
+
+  window.__xtraTabBridge = {
+    getSession: (tabId) => {
+      const tb = (state.streamTabs || []).find((x) => x.id === tabId);
+      return tb ? tb.session : null;
+    },
+    syncMeta: (tabId, patch = {}) => {
+      const tb = (state.streamTabs || []).find((x) => x.id === tabId);
+      if (!tb) return;
+      const prevLogin = tb.channel_login;
+      let uiChanged = false;
+      for (const k of ['channel_login', 'channel_name', 'channel_id', 'avatar_url', 'game_name', 'title']) {
+        if (typeof patch[k] === 'string' && patch[k] && tb[k] !== patch[k]) {
+          tb[k] = patch[k];
+          uiChanged = true;
+        }
       }
-    });
-    const watchTargets = [
-      $('searchAutocomplete'),
-      $('dropsPopover'),
-      $('whispersPopover'),
-      $('accountDropdown'),
-      $('streamCtxMenu'),
-      ...Array.from(document.querySelectorAll('.modal-backdrop')),
-    ].filter(Boolean);
-    for (const node of watchTargets) {
-      obs.observe(node, { attributes: true, attributeFilter: ['class'] });
-    }
-    state._tabOverlayMutObs = obs;
-  }
-  syncStreamTabsBounds();
+      if (Number.isFinite(Number(patch.viewer_count))) tb.viewer_count = Number(patch.viewer_count);
+      if (typeof patch.is_live === 'boolean' && tb.is_live !== patch.is_live) {
+        tb.is_live = patch.is_live;
+        uiChanged = true;
+      }
+      if (typeof patch.is_vod === 'boolean' && tb.is_vod !== patch.is_vod) {
+        tb.is_vod = patch.is_vod;
+        uiChanged = true;
+      }
+      if (typeof patch.muted === 'boolean' && tb.muted !== patch.muted) {
+        tb.muted = patch.muted;
+        uiChanged = true;
+      }
+      if (typeof patch.playing === 'boolean' && tb.playing !== patch.playing) {
+        tb.playing = patch.playing;
+        syncPowerSaveBlocker();
+      }
+      if (patch.firstFrame && state.pendingReturnPopoutId) {
+        completeReturnFromPopoutHandoff();
+      }
+      if (prevLogin && tb.channel_login && prevLogin !== tb.channel_login) {
+        stopProxyChannelIfUnused(prevLogin);
+      }
+      if (uiChanged) {
+        renderTopbarStreamTabs();
+        renderMainNav();
+      }
+      if (tabId === state.activeStreamTabId) {
+        syncDiscordRichPresence(false);
+      }
+    },
+    setTabFullscreen: (tabId, enabled) => {
+      const want = Boolean(enabled);
+      if (want && state.activeStreamTabId !== tabId) return;
+      document.documentElement.classList.toggle('is-tab-fs', want);
+      invoke('set_window_fullscreen', { enabled: want, id: '' }).catch(() => {});
+    },
+    setTabTheatre: (tabId, enabled) => {
+      const tb = (state.streamTabs || []).find((x) => x.id === tabId);
+      if (tb) tb.theatre = Boolean(enabled);
+      if (state.activeStreamTabId === tabId) {
+        document.documentElement.classList.toggle('is-tab-theatre', Boolean(enabled));
+      }
+    },
+    detachToPopout: async (tabId, stream, popOpts = {}) => {
+      await closeStreamTab(tabId);
+      if (stream && stream.channel_login) {
+        openStreamInNewWindow(stream, {
+          withChat: Boolean(popOpts.withChat),
+          audioOnly: Boolean(popOpts.audioOnly),
+          volumePercent: typeof popOpts.volumePercent === 'number' ? popOpts.volumePercent : null,
+          muted: typeof popOpts.muted === 'boolean' ? popOpts.muted : null,
+        });
+      }
+    },
+    actionToMain: (tabId, payload = {}) => {
+      handleTabActionFromChild({ ...payload, id: payload.id || tabId });
+    },
+    syncConfigFromTab: (fromTabId, nextCfg) => {
+      if (!nextCfg || typeof nextCfg !== 'object') return;
+      state.config = { ...state.config, ...nextCfg };
+      applyThemeFromConfig();
+      for (const tb of state.streamTabs || []) {
+        if (tb.id !== fromTabId) {
+          try { tb.iframe?.contentWindow?.__xtraTabApi?.syncConfig?.(state.config); } catch (_) {}
+        }
+      }
+    },
+    _smokeTest: async () => {
+      const res = { opened: false, muted: false, replaced: false, closed: false };
+      const id = openStreamInNewTab(
+        {
+          channel_login: 'xtraplus_smoke_a',
+          channel_name: 'SmokeA',
+          is_live: false,
+        },
+        { background: false }
+      );
+      if (!id) return res;
+      const tb = state.streamTabs.find((x) => x.id === id);
+      const deadline = Date.now() + 4000;
+      while (Date.now() < deadline && !tb?.iframe?.contentWindow?.__xtraTabApi) {
+        await new Promise((r) => setTimeout(r, 60));
+      }
+      res.opened = Boolean(tb && tb.iframe?.contentWindow?.__xtraTabApi && state.activeStreamTabId === id && state.streamTabs.length === 1);
+      if (res.opened) {
+        toggleStreamTabMute(id);
+        res.muted = Boolean(tb.muted === true);
+        replaceStreamTab(id, { channel_login: 'xtraplus_smoke_b', channel_name: 'SmokeB', is_live: false });
+        res.replaced = Boolean(tb.channel_login === 'xtraplus_smoke_b' && state.streamTabs.length === 1);
+      }
+      await closeStreamTab(id);
+      res.closed = state.streamTabs.length === 0 && !state.activeStreamTabId;
+      return res;
+    },
+  };
 }
 
 function showStreamTabContextMenu(e, entry) {
@@ -30150,17 +30717,16 @@ function showStreamTabContextMenu(e, entry) {
   e.stopPropagation();
   hideStreamContextMenu();
 
-  const allEntries = getAllTopbarTabEntries();
+  const allEntries = state.streamTabs || [];
   const hasOthers = allEntries.length > 1;
   menu.innerHTML = `
     <button type="button" class="stream-ctx-item" data-tact="mute">${entry.muted ? Icons.volume(14) : Icons.volumeOff(14)}<span>${escapeHtml(t(entry.muted ? 'tab_unmute' : 'tab_mute'))}</span></button>
-    <button type="button" class="stream-ctx-item" data-tact="detach">${Icons.externalLink(14)}<span>${escapeHtml(t('tab_detach_popout'))}</span></button>
+    ${!entry.is_vod ? `<button type="button" class="stream-ctx-item" data-tact="detach">${Icons.externalLink(14)}<span>${escapeHtml(t('tab_detach_popout'))}</span></button>` : ''}
     <div class="stream-ctx-sep"></div>
     <button type="button" class="stream-ctx-item is-hide" data-tact="close">${Icons.x(14)}<span>${escapeHtml(t('tab_close'))}</span></button>
     ${hasOthers ? `<button type="button" class="stream-ctx-item is-hide" data-tact="close-others">${Icons.x(14)}<span>${escapeHtml(t('tab_close_others'))}</span></button>` : ''}
   `;
   menu.classList.remove('hidden');
-  syncMainOverlayObscuredForTabs();
   const rect = menu.getBoundingClientRect();
   const x = Math.max(8, Math.min(window.innerWidth - rect.width - 8, e.clientX));
   const y = Math.max(8, Math.min(window.innerHeight - rect.height - 8, e.clientY));
@@ -30171,23 +30737,24 @@ function showStreamTabContextMenu(e, entry) {
     hideStreamContextMenu();
     toggleStreamTabMute(entry.id);
   };
-  menu.querySelector('[data-tact="detach"]').onclick = async () => {
-    hideStreamContextMenu();
-    const sObj = {
-      channel_login: entry.channel_login,
-      channel_name: entry.channel_name,
-      channel_id: entry.channel_id || '',
-      title: entry.title || '',
-      game_name: entry.game_name || '',
-      avatar_url: entry.avatar_url || '',
-      viewer_count: entry.viewer_count || 0,
-      is_live: true,
-    };
-    if (!entry.isMain) {
+  const detachBtn = menu.querySelector('[data-tact="detach"]');
+  if (detachBtn) {
+    detachBtn.onclick = async () => {
+      hideStreamContextMenu();
+      const sObj = {
+        channel_login: entry.channel_login,
+        channel_name: entry.channel_name,
+        channel_id: entry.channel_id || '',
+        title: entry.title || '',
+        game_name: entry.game_name || '',
+        avatar_url: entry.avatar_url || '',
+        viewer_count: entry.viewer_count || 0,
+        is_live: true,
+      };
       await closeStreamTab(entry.id);
-    }
-    openStreamInNewWindow(sObj, { withChat: true });
-  };
+      openStreamInNewWindow(sObj, { withChat: true });
+    };
+  }
   menu.querySelector('[data-tact="close"]').onclick = () => {
     hideStreamContextMenu();
     closeStreamTab(entry.id);
@@ -30196,14 +30763,11 @@ function showStreamTabContextMenu(e, entry) {
   if (closeOthersBtn) {
     closeOthersBtn.onclick = async () => {
       hideStreamContextMenu();
-      for (const other of allEntries) {
-        if (other.id !== entry.id) {
-          await closeStreamTab(other.id);
-        }
+      const others = [...(state.streamTabs || [])].filter((o) => o.id !== entry.id);
+      for (const other of others) {
+        await closeStreamTab(other.id);
       }
-      if (!entry.isMain) {
-        await activateStreamTab(entry.id);
-      }
+      activateStreamTab(entry.id);
     };
   }
 }
@@ -30214,7 +30778,7 @@ function renderTopbarStreamTabs() {
   const topbar = document.querySelector('.topbar');
   if (!bar || !topbar) return;
 
-  const entries = getAllTopbarTabEntries();
+  const entries = state.streamTabs || [];
   if (entries.length === 0) {
     bar.classList.add('hidden');
     bar.innerHTML = '';
@@ -30230,10 +30794,11 @@ function renderTopbarStreamTabs() {
   state._justOpenedTabId = '';
 
   for (const entry of entries) {
+    const isActive = Boolean(state.activeStreamTabId && entry.id === state.activeStreamTabId && state.view === 'watch');
     const pill = document.createElement('div');
-    pill.className = `stream-tab-pill${entry.active ? ' active' : ''}${pulseId && pulseId === entry.id ? ' just-opened' : ''}`;
+    pill.className = `stream-tab-pill${isActive ? ' active' : ''}${pulseId && pulseId === entry.id ? ' just-opened' : ''}`;
     pill.setAttribute('role', 'tab');
-    pill.setAttribute('aria-selected', entry.active ? 'true' : 'false');
+    pill.setAttribute('aria-selected', isActive ? 'true' : 'false');
     pill.title = entry.game_name
       ? `${entry.channel_name} — ${entry.game_name}`
       : entry.channel_name;
@@ -30247,7 +30812,7 @@ function renderTopbarStreamTabs() {
     const audioTitle = entry.muted ? t('tab_unmute') : t('tab_mute');
 
     pill.innerHTML = `
-      <span class="stream-tab-avatar-wrap">${avHtml}${entry.is_live === false ? '' : '<span class="stream-tab-live-dot"></span>'}</span>
+      <span class="stream-tab-avatar-wrap">${avHtml}${entry.is_live === false || entry.is_vod ? '' : '<span class="stream-tab-live-dot"></span>'}</span>
       <span class="stream-tab-name">${escapeHtml(entry.channel_name || entry.channel_login)}</span>
       <span class="stream-tab-actions">
         <button type="button" class="stream-tab-btn ${entry.muted ? 'is-muted' : 'is-audio-live'}" data-tab-mute="1" title="${escapeHtml(audioTitle)}">${audioIcon}</button>
@@ -30265,11 +30830,7 @@ function renderTopbarStreamTabs() {
         closeStreamTab(entry.id);
         return;
       }
-      if (entry.isMain) {
-        activateMainStreamTab();
-      } else {
-        activateStreamTab(entry.id);
-      }
+      activateStreamTab(entry.id);
     });
     pill.addEventListener('auxclick', (e) => {
       if (e.button === 1) {
@@ -30285,164 +30846,267 @@ function renderTopbarStreamTabs() {
   }
 }
 
-async function activateMainStreamTab() {
-  if (IS_POPOUT_WINDOW) return;
-  await deactivateActiveStreamTab();
-  if (state.activeStream) {
-    state._navigatingFromTabSwitch = true;
-    try {
-      if (state.view !== 'watch' || state.inMiniPlayer) {
-        navigate('watch');
-      }
-    } finally {
-      state._navigatingFromTabSwitch = false;
-    }
-  }
-  renderTopbarStreamTabs();
-}
-
-async function activateStreamTab(tabId) {
+function activateStreamTab(tabId) {
   if (IS_POPOUT_WINDOW || !tabId) return;
-  hideStreamContextMenu();
-  $('searchAutocomplete')?.classList.add('hidden');
-  $('dropsPopover')?.classList.add('hidden');
-  $('whispersPopover')?.classList.add('hidden');
-  $('accountDropdown')?.classList.add('hidden');
-  state._tabOverlayObscured = false;
-  updateTabObscuredVeil();
-  syncStreamTabsBounds();
-  try {
-    const res = await invoke('activate_stream_tab', { id: tabId });
-    if (res) {
-      state.streamTabs = Array.isArray(res.tabs) ? res.tabs : state.streamTabs;
-      state.activeStreamTabId = String(res.activeId || '');
-      renderTopbarStreamTabs();
-    }
-  } catch (_) {}
-}
-
-async function deactivateActiveStreamTab() {
-  if (IS_POPOUT_WINDOW) return;
-  if (!state.activeStreamTabId && !state._tabOverlayObscured) return;
-  state.activeStreamTabId = '';
-  state._tabOverlayObscured = false;
-  updateTabObscuredVeil();
-  try {
-    const res = await invoke('activate_stream_tab', { id: '' });
-    if (res && Array.isArray(res.tabs)) {
-      state.streamTabs = res.tabs;
-    }
-  } catch (_) {}
-  renderTopbarStreamTabs();
-}
-
-async function openStreamInNewTab(stream, { background = false } = {}) {
-  if (IS_POPOUT_WINDOW || !stream || !stream.channel_login) return false;
-  const login = String(stream.channel_login).trim().toLowerCase();
-  if (!login) return false;
-
-  // If this channel is already playing in the main player, focus it instead of duplicating!
-  if (
-    hasMainStreamTabEntry() &&
-    (state.activeStream.channel_login || '').toLowerCase() === login
-  ) {
-    if (!background) await activateMainStreamTab();
-    return true;
+  const tab = (state.streamTabs || []).find((tb) => tb.id === tabId);
+  if (!tab) return;
+  if (state.msActive) {
+    exitMultiStream(false);
+    stopMainPlayer();
   }
+  if (state.popoutParkedChannel) hidePopoutStagePlaceholder();
+  state._navigatingFromTabSwitch = true;
+  try {
+    if (state.view !== 'watch') {
+      navigate('watch');
+    }
+  } finally {
+    state._navigatingFromTabSwitch = false;
+  }
+  showStreamTabStageFor(tabId);
+}
 
-  // If this channel is already open in a WebContentsView tab, activate it!
+function replaceStreamTab(tabId, stream, { fastHandoff = false } = {}) {
+  if (IS_POPOUT_WINDOW || !tabId || !stream || !stream.channel_login) return false;
+  const tab = (state.streamTabs || []).find((tb) => tb.id === tabId);
+  if (!tab) return false;
+  const prevLogin = tab.channel_login;
+  const login = String(stream.channel_login).trim().toLowerCase();
+  tab.channel_login = login;
+  tab.channel_name = stream.channel_name || login;
+  tab.channel_id = stream.channel_id || '';
+  tab.title = stream.title || '';
+  tab.game_name = stream.game_name || '';
+  tab.avatar_url = stream.avatar_url || state.avatarCache?.[login] || findKnownAvatar(login) || '';
+  tab.viewer_count = Number(stream.viewer_count) || 0;
+  tab.is_live = stream.is_live !== false;
+  tab.is_vod = false;
+  tab.session = {
+    id: tab.id,
+    kind: 'live',
+    channel_login: login,
+    channel_name: tab.channel_name,
+    channel_id: tab.channel_id,
+    title: tab.title,
+    game_name: tab.game_name,
+    avatar_url: tab.avatar_url,
+    viewer_count: tab.viewer_count,
+    started_at: stream.started_at || null,
+    is_live: tab.is_live,
+    fast_handoff: Boolean(fastHandoff),
+    stream,
+  };
+  const api = tab.iframe?.contentWindow?.__xtraTabApi;
+  if (api && typeof api.loadStream === 'function') {
+    api.loadStream(stream, { fastHandoff }).catch(() => {});
+  }
+  if (prevLogin && prevLogin !== login) {
+    stopProxyChannelIfUnused(prevLogin);
+  }
+  renderTopbarStreamTabs();
+  renderMainNav();
+  syncDiscordRichPresence(true);
+  return true;
+}
+
+function replaceStreamTabWithVod(tabId, vod) {
+  if (IS_POPOUT_WINDOW || !tabId || !vod) return false;
+  const tab = (state.streamTabs || []).find((tb) => tb.id === tabId);
+  if (!tab) return false;
+  const prevLogin = tab.channel_login;
+  const login = String(vod.channel_login || '').trim().toLowerCase();
+  tab.channel_login = login;
+  tab.channel_name = vod.channel_name || login || 'VOD';
+  tab.channel_id = vod.channel_id || '';
+  tab.title = vod.title || '';
+  tab.game_name = vod.game_name || '';
+  tab.avatar_url = vod.avatar_url || state.avatarCache?.[login] || findKnownAvatar(login) || '';
+  tab.is_live = false;
+  tab.is_vod = true;
+  tab.session = {
+    id: tab.id,
+    kind: 'vod',
+    channel_login: login,
+    channel_name: tab.channel_name,
+    vod,
+  };
+  const api = tab.iframe?.contentWindow?.__xtraTabApi;
+  if (api && typeof api.loadVod === 'function') {
+    api.loadVod(vod).catch(() => {});
+  }
+  if (prevLogin && prevLogin !== login) {
+    stopProxyChannelIfUnused(prevLogin);
+  }
+  renderTopbarStreamTabs();
+  renderMainNav();
+  syncDiscordRichPresence(true);
+  return true;
+}
+
+function createStreamTabIframeEntry(session, { background = false } = {}) {
+  const stage = $('streamTabsStage');
+  if (!stage) return '';
+  const tabId = `tab-${state._tabSeq++}`;
+  session.id = tabId;
+
+  const iframe = document.createElement('iframe');
+  iframe.className = 'stream-tab-iframe';
+  iframe.src = `index.html?tab=${encodeURIComponent(tabId)}`;
+  iframe.setAttribute('allow', 'autoplay; fullscreen; picture-in-picture');
+
+  const entry = {
+    id: tabId,
+    iframe,
+    channel_login: session.channel_login || '',
+    channel_name: session.channel_name || session.channel_login || 'Twitch',
+    channel_id: session.channel_id || '',
+    avatar_url: session.avatar_url || '',
+    game_name: session.game_name || '',
+    title: session.title || '',
+    viewer_count: Number(session.viewer_count) || 0,
+    is_live: session.kind === 'vod' ? false : session.is_live !== false,
+    is_vod: session.kind === 'vod',
+    muted: Boolean(session.initial_muted),
+    playing: false,
+    theatre: false,
+    session,
+  };
+
+  state.streamTabs.push(entry);
+  state._justOpenedTabId = tabId;
+  stage.appendChild(iframe);
+
+  if (!background) {
+    activateStreamTab(tabId);
+  } else {
+    renderTopbarStreamTabs();
+    renderMainNav();
+  }
+  return tabId;
+}
+
+function openStreamInNewTab(stream, { background = false, fastHandoff = false } = {}) {
+  if (IS_POPOUT_WINDOW || !stream || !stream.channel_login) return '';
+  const login = String(stream.channel_login).trim().toLowerCase();
+  if (!login) return '';
+
   const existing = (state.streamTabs || []).find((tb) => (tb.channel_login || '').toLowerCase() === login);
   if (existing) {
-    if (!background) await activateStreamTab(existing.id);
-    return true;
+    if (!background) activateStreamTab(existing.id);
+    return existing.id;
   }
 
-  syncStreamTabsBounds();
-  const theme = document.documentElement.dataset.theme === 'light' ? 'light' : 'dark';
-  try {
-    const res = await invoke('open_stream_tab', {
+  const av = stream.avatar_url || state.avatarCache?.[login] || findKnownAvatar(login) || '';
+  const tabId = createStreamTabIframeEntry(
+    {
+      kind: 'live',
       channel_login: login,
       channel_name: stream.channel_name || login,
       channel_id: stream.channel_id || '',
       title: stream.title || '',
       game_name: stream.game_name || '',
-      avatar_url: stream.avatar_url || state.avatarCache?.[login] || '',
-      viewer_count: stream.viewer_count || 0,
+      avatar_url: av,
+      viewer_count: Number(stream.viewer_count) || 0,
       started_at: stream.started_at || null,
-      theme,
-      background: Boolean(background),
-    });
-    if (res) {
-      state.streamTabs = Array.isArray(res.tabs) ? res.tabs : state.streamTabs;
-      state.activeStreamTabId = String(res.activeId || '');
-      state._justOpenedTabId = res.id || '';
-      renderTopbarStreamTabs();
-      if (background && !res.already_open) {
-        showToast(t('toast_tab_opened_bg', { name: stream.channel_name || login }));
-      }
-    }
-    return true;
-  } catch (err) {
-    showToast(t('toast_tab_err', { err }));
-    return false;
+      is_live: stream.is_live !== false,
+      fast_handoff: Boolean(fastHandoff),
+      initial_muted: false,
+      stream,
+    },
+    { background }
+  );
+  if (background && tabId) {
+    showToast(t('toast_tab_opened_bg', { name: stream.channel_name || login }));
   }
+  return tabId;
+}
+
+function openVodInNewTab(vod, { background = false } = {}) {
+  if (IS_POPOUT_WINDOW || !vod) return '';
+  const login = String(vod.channel_login || '').trim().toLowerCase();
+  const av = vod.avatar_url || state.avatarCache?.[login] || findKnownAvatar(login) || '';
+  return createStreamTabIframeEntry(
+    {
+      kind: 'vod',
+      channel_login: login,
+      channel_name: vod.channel_name || login || 'VOD',
+      channel_id: vod.channel_id || '',
+      title: vod.title || '',
+      game_name: vod.game_name || '',
+      avatar_url: av,
+      is_live: false,
+      initial_muted: false,
+      vod,
+    },
+    { background }
+  );
 }
 
 async function closeStreamTab(tabId) {
   if (IS_POPOUT_WINDOW || !tabId) return;
-  if (tabId === '__main__') {
-    const wasViewingMain = !state.activeStreamTabId && state.view === 'watch';
-    stopMainPlayer();
-    if (wasViewingMain && state.streamTabs.length > 0) {
-      await activateStreamTab(state.streamTabs[0].id);
-    } else if (wasViewingMain) {
-      navigate(state.lastNonWatchView || 'dashboard');
-    }
-    renderTopbarStreamTabs();
-    return;
+  const idx = (state.streamTabs || []).findIndex((tb) => tb.id === tabId);
+  if (idx < 0) return;
+  const tab = state.streamTabs[idx];
+  const wasActive = state.activeStreamTabId === tabId;
+
+  state.streamTabs.splice(idx, 1);
+  if (state.lastActiveStreamTabId === tabId) {
+    state.lastActiveStreamTabId = state.streamTabs[Math.min(idx, state.streamTabs.length - 1)]?.id || '';
   }
-  try {
-    const res = await invoke('close_stream_tab', { id: tabId });
-    if (res) {
-      state.streamTabs = Array.isArray(res.tabs) ? res.tabs : [];
-      state.activeStreamTabId = String(res.activeId || '');
-      if (!state.activeStreamTabId && hasMainStreamTabEntry() && state.view !== 'watch') {
-        state._navigatingFromTabSwitch = true;
-        try { navigate('watch'); } finally { state._navigatingFromTabSwitch = false; }
-      }
-      renderTopbarStreamTabs();
-      updateTabObscuredVeil();
+
+  try { tab.iframe?.contentWindow?.__xtraTabApi?.cleanup?.(); } catch (_) {}
+  try { tab.iframe?.remove(); } catch (_) {}
+  invoke('popout_disconnect_chat', { session_id: tabId }).catch(() => {});
+  if (tab.channel_login) stopProxyChannelIfUnused(tab.channel_login);
+
+  if (wasActive) {
+    state.activeStreamTabId = '';
+    if (document.documentElement.classList.contains('is-tab-fs')) {
+      document.documentElement.classList.remove('is-tab-fs');
+      invoke('set_window_fullscreen', { enabled: false, id: '' }).catch(() => {});
     }
-  } catch (_) {}
+    document.documentElement.classList.remove('is-tab-theatre');
+
+    if (state.streamTabs.length > 0) {
+      const nextIdx = Math.min(Math.max(0, idx - 1), state.streamTabs.length - 1);
+      showStreamTabStageFor(state.streamTabs[nextIdx].id);
+    } else {
+      hideStreamTabsStageForBackground();
+      if (state.view === 'watch' && !state.msActive) {
+        navigate(state.lastNonWatchView || 'dashboard');
+      }
+    }
+  } else {
+    renderTopbarStreamTabs();
+    renderMainNav();
+  }
+  syncPowerSaveBlocker();
+  syncDiscordRichPresence(true);
 }
 
 function toggleStreamTabMute(tabId) {
   if (IS_POPOUT_WINDOW || !tabId) return;
-  if (tabId === '__main__') {
-    state.userMuted = !state.userMuted;
-    if (!state.userMuted && safeVolume(state.config?.player?.volume_percent) === 0) {
-      state.config.player.volume_percent = 50;
-    }
-    applyAudioSettings();
-    return;
-  }
-  const entry = (state.streamTabs || []).find((tb) => tb.id === tabId);
-  if (!entry) return;
-  invoke('set_stream_tab_muted', { id: tabId, muted: !entry.muted }).catch(() => {});
+  const tab = (state.streamTabs || []).find((tb) => tb.id === tabId);
+  if (!tab) return;
+  const nextMuted = !tab.muted;
+  tab.muted = nextMuted;
+  tab.session.initial_muted = nextMuted;
+  try {
+    tab.iframe?.contentWindow?.__xtraTabApi?.setMuted?.(nextMuted);
+  } catch (_) {}
+  renderTopbarStreamTabs();
 }
 
 function cycleStreamTabs(dir = 1) {
-  const entries = getAllTopbarTabEntries();
+  const entries = state.streamTabs || [];
   if (entries.length < 2) return;
-  const curIdx = entries.findIndex((e) => e.active);
+  const curIdx = entries.findIndex((e) => e.id === state.activeStreamTabId);
   const nextIdx = curIdx < 0 ? 0 : (curIdx + (dir >= 0 ? 1 : -1) + entries.length) % entries.length;
   const next = entries[nextIdx];
-  if (!next) return;
-  if (next.isMain) activateMainStreamTab();
-  else activateStreamTab(next.id);
+  if (next) activateStreamTab(next.id);
 }
 
-async function handleTabActionFromChild(payload = {}) {
+function handleTabActionFromChild(payload = {}) {
   const act = String(payload.action || '');
   if (act === 'focus_search') {
     $('searchInput')?.focus();
@@ -30452,13 +31116,13 @@ async function handleTabActionFromChild(payload = {}) {
   } else if (act === 'close_tab' && payload.id) {
     closeStreamTab(String(payload.id));
   } else if (act === 'browse_category' && payload.name) {
-    await deactivateActiveStreamTab();
+    hideStreamTabsStageForBackground();
     openBrowseCategory(String(payload.name), String(payload.box_art_url || ''));
   } else if (act === 'search_tag' && payload.tag) {
-    await deactivateActiveStreamTab();
+    hideStreamTabsStageForBackground();
     searchByStreamTag(String(payload.tag));
   } else if (act === 'open_channel' && payload.login) {
-    await deactivateActiveStreamTab();
+    hideStreamTabsStageForBackground();
     openChannelProfile({
       login: String(payload.login),
       display_name: String(payload.display_name || payload.login),

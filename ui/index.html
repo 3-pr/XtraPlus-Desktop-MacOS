@@ -106,7 +106,7 @@
 
       <!-- Main Viewport -->
       <main id="mainContent" class="main-content">
-        <div id="tabObscuredVeil" class="tab-obscured-veil hidden" aria-hidden="true"></div>
+        <div id="streamTabsStage" class="stream-tabs-stage is-bg" aria-live="off"></div>
         <!-- CUSTOMIZABLE XTRAPLUS HOME DASHBOARD VIEW -->
         <section id="view-dashboard" class="view-section active">
           <div class="page-header">
@@ -625,9 +625,40 @@
                   <input id="covOpacityRange" class="cov-range" type="range" min="0" max="95" step="1" value="58" />
                   <span id="covOpacityVal" class="cov-val">58%</span>
                 </div>
+                <div class="cov-row cov-row-split">
+                  <div class="cov-font-group">
+                    <span class="cov-lbl" data-i18n="cov_font_size">Texte</span>
+                    <button type="button" id="btnCovFontDown" class="cov-mini-btn" title="-">A−</button>
+                    <span id="covFontVal" class="cov-font-val">Auto</span>
+                    <button type="button" id="btnCovFontUp" class="cov-mini-btn" title="+">A+</button>
+                  </div>
+                  <div id="covBgSwatches" class="cov-bg-swatches">
+                    <button type="button" class="cov-swatch" data-cov-bg="" title="Auto" style="background:linear-gradient(135deg,#0c0c12 50%,#f4f5f9 50%)"></button>
+                    <button type="button" class="cov-swatch" data-cov-bg="#000000" title="Noir" style="background:#000000"></button>
+                    <button type="button" class="cov-swatch" data-cov-bg="#0e0e14" title="Sombre" style="background:#0e0e14"></button>
+                    <button type="button" class="cov-swatch" data-cov-bg="#1a122b" title="Violet" style="background:#1a122b"></button>
+                    <button type="button" class="cov-swatch" data-cov-bg="#ffffff" title="Clair" style="background:#ffffff"></button>
+                    <label class="cov-swatch cov-swatch-picker" title="Couleur personnalisée">
+                      <input type="color" id="covBgCustom" value="#0c0c12" />
+                      <span>+</span>
+                    </label>
+                  </div>
+                </div>
+                <div class="cov-row">
+                  <span class="cov-lbl" data-i18n="cov_anchor">Ancrage</span>
+                  <div id="covAnchorGroup" class="cov-anchor-group">
+                    <button type="button" class="cov-anchor-btn" data-cov-anchor="left" title="Ancrer à gauche">◧</button>
+                    <button type="button" class="cov-anchor-btn" data-cov-anchor="right" title="Ancrer à droite">◨</button>
+                    <button type="button" class="cov-anchor-btn" data-cov-anchor="tl" title="Haut-gauche">↖</button>
+                    <button type="button" class="cov-anchor-btn" data-cov-anchor="tr" title="Haut-droite">↗</button>
+                    <button type="button" class="cov-anchor-btn" data-cov-anchor="bl" title="Bas-gauche">↙</button>
+                    <button type="button" class="cov-anchor-btn" data-cov-anchor="br" title="Bas-droite">↘</button>
+                  </div>
+                </div>
                 <div class="cov-toggles">
                   <button type="button" id="btnCovToggleInput" class="cov-chip active"></button>
                   <button type="button" id="btnCovToggleAutoFs" class="cov-chip"></button>
+                  <button type="button" id="btnCovTogglePerCh" class="cov-chip"></button>
                   <button type="button" id="btnCovResetPos" class="cov-chip"></button>
                 </div>
               </div>

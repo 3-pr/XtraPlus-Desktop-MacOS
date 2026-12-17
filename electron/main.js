@@ -3,7 +3,6 @@
 const {
   app,
   BrowserWindow,
-  WebContentsView,
   ipcMain,
   protocol,
   session,
@@ -170,15 +169,11 @@ function attachInputContextMenu(win) {
 let pipSession = null;
 let pipResizeSession = null;
 let lastPipBounds = null;
+let pendingPipOpen = null;
 let autoPipBlurTimer = null;
 const popoutWindows = new Map();
 const popoutIconCache = new Map(); // avatarUrl -> { image, icoPath }
 let popoutSeq = 1;
-const streamTabs = new Map(); // tabId -> { view: WebContentsView, session, muted, theatre, fullscreen }
-let streamTabSeq = 1;
-let activeStreamTabId = '';
-let streamTabsBounds = { x: 240, y: 50, width: 1200, height: 850 };
-let streamTabsOverlayObscured = false;
 
 function buildCircularIconBuffers(rawBuf) {
   try {
@@ -472,9 +467,6 @@ function emitToWindow(win, event, payload) {
 function emitToAll(event, payload) {
   emitToWindow(mainWindow, event, payload);
   emitToWindow(pipWindow, event, payload);
-  for (const entry of streamTabs.values()) {
-    emitToWebContents(entry.view?.webContents, event, payload);
-  }
 }
 
 function connectBackendEvents() {
@@ -510,11 +502,12 @@ function connectBackendEvents() {
               const entry = popoutWindows.get(pid);
               if (entry && !entry.win.isDestroyed()) {
                 emitToWindow(entry.win, ev.event, ev.payload);
-              } else {
-                const tabEntry = streamTabs.get(pid);
-                if (tabEntry && tabEntry.view?.webContents && !tabEntry.view.webContents.isDestroyed()) {
-                  emitToWebContents(tabEntry.view.webContents, ev.event, ev.payload);
-                }
+              } else if (pid.startsWith('tab-')) {
+                emitToWindow(mainWindow, 'tab-chat-event', {
+                  sessionId: pid,
+                  event: ev.event,
+                  payload: ev.payload,
+                });
               }
             } else if (ev.target === 'main') emitToWindow(mainWindow, ev.event, ev.payload);
             else if (ev.target === 'pip') emitToWindow(pipWindow, ev.event, ev.payload);
@@ -750,6 +743,30 @@ function handleSyncDesktopPrefs(args = {}) {
   return { ok: true };
 }
 
+function revealPipWindow(win) {
+  if (!win || win.isDestroyed() || win._pipRevealed) return;
+  win._pipRevealed = true;
+  if (win._pipRevealTimer) {
+    clearTimeout(win._pipRevealTimer);
+    win._pipRevealTimer = null;
+  }
+  const b = win._pipTargetBounds;
+  if (b && Number.isFinite(b.width) && Number.isFinite(b.height)) {
+    try {
+      win.setBounds(b, false);
+      win.setContentSize(b.width, b.height);
+    } catch (_) {}
+  }
+  try {
+    if (win._pipIsAuto) {
+      win.showInactive();
+    } else {
+      win.show();
+    }
+    win.setAlwaysOnTop(true, 'floating');
+  } catch (_) {}
+}
+
 function attachPipWindowHandlers(wc) {
   if (!wc || wc.isDestroyed()) return;
   wc.setWindowOpenHandler(({ url, frameName }) => {
@@ -776,6 +793,10 @@ function attachPipWindowHandlers(wc) {
         px = Math.max(rwa.x, Math.min(rwa.x + rwa.width - pipW, Math.round(lastPipBounds.x)));
         py = Math.max(rwa.y, Math.min(rwa.y + rwa.height - pipH, Math.round(lastPipBounds.y)));
       }
+      pendingPipOpen = {
+        isAutoPip,
+        bounds: { x: px, y: py, width: pipW, height: pipH },
+      };
       return {
         action: 'allow',
         overrideBrowserWindowOptions: {
@@ -786,7 +807,9 @@ function attachPipWindowHandlers(wc) {
           minHeight: 144,
           x: px,
           y: py,
-          show: !isAutoPip,
+          useContentSize: true,
+          paintWhenInitiallyHidden: true,
+          show: false,
           frame: false,
           alwaysOnTop: true,
           resizable: false,
@@ -816,22 +839,25 @@ function attachPipWindowHandlers(wc) {
   wc.on('did-create-window', (childWin, details) => {
     if (details.frameName === 'xtra-pip' || details.frameName === 'xtra-pip-auto') {
       pipWindow = childWin;
-      childWin._aspectRatio = 16 / 9;
-      childWin.setAlwaysOnTop(true, 'floating');
-      if (details.frameName === 'xtra-pip-auto') {
-        const showWithoutFocus = () => {
-          if (!childWin.isDestroyed() && !childWin.isVisible()) {
-            try {
-              childWin.showInactive();
-              childWin.setAlwaysOnTop(true, 'floating');
-            } catch (_) {}
-          }
-        };
-        childWin.once('ready-to-show', showWithoutFocus);
-        setTimeout(showWithoutFocus, 80);
-      }
+      const openInfo = pendingPipOpen;
+      pendingPipOpen = null;
+      const isAuto = details.frameName === 'xtra-pip-auto' || Boolean(openInfo?.isAutoPip);
+      const targetBounds = openInfo?.bounds || childWin.getBounds();
+      childWin._aspectRatio = targetBounds.height > 0 ? targetBounds.width / targetBounds.height : 16 / 9;
+      childWin._pipIsAuto = isAuto;
+      childWin._pipRevealed = false;
+      childWin._pipTargetBounds = { ...targetBounds };
+      try {
+        childWin.setBounds(targetBounds, false);
+        childWin.setContentSize(targetBounds.width, targetBounds.height);
+        childWin.setAlwaysOnTop(true, 'floating');
+      } catch (_) {}
+      // Safety fallback in case video is paused and requestVideoFrameCallback doesn't fire
+      childWin._pipRevealTimer = setTimeout(() => {
+        revealPipWindow(childWin);
+      }, 550);
       const rememberPipBounds = () => {
-        if (!childWin.isDestroyed()) {
+        if (!childWin.isDestroyed() && childWin._pipRevealed) {
           try {
             const b = childWin.getBounds();
             if (b && b.width >= 256 && b.height >= 144) lastPipBounds = b;
@@ -842,345 +868,15 @@ function attachPipWindowHandlers(wc) {
       childWin.on('resized', rememberPipBounds);
       childWin.on('close', rememberPipBounds);
       childWin.on('closed', () => {
+        if (childWin._pipRevealTimer) {
+          clearTimeout(childWin._pipRevealTimer);
+          childWin._pipRevealTimer = null;
+        }
         pipResizeSession = null;
         if (pipWindow === childWin) pipWindow = null;
       });
     }
   });
-}
-
-// ---------------------------------------------------------------------------
-// Browser-Style Live Stream Tabs (WebContentsView inside mainWindow)
-// ---------------------------------------------------------------------------
-function serializeStreamTabs() {
-  return Array.from(streamTabs.values()).map((entry) => ({
-    id: entry.session.id,
-    channel_login: entry.session.channel_login,
-    channel_name: entry.session.channel_name,
-    channel_id: entry.session.channel_id || '',
-    avatar_url: entry.session.avatar_url || '',
-    game_name: entry.session.game_name || '',
-    title: entry.session.title || '',
-    viewer_count: Number(entry.session.viewer_count) || 0,
-    muted: Boolean(entry.muted),
-    theatre: Boolean(entry.theatre),
-    active: entry.session.id === activeStreamTabId,
-  }));
-}
-
-function notifyStreamTabsChanged() {
-  emitToWindow(mainWindow, 'stream-tabs-changed', {
-    tabs: serializeStreamTabs(),
-    activeId: activeStreamTabId,
-  });
-}
-
-function layoutActiveStreamTab() {
-  if (!mainWindow || mainWindow.isDestroyed()) return;
-  let cw = 0;
-  let ch = 0;
-  try {
-    const sz = mainWindow.getContentSize();
-    cw = Math.max(0, Number(sz?.[0]) || 0);
-    ch = Math.max(0, Number(sz?.[1]) || 0);
-  } catch (_) {}
-  const isWinFs = mainWindow.isFullScreen();
-
-  for (const [tid, entry] of streamTabs.entries()) {
-    const view = entry.view;
-    if (!view || !view.webContents || view.webContents.isDestroyed()) continue;
-    const shouldShow = tid === activeStreamTabId && !streamTabsOverlayObscured;
-    if (shouldShow) {
-      const fullWindow = Boolean(entry.fullscreen || entry.theatre || isWinFs);
-      const b = fullWindow
-        ? { x: 0, y: 0, width: cw, height: ch }
-        : {
-            x: Math.max(0, Math.round(Number(streamTabsBounds.x) || 0)),
-            y: Math.max(0, Math.round(Number(streamTabsBounds.y) || 0)),
-            width: Math.max(0, Math.round(Number(streamTabsBounds.width) || 0)),
-            height: Math.max(0, Math.round(Number(streamTabsBounds.height) || 0)),
-          };
-      try {
-        view.setBounds(b);
-        view.setVisible(true);
-      } catch (_) {}
-    } else {
-      try {
-        view.setVisible(false);
-      } catch (_) {}
-    }
-  }
-}
-
-function destroyAllStreamTabs() {
-  for (const [tid, entry] of Array.from(streamTabs.entries())) {
-    streamTabs.delete(tid);
-    callRustRpc('popout_disconnect_chat', { session_id: tid }).catch(() => {});
-    try {
-      if (mainWindow && !mainWindow.isDestroyed() && entry.view) {
-        mainWindow.contentView.removeChildView(entry.view);
-      }
-    } catch (_) {}
-    try {
-      if (entry.view?.webContents && !entry.view.webContents.isDestroyed()) {
-        entry.view.webContents.close({ waitForBeforeUnload: false });
-      }
-    } catch (_) {}
-  }
-  activeStreamTabId = '';
-  streamTabsOverlayObscured = false;
-  notifyStreamTabsChanged();
-}
-
-function handleOpenStreamTab(args = {}) {
-  if (!mainWindow || mainWindow.isDestroyed()) {
-    throw new Error('Main window unavailable');
-  }
-  const login = String(args.channel_login || args.channelLogin || '').trim().toLowerCase();
-  if (!login) throw new Error('Missing channel_login for stream tab');
-  const background = Boolean(args.background);
-
-  for (const [existingId, entry] of streamTabs.entries()) {
-    if (entry.session.channel_login === login && entry.view?.webContents && !entry.view.webContents.isDestroyed()) {
-      if (!background) {
-        activeStreamTabId = existingId;
-        streamTabsOverlayObscured = false;
-        layoutActiveStreamTab();
-        try { entry.view.webContents.focus(); } catch (_) {}
-        notifyStreamTabsChanged();
-      }
-      return { id: existingId, already_open: true, tabs: serializeStreamTabs(), activeId: activeStreamTabId };
-    }
-  }
-
-  const tabId = `tab-${streamTabSeq++}`;
-  const channelName = String(args.channel_name || args.channelName || login);
-  const theme = String(args.theme || 'dark');
-  const session = {
-    id: tabId,
-    channel_login: login,
-    channel_name: channelName,
-    channel_id: String(args.channel_id || args.channelId || ''),
-    title: String(args.title || ''),
-    game_name: String(args.game_name || args.gameName || ''),
-    avatar_url: String(args.avatar_url || args.avatarUrl || ''),
-    viewer_count: Number(args.viewer_count || args.viewerCount || 0),
-    started_at: args.started_at || args.startedAt || null,
-    audio_only: Boolean(args.audio_only ?? args.audioOnly ?? false),
-    initial_muted: typeof args.muted === 'boolean' ? args.muted : false,
-  };
-
-  const view = new WebContentsView({
-    webPreferences: {
-      preload: path.join(__dirname, 'preload.js'),
-      contextIsolation: true,
-      nodeIntegration: false,
-      sandbox: false,
-      backgroundThrottling: false,
-      autoplayPolicy: 'no-user-gesture-required',
-    },
-  });
-  try {
-    view.setBackgroundColor(theme === 'light' ? '#f4f4f7' : '#0e0e10');
-  } catch (_) {}
-  attachInputContextMenuForWebContents(view.webContents, mainWindow);
-  attachPipWindowHandlers(view.webContents);
-
-  if (session.initial_muted) {
-    try { view.webContents.setAudioMuted(true); } catch (_) {}
-  }
-
-  const entry = {
-    view,
-    session,
-    muted: Boolean(session.initial_muted),
-    theatre: false,
-    fullscreen: false,
-  };
-  streamTabs.set(tabId, entry);
-
-  mainWindow.contentView.addChildView(view);
-  if (!background) {
-    activeStreamTabId = tabId;
-    streamTabsOverlayObscured = false;
-  }
-  layoutActiveStreamTab();
-  view.webContents.loadURL(`xtra://app/index.html?tab=${encodeURIComponent(tabId)}`);
-  if (!background) {
-    view.webContents.once('dom-ready', () => {
-      if (activeStreamTabId === tabId && !streamTabsOverlayObscured && !view.webContents.isDestroyed()) {
-        try { view.webContents.focus(); } catch (_) {}
-      }
-    });
-  }
-  notifyStreamTabsChanged();
-  return { id: tabId, already_open: false, tabs: serializeStreamTabs(), activeId: activeStreamTabId };
-}
-
-function handleActivateStreamTab(args = {}) {
-  const targetId = String(args?.id || '');
-  if (!targetId) {
-    activeStreamTabId = '';
-    layoutActiveStreamTab();
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      try { mainWindow.webContents.focus(); } catch (_) {}
-    }
-    notifyStreamTabsChanged();
-    return { activeId: '', tabs: serializeStreamTabs() };
-  }
-  const entry = streamTabs.get(targetId);
-  if (!entry || !entry.view?.webContents || entry.view.webContents.isDestroyed()) {
-    return { activeId: activeStreamTabId, tabs: serializeStreamTabs() };
-  }
-  activeStreamTabId = targetId;
-  streamTabsOverlayObscured = false;
-  layoutActiveStreamTab();
-  try { entry.view.webContents.focus(); } catch (_) {}
-  notifyStreamTabsChanged();
-  return { activeId: activeStreamTabId, tabs: serializeStreamTabs() };
-}
-
-function handleCloseStreamTab(args = {}) {
-  const targetId = String(args?.id || '');
-  const entry = streamTabs.get(targetId);
-  if (!entry) return { closed: false, activeId: activeStreamTabId, tabs: serializeStreamTabs() };
-
-  const ids = Array.from(streamTabs.keys());
-  const idx = ids.indexOf(targetId);
-  const login = entry.session.channel_login;
-
-  streamTabs.delete(targetId);
-  callRustRpc('popout_disconnect_chat', { session_id: targetId }).catch(() => {});
-
-  try {
-    if (mainWindow && !mainWindow.isDestroyed() && entry.view) {
-      mainWindow.contentView.removeChildView(entry.view);
-    }
-  } catch (_) {}
-  try {
-    if (entry.view?.webContents && !entry.view.webContents.isDestroyed()) {
-      entry.view.webContents.close({ waitForBeforeUnload: false });
-    }
-  } catch (_) {}
-
-  if (activeStreamTabId === targetId) {
-    const remaining = Array.from(streamTabs.keys());
-    if (remaining.length > 0) {
-      const nextIdx = Math.min(Math.max(0, idx - 1), remaining.length - 1);
-      activeStreamTabId = remaining[nextIdx];
-    } else {
-      activeStreamTabId = '';
-    }
-    if (mainWindow && !mainWindow.isDestroyed() && mainWindow.isFullScreen() && !activeStreamTabId) {
-      try { mainWindow.setFullScreen(false); } catch (_) {}
-    }
-  }
-
-  layoutActiveStreamTab();
-  if (activeStreamTabId) {
-    const cur = streamTabs.get(activeStreamTabId);
-    if (cur?.view?.webContents && !cur.view.webContents.isDestroyed()) {
-      try { cur.view.webContents.focus(); } catch (_) {}
-    }
-  } else if (mainWindow && !mainWindow.isDestroyed()) {
-    try { mainWindow.webContents.focus(); } catch (_) {}
-  }
-
-  notifyStreamTabsChanged();
-  emitToWindow(mainWindow, 'stream-tab-closed', { id: targetId, channel_login: login });
-  return { closed: true, activeId: activeStreamTabId, tabs: serializeStreamTabs() };
-}
-
-function handleSetStreamTabMuted(args = {}) {
-  const id = String(args?.id || '');
-  const entry = streamTabs.get(id);
-  if (!entry || !entry.view?.webContents || entry.view.webContents.isDestroyed()) return null;
-  const muted = typeof args?.muted === 'boolean' ? args.muted : !entry.muted;
-  entry.muted = muted;
-  try {
-    entry.view.webContents.setAudioMuted(muted);
-  } catch (_) {}
-  emitToWebContents(entry.view.webContents, 'tab-set-muted', { muted });
-  notifyStreamTabsChanged();
-  return { id, muted };
-}
-
-function handleTabSyncState(args = {}) {
-  const id = String(args?.id || '');
-  const entry = streamTabs.get(id);
-  if (!entry) return null;
-  let changed = false;
-  if (typeof args.muted === 'boolean' && entry.muted !== args.muted) {
-    entry.muted = args.muted;
-    try {
-      if (entry.view?.webContents && !entry.view.webContents.isDestroyed()) {
-        entry.view.webContents.setAudioMuted(entry.muted);
-      }
-    } catch (_) {}
-    changed = true;
-  }
-  for (const key of ['channel_name', 'avatar_url', 'game_name', 'title']) {
-    if (typeof args[key] === 'string' && args[key] && entry.session[key] !== args[key]) {
-      entry.session[key] = args[key];
-      changed = true;
-    }
-  }
-  if (Number.isFinite(Number(args.viewer_count)) && entry.session.viewer_count !== Number(args.viewer_count)) {
-    entry.session.viewer_count = Number(args.viewer_count);
-    changed = true;
-  }
-  if (changed) notifyStreamTabsChanged();
-  return { ok: true };
-}
-
-function handleSetStreamTabsBounds(args = {}) {
-  if (!args) return null;
-  const x = Math.max(0, Math.round(Number(args.x) || 0));
-  const y = Math.max(0, Math.round(Number(args.y) || 0));
-  const width = Math.max(0, Math.round(Number(args.width) || 0));
-  const height = Math.max(0, Math.round(Number(args.height) || 0));
-  if (
-    streamTabsBounds.x !== x ||
-    streamTabsBounds.y !== y ||
-    streamTabsBounds.width !== width ||
-    streamTabsBounds.height !== height
-  ) {
-    streamTabsBounds = { x, y, width, height };
-    layoutActiveStreamTab();
-  }
-  return null;
-}
-
-function handleSetStreamTabsOverlayObscured(args = {}) {
-  const next = Boolean(args?.obscured);
-  if (streamTabsOverlayObscured !== next) {
-    streamTabsOverlayObscured = next;
-    layoutActiveStreamTab();
-  }
-  return null;
-}
-
-function handleTabSetTheatre(args = {}) {
-  const id = String(args?.id || '');
-  const entry = streamTabs.get(id);
-  if (!entry) return false;
-  entry.theatre = Boolean(args?.enabled);
-  layoutActiveStreamTab();
-  notifyStreamTabsChanged();
-  return entry.theatre;
-}
-
-function handleTabBroadcastConfig(args = {}) {
-  for (const entry of streamTabs.values()) {
-    emitToWebContents(entry.view?.webContents, 'tab-config-sync', args || {});
-  }
-  return null;
-}
-
-function handleTabActionToMain(args = {}) {
-  if (!args || !args.action) return null;
-  emitToWindow(mainWindow, 'tab-action-from-child', args);
-  return null;
 }
 
 // ---------------------------------------------------------------------------
@@ -1220,29 +916,12 @@ function createMainWindow() {
     mainWindow.maximize();
   }
 
-  mainWindow.on('resize', () => {
-    scheduleSaveWindowState(mainWindow);
-    layoutActiveStreamTab();
-  });
+  mainWindow.on('resize', () => scheduleSaveWindowState(mainWindow));
   mainWindow.on('move', () => scheduleSaveWindowState(mainWindow));
-  mainWindow.on('maximize', () => {
-    scheduleSaveWindowState(mainWindow);
-    setTimeout(layoutActiveStreamTab, 40);
-  });
-  mainWindow.on('unmaximize', () => {
-    scheduleSaveWindowState(mainWindow);
-    setTimeout(layoutActiveStreamTab, 40);
-  });
+  mainWindow.on('maximize', () => scheduleSaveWindowState(mainWindow));
+  mainWindow.on('unmaximize', () => scheduleSaveWindowState(mainWindow));
   mainWindow.on('enter-full-screen', () => {
     emitToWindow(mainWindow, 'window-fullscreen-changed', { fullscreen: true });
-    if (activeStreamTabId) {
-      const activeEntry = streamTabs.get(activeStreamTabId);
-      if (activeEntry) {
-        activeEntry.fullscreen = true;
-        emitToWebContents(activeEntry.view?.webContents, 'window-fullscreen-changed', { fullscreen: true });
-      }
-    }
-    layoutActiveStreamTab();
   });
   mainWindow.on('leave-full-screen', () => {
     const restoreMax = Boolean(mainWindow._wasMaximizedBeforeFs);
@@ -1251,30 +930,9 @@ function createMainWindow() {
       try { mainWindow.maximize(); } catch (_) {}
     }
     emitToWindow(mainWindow, 'window-fullscreen-changed', { fullscreen: false });
-    for (const entry of streamTabs.values()) {
-      if (entry.fullscreen) {
-        entry.fullscreen = false;
-        emitToWebContents(entry.view?.webContents, 'window-fullscreen-changed', { fullscreen: false });
-      }
-    }
-    layoutActiveStreamTab();
   });
 
   const emitAutoPipEvent = (channel, payload) => {
-    if (channel === 'window-auto-pip-restore') {
-      emitToWindow(mainWindow, channel, payload);
-      for (const entry of streamTabs.values()) {
-        emitToWebContents(entry.view?.webContents, channel, payload);
-      }
-      return;
-    }
-    if (activeStreamTabId && !streamTabsOverlayObscured) {
-      const activeEntry = streamTabs.get(activeStreamTabId);
-      if (activeEntry?.view?.webContents && !activeEntry.view.webContents.isDestroyed()) {
-        emitToWebContents(activeEntry.view.webContents, channel, payload);
-        return;
-      }
-    }
     emitToWindow(mainWindow, channel, payload);
   };
 
@@ -1338,7 +996,6 @@ function createMainWindow() {
         }
       }
       popoutWindows.clear();
-      destroyAllStreamTabs();
       emitToWindow(mainWindow, 'app-entered-tray', null);
       ensureTray();
       mainWindow.hide();
@@ -1350,7 +1007,6 @@ function createMainWindow() {
   mainWindow.on('closed', () => {
     setPowerSaveBlock(false);
     destroyTray();
-    destroyAllStreamTabs();
     if (pipWindow && !pipWindow.isDestroyed()) {
       pipWindow.destroy();
     }
@@ -1847,17 +1503,6 @@ function handlePopoutSetAlwaysOnTop(args = {}) {
 
 function handleSetWindowFullscreen(ev, args = {}) {
   const id = String(args?.id || '');
-  const tabEntry = id ? streamTabs.get(id) : null;
-  if (tabEntry && mainWindow && !mainWindow.isDestroyed()) {
-    const want = Boolean(args?.enabled);
-    tabEntry.fullscreen = want;
-    if (want && !mainWindow.isFullScreen()) {
-      mainWindow._wasMaximizedBeforeFs = mainWindow.isMaximized();
-    }
-    mainWindow.setFullScreen(want);
-    layoutActiveStreamTab();
-    return mainWindow.isFullScreen();
-  }
   let targetWin = id ? popoutWindows.get(id)?.win : null;
   if (!targetWin && ev && ev.sender) {
     targetWin = BrowserWindow.fromWebContents(ev.sender);
@@ -2403,12 +2048,20 @@ ipcMain.handle('xtra:invoke', async (ev, cmd, args = {}) => {
         const ratio = Number.isFinite(raw) && raw >= 0.5 && raw <= 2.5 ? raw : 16 / 9;
         if (Math.abs((pipWindow._aspectRatio || 16 / 9) - ratio) > 0.02) {
           pipWindow._aspectRatio = ratio;
-          const cur = pipWindow.getBounds();
+          const cur = pipWindow._pipRevealed ? pipWindow.getBounds() : (pipWindow._pipTargetBounds || pipWindow.getBounds());
           const newH = Math.max(144, Math.round(cur.width / ratio));
           if (Math.abs(newH - cur.height) >= 4) {
-            pipWindow.setBounds({ x: cur.x, y: cur.y, width: cur.width, height: newH });
+            const nextB = { x: cur.x, y: cur.y, width: cur.width, height: newH };
+            pipWindow._pipTargetBounds = nextB;
+            pipWindow.setBounds(nextB, false);
+            try { pipWindow.setContentSize(nextB.width, nextB.height); } catch (_) {}
           }
         }
+      }
+      return null;
+    case 'pip_reveal_window':
+      if (pipWindow && !pipWindow.isDestroyed()) {
+        revealPipWindow(pipWindow);
       }
       return null;
     case 'pip_set_title':
@@ -2466,30 +2119,6 @@ ipcMain.handle('xtra:invoke', async (ev, cmd, args = {}) => {
       return handlePopoutAdjustWidth(args);
     case 'popout_return_to_main':
       return handlePopoutReturnToMain(args);
-    case 'open_stream_tab':
-      return handleOpenStreamTab(args);
-    case 'get_tab_session':
-      return streamTabs.get(String(args?.id || ''))?.session || null;
-    case 'list_stream_tabs':
-      return { tabs: serializeStreamTabs(), activeId: activeStreamTabId };
-    case 'activate_stream_tab':
-      return handleActivateStreamTab(args);
-    case 'close_stream_tab':
-      return handleCloseStreamTab(args);
-    case 'set_stream_tab_muted':
-      return handleSetStreamTabMuted(args);
-    case 'tab_sync_state':
-      return handleTabSyncState(args);
-    case 'set_stream_tabs_bounds':
-      return handleSetStreamTabsBounds(args);
-    case 'set_stream_tabs_overlay_obscured':
-      return handleSetStreamTabsOverlayObscured(args);
-    case 'tab_set_theatre':
-      return handleTabSetTheatre(args);
-    case 'tab_broadcast_config':
-      return handleTabBroadcastConfig(args);
-    case 'tab_action_to_main':
-      return handleTabActionToMain(args);
     case 'check_app_update':
       return handleCheckAppUpdate(args);
     case 'download_and_install_update':
@@ -2514,7 +2143,6 @@ ipcMain.handle('xtra:invoke', async (ev, cmd, args = {}) => {
         }
       }
       popoutWindows.clear();
-      destroyAllStreamTabs();
       stopBackend();
       app.relaunch();
       app.exit(0);
@@ -2674,19 +2302,21 @@ app.whenReady().then(async () => {
           const tel = await window.__TAURI__.core.invoke('sample_app_telemetry');
 
           // Live test of frameless Electron PiP window creation + drag & locked 16:9 resize bounds (while keeping #mainVideo intact!)
-          let pipTest = { opened: false, videoIntact: false, dragged: false, resized16x9: false, closed: false };
+          let pipTest = { opened: false, videoIntact: false, exactInitialSize: false, dragged: false, resized16x9: false, closed: false };
           const v = document.getElementById('mainVideo');
           const stage = document.getElementById('videoStage');
-          const pw = window.open('about:blank', 'xtra-pip');
+          const pw = window.open('about:blank', 'xtra-pip', 'width=480,height=270,popup=yes');
           if (pw && pw.document && v && stage) {
             pipTest.opened = true;
             pw.document.open();
             pw.document.write('<!doctype html><html><body style="margin:0;background:#000"><video id="pipVideo" muted autoplay playsinline></video></body></html>');
             pw.document.close();
             pipTest.videoIntact = v.parentElement === stage && v.ownerDocument === document;
+            await window.__TAURI__.core.invoke('pip_reveal_window');
             await new Promise((r) => setTimeout(r, 150));
             const b1 = await window.__TAURI__.core.invoke('pip_get_bounds');
             if (b1 && b1.width > 0) {
+              pipTest.exactInitialSize = b1.width === 480 && b1.height === 270;
               await window.__TAURI__.core.invoke('pip_set_bounds', { x: b1.x - 40, y: b1.y - 30, width: b1.width, height: b1.height });
               const b2 = await window.__TAURI__.core.invoke('pip_get_bounds');
               pipTest.dragged = Boolean(b2 && b2.x === b1.x - 40 && b2.y === b1.y - 30 && b2.width === b1.width && b2.height === b1.height);
@@ -2698,33 +2328,34 @@ app.whenReady().then(async () => {
             pipTest.closed = true;
           }
 
-          // Live test of Chat Overlay DOM/config, Auto PiP hooks, and WebContentsView Stream Tabs lifecycle
+          // Live test of Chat Overlay DOM/config, Auto PiP hooks, and same-origin iframe Stream Tabs lifecycle
           const topbarChildren = Array.from(document.querySelector('.topbar')?.children || []).map((el) => el.id || el.className);
-          const tabOpen = await window.__TAURI__.core.invoke('open_stream_tab', {
-            channel_login: 'xtraplus_smoke_a',
-            channel_name: 'SmokeA',
-            background: false,
-          });
-          const tabMute = tabOpen?.id
-            ? await window.__TAURI__.core.invoke('set_stream_tab_muted', { id: tabOpen.id, muted: true })
-            : null;
-          const tabDeact = await window.__TAURI__.core.invoke('activate_stream_tab', { id: '' });
-          const tabClose = tabOpen?.id
-            ? await window.__TAURI__.core.invoke('close_stream_tab', { id: tabOpen.id })
-            : null;
+          const tabBridge = window.__xtraTabBridge;
+          let tabOpened = false;
+          let tabMuted = false;
+          let tabReplaced = false;
+          let tabClosed = false;
+          if (tabBridge && typeof tabBridge._smokeTest === 'function') {
+            const tr = await tabBridge._smokeTest();
+            tabOpened = Boolean(tr?.opened);
+            tabMuted = Boolean(tr?.muted);
+            tabReplaced = Boolean(tr?.replaced);
+            tabClosed = Boolean(tr?.closed);
+          }
           const featuresTest = {
-            chatOverlayDom: Boolean(document.getElementById('btnChatOverlay') && document.getElementById('chatOverlayBar')),
-            chatOverlayConfig: typeof boot?.config?.chat?.overlay_opacity === 'number' && typeof boot?.config?.player?.hud_show_chat_overlay === 'boolean',
+            chatOverlayDom: Boolean(document.getElementById('btnChatOverlay') && document.getElementById('chatOverlayBar') && document.getElementById('covAnchorGroup')),
+            chatOverlayConfig: typeof boot?.config?.chat?.overlay_opacity === 'number' && typeof boot?.config?.chat?.overlay_anchor === 'string' && typeof boot?.config?.chat?.overlay_font_size === 'number',
             autoPipConfig: typeof boot?.config?.player?.auto_pip_mode === 'string',
             autoPipHooks: typeof window.triggerAutoPip === 'function' && typeof window.restoreFromAutoPip === 'function',
             tabsPlacementBetweenBrandAndSearch:
               topbarChildren.indexOf('topbar-left') >= 0 &&
               topbarChildren.indexOf('topbarStreamTabs') === topbarChildren.indexOf('topbar-left') + 1 &&
               topbarChildren.indexOf('search-wrap') === topbarChildren.indexOf('topbarStreamTabs') + 1,
-            tabOpened: Boolean(tabOpen?.id && tabOpen.tabs?.length === 1 && tabOpen.activeId === tabOpen.id),
-            tabMuted: Boolean(tabMute?.muted === true),
-            tabDeactivated: Boolean(tabDeact && tabDeact.activeId === ''),
-            tabClosed: Boolean(tabClose?.closed === true && tabClose.tabs?.length === 0),
+            noObscuredVeil: !document.getElementById('tabObscuredVeil'),
+            tabOpened,
+            tabMuted,
+            tabReplaced,
+            tabClosed,
           };
 
           return {

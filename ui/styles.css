@@ -12738,7 +12738,7 @@ html.is-popout-window .chat-panel.is-chat-overlay {
   max-width: calc(100% - 16px) !important;
   border-radius: 12px !important;
   border: 1px solid rgba(255, 255, 255, calc(var(--cov-border-alpha, 0.14))) !important;
-  background: rgba(12, 12, 18, var(--cov-alpha, 0.58)) !important;
+  background: rgba(var(--cov-rgb, 12, 12, 18), var(--cov-alpha, 0.58)) !important;
   backdrop-filter: blur(var(--cov-blur, 10px));
   box-shadow: 0 14px 36px rgba(0, 0, 0, var(--cov-shadow-alpha, 0.45));
   overflow: visible;
@@ -12746,10 +12746,61 @@ html.is-popout-window .chat-panel.is-chat-overlay {
   flex-direction: column;
   transition: box-shadow 0.16s ease, border-color 0.16s ease;
 }
-html[data-theme="light"] .chat-panel.is-chat-overlay,
-html[data-theme="light"].is-borderless-fs .chat-panel.is-chat-overlay {
+html[data-theme="light"] .chat-panel.is-chat-overlay:not(.has-custom-bg),
+html[data-theme="light"].is-borderless-fs .chat-panel.is-chat-overlay:not(.has-custom-bg) {
   background: rgba(248, 249, 252, var(--cov-alpha, 0.65)) !important;
   border-color: rgba(15, 23, 42, calc(var(--cov-border-alpha, 0.14))) !important;
+}
+.chat-panel.is-chat-overlay.is-anchored-left {
+  border-radius: 0 12px 12px 0 !important;
+  border-left: none !important;
+}
+.chat-panel.is-chat-overlay.is-anchored-right {
+  border-radius: 12px 0 0 12px !important;
+  border-right: none !important;
+}
+.chat-panel.is-chat-overlay.has-cov-font .chat-row {
+  font-size: var(--cov-font-size) !important;
+}
+.chat-panel.is-chat-overlay.cov-light-bg .chat-row {
+  color: #111827;
+  text-shadow: none;
+}
+/* Never let .video-stage.hud-idle hide the cursor while hovering over interactive Chat Overlay */
+.video-stage.hud-idle .chat-panel.is-chat-overlay:not(.is-click-through) {
+  cursor: default !important;
+}
+.video-stage.hud-idle .chat-panel.is-chat-overlay:not(.is-click-through) .chat-header {
+  cursor: grab !important;
+}
+.video-stage.hud-idle .chat-panel.is-chat-overlay.is-dragging .chat-header {
+  cursor: grabbing !important;
+}
+.video-stage.hud-idle .chat-panel.is-chat-overlay:not(.is-click-through) button,
+.video-stage.hud-idle .chat-panel.is-chat-overlay:not(.is-click-through) a,
+.video-stage.hud-idle .chat-panel.is-chat-overlay:not(.is-click-through) label,
+.video-stage.hud-idle .chat-panel.is-chat-overlay:not(.is-click-through) input[type="range"] {
+  cursor: pointer !important;
+}
+.video-stage.hud-idle .chat-panel.is-chat-overlay:not(.is-click-through) textarea,
+.video-stage.hud-idle .chat-panel.is-chat-overlay:not(.is-click-through) input[type="text"] {
+  cursor: text !important;
+}
+.video-stage.hud-idle .chat-panel.is-chat-overlay:not(.is-click-through) .cov-rh-n,
+.video-stage.hud-idle .chat-panel.is-chat-overlay:not(.is-click-through) .cov-rh-s {
+  cursor: ns-resize !important;
+}
+.video-stage.hud-idle .chat-panel.is-chat-overlay:not(.is-click-through) .cov-rh-e,
+.video-stage.hud-idle .chat-panel.is-chat-overlay:not(.is-click-through) .cov-rh-w {
+  cursor: ew-resize !important;
+}
+.video-stage.hud-idle .chat-panel.is-chat-overlay:not(.is-click-through) .cov-rh-ne,
+.video-stage.hud-idle .chat-panel.is-chat-overlay:not(.is-click-through) .cov-rh-sw {
+  cursor: nesw-resize !important;
+}
+.video-stage.hud-idle .chat-panel.is-chat-overlay:not(.is-click-through) .cov-rh-nw,
+.video-stage.hud-idle .chat-panel.is-chat-overlay:not(.is-click-through) .cov-rh-se {
+  cursor: nwse-resize !important;
 }
 .chat-panel.is-chat-overlay.is-dragging,
 .chat-panel.is-chat-overlay.is-resizing {
@@ -12861,6 +12912,121 @@ html[data-theme="light"] .chat-overlay-bar {
   display: flex;
   align-items: center;
   gap: 8px;
+}
+.cov-row-split {
+  justify-content: space-between;
+  gap: 6px;
+}
+.cov-font-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.cov-mini-btn {
+  height: 22px;
+  min-width: 24px;
+  padding: 0 5px;
+  border-radius: 5px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--text);
+  font-size: 10.5px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.cov-mini-btn:hover {
+  background: rgba(255, 255, 255, 0.16);
+}
+html[data-theme="light"] .cov-mini-btn {
+  background: rgba(15, 23, 42, 0.06);
+  border-color: rgba(15, 23, 42, 0.12);
+}
+.cov-font-val {
+  min-width: 32px;
+  text-align: center;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+.cov-bg-swatches {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.cov-swatch {
+  position: relative;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1.5px solid rgba(255, 255, 255, 0.25);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: transform 0.12s ease, border-color 0.12s ease, box-shadow 0.12s ease;
+}
+.cov-swatch:hover {
+  transform: scale(1.1);
+}
+.cov-swatch.active {
+  border-color: var(--accent-light);
+  box-shadow: 0 0 0 2px rgba(var(--accent-rgb), 0.45);
+}
+.cov-swatch-picker {
+  background: rgba(255, 255, 255, 0.12);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 700;
+  overflow: hidden;
+}
+.cov-swatch-picker input[type="color"] {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  width: 100%;
+  height: 100%;
+  cursor: pointer;
+}
+.cov-anchor-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 1;
+  justify-content: flex-end;
+}
+.cov-anchor-btn {
+  width: 24px;
+  height: 22px;
+  padding: 0;
+  border-radius: 5px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text-2);
+  font-size: 12px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+html[data-theme="light"] .cov-anchor-btn {
+  background: rgba(15, 23, 42, 0.06);
+  border-color: rgba(15, 23, 42, 0.12);
+}
+.cov-anchor-btn:hover {
+  background: rgba(255, 255, 255, 0.16);
+  color: var(--text);
+}
+.cov-anchor-btn.active {
+  background: rgba(var(--accent-rgb), 0.28);
+  border-color: rgba(var(--accent-rgb), 0.65);
+  color: var(--accent-light);
+}
+html[data-theme="light"] .cov-anchor-btn.active {
+  color: var(--accent);
 }
 .cov-lbl {
   color: var(--muted);
@@ -13136,58 +13302,50 @@ html[data-theme="light"] .stream-tab-btn.is-audio-live {
   color: #f87171;
 }
 
-/* Subtle veil shown over #mainContent while a topbar popover/modal temporarily obscures an active WebContentsView tab */
-.tab-obscured-veil {
+/* Same-origin iframe Stream Tabs stage inside #mainContent (never blocks topbar popovers, menus, or Windows resize edges!) */
+.stream-tabs-stage {
   position: absolute;
   inset: 0;
-  z-index: 35;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background: rgba(10, 10, 14, 0.86);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
+  z-index: 5;
+  background: var(--bg);
+}
+/* NEVER use display:none on background tabs so Chromium keeps HLS video, audio & chat 100% live! */
+.stream-tabs-stage.is-bg {
+  opacity: 0;
+  pointer-events: none;
+  z-index: -1;
+}
+.stream-tab-iframe {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  border: none;
+  background: var(--bg);
+  opacity: 0;
+  pointer-events: none;
+  z-index: 1;
+}
+.stream-tab-iframe.is-active {
+  opacity: 1;
   pointer-events: auto;
+  z-index: 2;
 }
-html[data-theme="light"] .tab-obscured-veil {
-  background: rgba(244, 244, 247, 0.88);
-}
-.tab-obscured-veil.hidden {
+/* Borderless fullscreen & Theatre mode triggered from inside an iframe Stream Tab */
+html.is-tab-fs .topbar,
+html.is-tab-fs #sidebar,
+html.is-tab-theatre .topbar,
+html.is-tab-theatre #sidebar {
   display: none !important;
 }
-.tab-obscured-card {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 8px;
-  padding: 20px 28px;
-  border-radius: 14px;
-  background: rgba(24, 24, 30, 0.9);
-  border: 1px solid var(--border-strong);
-  box-shadow: var(--shadow);
-  text-align: center;
-}
-html[data-theme="light"] .tab-obscured-card {
-  background: rgba(255, 255, 255, 0.95);
-}
-.tab-obscured-av {
-  width: 48px;
-  height: 48px;
-  border-radius: 50%;
-  object-fit: cover;
-  border: 2px solid rgba(var(--accent-rgb), 0.5);
-}
-.tab-obscured-name {
-  font-size: 15px;
-  font-weight: 700;
-  color: var(--text);
-}
-.tab-obscured-sub {
-  font-size: 12px;
-  color: var(--text-3);
+html.is-tab-fs .stream-tabs-stage,
+html.is-tab-theatre .stream-tabs-stage {
+  position: fixed !important;
+  inset: 0 !important;
+  z-index: 90 !important;
 }
 
-/* Full XtraPlus Stream Tab renderer (`index.html?tab=...`) inside WebContentsView */
+/* Full XtraPlus Stream Tab renderer (`index.html?tab=...`) inside same-origin iframe */
 html.is-tab-window .topbar,
 html.is-tab-window #sidebar,
 html.is-tab-window #miniPlayerDock,
@@ -13195,7 +13353,7 @@ html.is-tab-window #msInlineBar,
 html.is-tab-window #btnWatchMini,
 html.is-tab-window #btnStopStream,
 html.is-tab-window #popoutStageTopBar,
-html.is-tab-window #tabObscuredVeil {
+html.is-tab-window #streamTabsStage {
   display: none !important;
 }
 html.is-tab-window .app-shell,
