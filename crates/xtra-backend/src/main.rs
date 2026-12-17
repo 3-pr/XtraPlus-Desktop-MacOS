@@ -980,34 +980,6 @@ async fn dispatch_command(
             }
         }
 
-        "create_clip_url" | "create_and_open_clip" => {
-            let mut broadcaster_id = opt_str(&args, "broadcaster_id").unwrap_or_default();
-            let mut broadcast_id = opt_str(&args, "broadcast_id").unwrap_or_default();
-            let channel_login = opt_str(&args, "channel_login").unwrap_or_default();
-            let offset_seconds = opt_f64(&args, "offset_seconds").unwrap_or(0.0);
-            let twitch = state.twitch.read().clone();
-            if (broadcaster_id.trim().is_empty() || broadcast_id.trim().is_empty())
-                && !channel_login.trim().is_empty()
-            {
-                if let Ok(Some(live)) = twitch.fetch_channel_live_status(&channel_login).await {
-                    if broadcaster_id.trim().is_empty() {
-                        broadcaster_id = live.channel_id;
-                    }
-                    if broadcast_id.trim().is_empty() {
-                        broadcast_id = live.stream_id;
-                    }
-                }
-            }
-            if broadcaster_id.trim().is_empty() {
-                return Err("CLIP_STREAM_OFFLINE".into());
-            }
-            let edit_url = twitch
-                .create_clip(&broadcaster_id, &broadcast_id, offset_seconds)
-                .await
-                .map_err(|e| e.to_string())?;
-            to_val(edit_url)
-        }
-
         "resolve_clip_url" => {
             let slug = req_str(&args, "slug")?;
             let twitch = state.twitch.read().clone();

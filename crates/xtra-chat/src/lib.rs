@@ -66,6 +66,18 @@ pub struct UserStateInfo {
     pub is_mod: bool,
     pub is_vip: bool,
     pub is_broadcaster: bool,
+    #[serde(default)]
+    pub badges: Vec<String>,
+    #[serde(default)]
+    pub badge_pairs: Vec<(String, String)>,
+    #[serde(default)]
+    pub sub_months: Option<u32>,
+    #[serde(default)]
+    pub color_rgb: Option<[u8; 3]>,
+    #[serde(default)]
+    pub raw_color_rgb: Option<[u8; 3]>,
+    #[serde(default)]
+    pub display_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1730,13 +1742,54 @@ fn parse_irc_userstate(line: &str) -> Option<UserStateInfo> {
                         info.is_mod = true;
                     }
                 }
+                "display-name" => {
+                    let clean = v.trim();
+                    if !clean.is_empty() {
+                        info.display_name = Some(clean.to_string());
+                    }
+                }
+                "color" => {
+                    if let Some(raw) = parse_hex_color(v) {
+                        info.raw_color_rgb = Some(raw);
+                        info.color_rgb = Some(readable_username_color(raw));
+                    }
+                }
+                "badge-info" => {
+                    for bi in v.split(',').filter(|s| !s.is_empty()) {
+                        if let Some((bk, bv)) = bi.split_once('/') {
+                            if bk == "subscriber" || bk == "founder" {
+                                if let Ok(m) = bv.parse::<u32>() {
+                                    info.sub_months = Some(m);
+                                }
+                            }
+                        }
+                    }
+                }
                 "badges" => {
                     for b in v.split(',').filter(|s| !s.is_empty()) {
+                        if let Some((set_id, version)) = b.split_once('/') {
+                            info.badge_pairs.push((set_id.to_string(), version.to_string()));
+                        }
                         match b.split('/').next().unwrap_or("") {
-                            "broadcaster" => info.is_broadcaster = true,
-                            "moderator" => info.is_mod = true,
-                            "vip" => info.is_vip = true,
-                            "subscriber" | "founder" => info.is_subscriber = true,
+                            "broadcaster" => {
+                                info.is_broadcaster = true;
+                                info.badges.push("LIVE".into());
+                            }
+                            "moderator" => {
+                                info.is_mod = true;
+                                info.badges.push("MOD".into());
+                            }
+                            "vip" => {
+                                info.is_vip = true;
+                                info.badges.push("VIP".into());
+                            }
+                            "subscriber" | "founder" => {
+                                info.is_subscriber = true;
+                                info.badges.push("SUB".into());
+                            }
+                            "premium" => {
+                                info.badges.push("PRIME".into());
+                            }
                             _ => {}
                         }
                     }

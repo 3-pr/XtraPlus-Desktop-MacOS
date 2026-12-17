@@ -1353,4 +1353,5 @@ export default {
   cov_per_channel_short: "Pro Kanal",
   set_ch_overlay_per_ch: "Position pro Kanal merken",
   set_ch_overlay_per_ch_desc: "Speichert Position, Größe und Verankerung des Overlays getrennt für jeden Streamer.",
+  toast_chat_anon_readonly: "Anonymer Modus aktiv (Chat schreibgeschützt). Deaktiviere ihn in den Chat-Einstellungen, um Nachrichten zu senden.",
 };

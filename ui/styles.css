@@ -13329,7 +13329,9 @@ html[data-theme="light"] .stream-tab-btn.is-audio-live {
   z-index: 5;
   background: var(--bg);
 }
-/* NEVER use display:none on background tabs so Chromium keeps HLS video, audio & chat 100% live! */
+/* NEVER use display:none on background tabs so Chromium keeps HLS audio & chat WebSocket live.
+   Use visibility:hidden on truly hidden background tabs to stop GPU 3D video compositing & CSS animations
+   while keeping instant 1-frame restore when switching back! */
 .stream-tabs-stage.is-bg {
   opacity: 0;
   pointer-events: none;
@@ -13343,13 +13345,32 @@ html[data-theme="light"] .stream-tab-btn.is-audio-live {
   border: none;
   background: var(--bg);
   opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  z-index: 1;
+}
+.stream-tab-iframe.is-mirror-active {
+  opacity: 0;
+  visibility: visible;
   pointer-events: none;
   z-index: 1;
 }
 .stream-tab-iframe.is-active {
   opacity: 1;
+  visibility: visible;
   pointer-events: auto;
   z-index: 2;
+}
+html.is-tab-window.is-tab-bg-hidden #chatPanel,
+html.is-tab-window.is-tab-bg-hidden #channelLowerSection,
+html.is-tab-window.is-tab-bg-hidden #watchChannelBar {
+  content-visibility: hidden !important;
+}
+html.is-tab-window.is-tab-bg-hidden *,
+html.is-tab-window.is-tab-bg-hidden *::before,
+html.is-tab-window.is-tab-bg-hidden *::after {
+  animation-play-state: paused !important;
+  transition: none !important;
 }
 /* Borderless fullscreen & Theatre mode triggered from inside an iframe Stream Tab */
 html.is-tab-fs .topbar,

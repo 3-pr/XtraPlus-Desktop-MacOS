@@ -1431,4 +1431,5 @@ export default {
   cov_per_channel_short: "لكل قناة",
   set_ch_overlay_per_ch: "حفظ التخطيط لكل قناة",
   set_ch_overlay_per_ch_desc: "يحفظ موضعًا وحجمًا وتثبيتًا منفصلًا لطبقة الدردشة لكل مذيع.",
+  toast_chat_anon_readonly: "الوضع المجهول مفعّل (الدردشة للقراءة فقط). قم بتعطيله في إعدادات الدردشة لإرسال الرسائل.",
 };

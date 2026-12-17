@@ -280,6 +280,7 @@ const state = {
   tabMiniPlayerRetryTimer: null,
   tabMiniPlayerSourceVid: null,
   tabMiniHiddenForPip: false,
+  tabVisualHidden: false,
   _tabSeq: 1,
   _justOpenedTabId: '',
   lastNonZeroVolume: 80,
@@ -909,12 +910,32 @@ async function init() {
         onAutoPipTrigger: (reason) => window.triggerAutoPip?.(reason),
         onAutoPipRestore: (reason) => window.restoreFromAutoPip?.(reason),
         getDiscordContext: () => getDiscordLiveContext(false),
+        setVisualVisible: (visible) => {
+          const hidden = !visible;
+          if (state.tabVisualHidden === hidden) return;
+          state.tabVisualHidden = hidden;
+          document.documentElement.classList.toggle('is-tab-bg-hidden', hidden);
+          if (!hidden) {
+            flushHiddenChatRerenderIfNeeded();
+            tickChatSlowBar();
+            tickAdblockProgressBar();
+            syncAdblockStatus(true);
+            if (!state.isVod && !state.isChannelOffline && state.activeStream?.started_at) {
+              const up = $('watchUptime');
+              if (up) up.textContent = fmtUptime(state.activeStream.started_at);
+            }
+          }
+        },
         isPlaying: () => {
           const v = $('mainVideo');
           return Boolean(state.activeStream && !state.isChannelOffline && !state.audioOnlyMode && v && !v.paused && !v.ended);
         },
         cleanup: cleanupTab,
       };
+    }
+
+    if (IS_TAB_WINDOW && sess.start_in_background) {
+      window.__xtraTabApi?.setVisualVisible?.(false);
     }
 
     if (IS_TAB_WINDOW && sess.kind === 'vod' && sess.vod) {
@@ -939,6 +960,9 @@ async function init() {
         setAudioOnlyMode(true);
       }
       if (IS_TAB_WINDOW) {
+        if (sess.start_in_background) {
+          window.__xtraTabApi?.setVisualVisible?.(false);
+        }
         notifyTabMetaToParent();
       }
     }
@@ -1100,7 +1124,6 @@ function mountStaticIcons() {
   $('btnMute').innerHTML = Icons.volume(20);
   $('btnSeekBack').innerHTML = Icons.rewind30(20);
   $('btnSeekFwd').innerHTML = Icons.forward30(20);
-  if ($('btnHudClip')) $('btnHudClip').innerHTML = Icons.clip(18);
   if ($('btnHudSpeed')) $('btnHudSpeed').innerHTML = `${Icons.speed(14)}<span>1x</span>`;
   $('btnScreenshot').innerHTML = Icons.camera(20);
   if ($('btnChatOverlay')) $('btnChatOverlay').innerHTML = Icons.chatOverlay(20);
@@ -1215,7 +1238,6 @@ function applyHudButtonVisibility() {
   $('btnSeekBack')?.classList.toggle('hidden', p.hud_show_dvr_skip === false);
   $('btnSeekFwd')?.classList.toggle('hidden', p.hud_show_dvr_skip === false);
   $('btnHudQuality')?.classList.toggle('hidden', p.hud_show_quality === false);
-  $('btnHudClip')?.classList.toggle('hidden', p.hud_show_clip === false || state.isChannelOffline);
   $('btnScreenshot')?.classList.toggle('hidden', p.hud_show_screenshot === false || Boolean(state.audioOnlyMode));
   $('btnChatOverlay')?.classList.toggle('hidden', p.hud_show_chat_overlay === false || Boolean(state.msActive));
   $('btnPip')?.classList.toggle('hidden', p.hud_show_pip === false || Boolean(state.audioOnlyMode));
@@ -2871,6 +2893,7 @@ function dockActiveTabIntoMiniPlayer(tabId) {
   }
   attachTabMiniMirrorVideo(tab, 0);
   syncTabMiniPlayerUi();
+  syncStreamTabVisibilityStates();
   if (!alreadySame && state.miniAnchor !== 'free') {
     requestAnimationFrame(() => snapMiniPlayerToCorner(state.miniAnchor || 'br', false));
   }
@@ -2892,6 +2915,7 @@ function undockTabFromMiniPlayer() {
   dock?.classList.remove('audio-mode');
   $('miniPlayerSlot')?.classList.remove('is-paused');
   state.inMiniPlayer = false;
+  syncStreamTabVisibilityStates();
 }
 
 // ==================== DISCOVERY, BROWSE CATEGORIES, INFINITE SCROLL & FILTERS ====================
@@ -14017,7 +14041,7 @@ function startChatSlowCooldown(seconds) {
 }
 
 function tickChatSlowBar() {
-  if (state.inTray) return;
+  if (state.inTray || state.tabVisualHidden) return;
   if (!state.chatSlowUntilMs && !state.chatReplay?.active) return;
   const prog = $('chatSlowProgress');
   const btn = $('btnSendChat');
@@ -16399,6 +16423,7 @@ function applyChatVisualOptions() {
 function isChatOverlayEffective() {
   const cc = state.config?.chat;
   if (!cc) return false;
+  if (IS_TAB_WINDOW && state.tabVisualHidden) return false;
   if (state.msActive || state.inMiniPlayer) return false;
   if (!IS_POPOUT_WINDOW && state.view !== 'watch') return false;
   if (IS_POPOUT_ONLY) return Boolean(state.popoutChatOverlay);
@@ -16414,6 +16439,7 @@ function isChatOverlayEffective() {
 }
 
 function isChatPanelVisible() {
+  if (IS_TAB_WINDOW && state.tabVisualHidden) return false;
   if (isChatOverlayEffective()) return true;
   const pos = IS_POPOUT_WINDOW ? state.popoutChatPlacement : state.config?.chat?.placement;
   if (pos === 'Hidden') return false;
@@ -19954,7 +19980,6 @@ function buildSettingsSearchIndex() {
     { key: 'hud_qual', cat: 'player', sub: 'hud', title: t('set_hud_qual'), desc: t('set_hud_qual_desc'), crumb: crumb('player', 'set_sub_hud') },
     { key: 'hud_ab', cat: 'player', sub: 'hud', title: t('set_hud_ab'), desc: t('set_hud_ab_desc'), crumb: crumb('player', 'set_sub_hud') },
     { key: 'hud_dvr', cat: 'player', sub: 'hud', title: t('set_hud_dvr'), desc: t('set_hud_dvr_desc'), crumb: crumb('player', 'set_sub_hud') },
-    { key: 'hud_clip', cat: 'player', sub: 'hud', title: t('set_hud_clip'), desc: t('set_hud_clip_desc'), crumb: crumb('player', 'set_sub_hud') },
     { key: 'hud_shot', cat: 'player', sub: 'hud', title: t('set_hud_shot'), desc: t('set_pl_sec_hud'), crumb: crumb('player', 'set_sub_hud') },
     { key: 'hud_chat_overlay', cat: 'player', sub: 'hud', title: t('set_hud_chat_overlay'), desc: t('set_ch_overlay_desc'), crumb: crumb('player', 'set_sub_hud') },
     { key: 'hud_pip', cat: 'player', sub: 'hud', title: t('set_hud_pip'), desc: t('set_pl_sec_hud'), crumb: crumb('player', 'set_sub_hud') },
@@ -21249,7 +21274,6 @@ function renderSettingsPane() {
         { rowKey: 'hud_qual', toggle: 'hud_show_quality', icon: Icons.chart(15), tone: 'tone-accent', title: t('set_hud_qual'), desc: t('set_hud_qual_desc'), on: c.player.hud_show_quality !== false },
         { rowKey: 'hud_ab', toggle: 'show_adblock_badge', icon: Icons.shield(15), tone: 'tone-green', title: t('set_hud_ab'), desc: t('set_hud_ab_desc'), on: c.player.show_adblock_badge !== false },
         { rowKey: 'hud_dvr', toggle: 'hud_show_dvr_skip', icon: Icons.rewind30(15), tone: '', title: t('set_hud_dvr'), desc: t('set_hud_dvr_desc'), on: c.player.hud_show_dvr_skip !== false },
-        { rowKey: 'hud_clip', toggle: 'hud_show_clip', icon: Icons.clip(15), tone: '', title: t('set_hud_clip'), desc: t('set_hud_clip_desc'), on: c.player.hud_show_clip !== false },
         { rowKey: 'hud_shot', toggle: 'hud_show_screenshot', icon: Icons.camera(15), tone: '', title: t('set_hud_shot'), desc: '', on: c.player.hud_show_screenshot !== false },
         { rowKey: 'hud_chat_overlay', toggle: 'hud_show_chat_overlay', icon: Icons.chatOverlay(15), tone: 'tone-purple', title: t('set_hud_chat_overlay'), desc: '', on: c.player.hud_show_chat_overlay !== false },
         { rowKey: 'hud_pip', toggle: 'hud_show_pip', icon: Icons.pip(15), tone: '', title: t('set_hud_pip'), desc: '', on: c.player.hud_show_pip !== false },
@@ -24012,7 +24036,7 @@ function drawSmoothStatsChart(d) {
 
 // ==================== SMOOTH 100ms ADBLOCK PROGRESS BAR + 500ms SWAP SYNC ====================
 function tickAdblockProgressBar() {
-  if (state.inTray) return;
+  if (state.inTray || state.tabVisualHidden) return;
   const b = state.adBadgeState;
   if (!b) return;
   const pill = $('adblockOverlayPill');
@@ -24749,7 +24773,7 @@ async function onSecondTick() {
         .catch(() => {});
     }
     // Live HH:MM:SS uptime counter (ticks every second just like Twitch!)
-    if (!state.isVod && !state.isChannelOffline && state.activeStream.started_at) {
+    if (!state.tabVisualHidden && !state.isVod && !state.isChannelOffline && state.activeStream.started_at) {
       $('watchUptime').textContent = fmtUptime(state.activeStream.started_at);
     }
     // Live stream stall / endlist watchdog -> starts 30s grace period cleanly instead of freezing forever!
@@ -24866,10 +24890,6 @@ async function onSecondTick() {
     const chip = $('btnGoLive');
     const timeEl = $('hudTimeDisplay');
     const speedBtn = $('btnHudSpeed');
-    const clipBtn = $('btnHudClip');
-    if (clipBtn) {
-      clipBtn.classList.toggle('hidden', state.isChannelOffline || state.config?.player?.hud_show_clip === false);
-    }
 
     if (bounds) {
       const isLivePaused = !state.isVod && video.paused && state.livePausedAtMs > 0 && state.livePausedUptimeSecs != null;
@@ -25105,7 +25125,33 @@ function bindTauriEvents() {
       state.chatRoomState = payload.data || state.chatRoomState;
       renderChatRoomState();
     } else if (payload.kind === 'UserState') {
-      state.chatUserState = payload.data || state.chatUserState;
+      const nextUs = payload.data || state.chatUserState;
+      state.chatUserState = nextUs;
+      // If user just sent a message before USERSTATE arrived, patch its badges & color immediately!
+      if (state.lastLocalEcho && Date.now() - state.lastLocalEcho.sentAt < 2500 && nextUs) {
+        const echoMsg = (state.chatRecentMsgs || []).find((m) => m.id === state.lastLocalEcho.id);
+        if (echoMsg) {
+          let patched = false;
+          if (Array.isArray(nextUs.badge_pairs) && nextUs.badge_pairs.length && (!echoMsg.badge_pairs || !echoMsg.badge_pairs.length)) {
+            echoMsg.badge_pairs = nextUs.badge_pairs.map((p) => [...p]);
+            echoMsg.badges = Array.isArray(nextUs.badges) ? [...nextUs.badges] : [];
+            if (typeof nextUs.sub_months === 'number') echoMsg.sub_months = nextUs.sub_months;
+            patched = true;
+          }
+          if (Array.isArray(nextUs.color_rgb) && nextUs.color_rgb.length === 3) {
+            echoMsg.color_rgb = [...nextUs.color_rgb];
+            echoMsg.raw_color_rgb = Array.isArray(nextUs.raw_color_rgb) && nextUs.raw_color_rgb.length === 3
+              ? [...nextUs.raw_color_rgb]
+              : [...nextUs.color_rgb];
+            patched = true;
+          }
+          if (nextUs.display_name && echoMsg.sender_display !== nextUs.display_name) {
+            echoMsg.sender_display = nextUs.display_name;
+            patched = true;
+          }
+          if (patched) rerenderChatMessagesInPlace();
+        }
+      }
       renderChatRoomState();
     } else if (payload.kind === 'Message') {
       enqueueIncomingChatMessage(payload.data);
@@ -25262,6 +25308,8 @@ function bindTauriEvents() {
           state.streamTabs.find((tb) => tb.playing) ||
           state.streamTabs[0];
         if (targetTab) {
+          // Ensure source video is composited (visibility: visible) before captureStream() starts for Auto-PiP!
+          targetTab.iframe?.classList.add('is-mirror-active');
           targetTab.iframe?.contentWindow?.__xtraTabApi?.onAutoPipTrigger?.(reason);
           return;
         }
@@ -25370,6 +25418,12 @@ function bindTauriEvents() {
   });
 
   if (!IS_TAB_WINDOW) {
+    listen('ui-zoom-changed', (ev) => {
+      const pct = Math.round(Number(ev.payload?.percent) || 100);
+      showToast(`Zoom ${pct}%`);
+    });
+
+
     listen('window-fullscreen-changed', (ev) => {
       const isWinFs = Boolean(ev.payload?.fullscreen);
       if (!isWinFs) {
@@ -27096,37 +27150,6 @@ function bindEvents() {
     restoreLastMultiStream();
   });
 
-  // Twitch-style Clip creator button (creates clip via Helix/GQL and opens official editor in default browser!)
-  $('btnHudClip')?.addEventListener('click', async (e) => {
-    e.stopPropagation();
-    if (!state.activeStream) return;
-    if (!getActiveAccount()) {
-      showToast(t('toast_clip_login_req'));
-      return;
-    }
-    const btn = $('btnHudClip');
-    btn.disabled = true;
-    showToast(t('toast_clip_creating'));
-    try {
-      const offsetSecs = state.isVod || state.isInLiveDvrPlayback || state.liveVodActive
-        ? Math.max(0, video.currentTime)
-        : Math.max(0, getCurrentLiveUptimeSecs() - 20);
-      await invoke('create_and_open_clip', {
-        broadcasterId: state.activeStream.channel_id || '',
-        broadcastId: state.activeStream.stream_id || '',
-        channelLogin: state.activeStream.channel_login || '',
-        offsetSeconds: offsetSecs,
-      });
-      showToast(t('toast_clip_opened'));
-    } catch (err) {
-      const msg = String(err || '');
-      if (msg.includes('CLIP_LOGIN_REQUIRED')) showToast(t('toast_clip_login_req'));
-      else if (msg.includes('CLIP_STREAM_OFFLINE')) showToast(t('toast_clip_offline'));
-      else showToast(t('toast_clip_err', { err: msg }));
-    } finally {
-      btn.disabled = false;
-    }
-  });
 
   // Real quality badge toggles Video Stats overlay directly (click again to close!)
   $('btnHudQuality').onclick = (e) => {
@@ -28835,6 +28858,10 @@ function bindEvents() {
       showToast(t('toast_chat_login_req'));
       return;
     }
+    if (state.config?.chat?.anonymous_mode) {
+      showToast(t('toast_chat_anon_readonly'));
+      return;
+    }
     if (state.chatSlowUntilMs && Date.now() < state.chatSlowUntilMs) {
       return;
     }
@@ -28860,18 +28887,25 @@ function bindEvents() {
       if (state.chatRoomState?.slow > 0 && !us.is_mod && !isSelfBroadcaster) {
         startChatSlowCooldown(state.chatRoomState.slow);
       }
-      // Twitch IRC does NOT echo back your own PRIVMSG — show local echo & track ID to auto-remove if rejected!
+      // Twitch IRC does NOT echo back your own PRIVMSG — show local echo with real USERSTATE badges & color!
       const localId = `local-${Date.now()}`;
       state.lastLocalEcho = { id: localId, sentAt: Date.now() };
+      const selfColor = Array.isArray(us.color_rgb) && us.color_rgb.length === 3 ? [...us.color_rgb] : [191, 148, 255];
+      const selfRawColor = Array.isArray(us.raw_color_rgb) && us.raw_color_rgb.length === 3 ? [...us.raw_color_rgb] : selfColor;
+      const selfBadges = Array.isArray(us.badges) ? [...us.badges] : [];
+      const selfBadgePairs = Array.isArray(us.badge_pairs) ? us.badge_pairs.map((p) => [...p]) : [];
+      const selfSubMonths = typeof us.sub_months === 'number' ? us.sub_months : null;
       state.chatQueue.push({
         id: localId,
         _isLocalEcho: true,
         timestamp_ms: Date.now(),
         sender_login: acc.login,
-        sender_display: acc.display_name || acc.login,
-        color_rgb: [191, 148, 255],
-        badges: [],
-        badge_pairs: [],
+        sender_display: us.display_name || acc.display_name || acc.login,
+        color_rgb: selfColor,
+        raw_color_rgb: selfRawColor,
+        badges: selfBadges,
+        badge_pairs: selfBadgePairs,
+        sub_months: selfSubMonths,
         text: txt,
         twitch_emotes: [],
         is_notice: false,
@@ -31064,6 +31098,19 @@ function broadcastConfigToStreamTabs(cfg) {
   }
 }
 
+function syncStreamTabVisibilityStates() {
+  if (IS_POPOUT_WINDOW) return;
+  for (const tb of state.streamTabs || []) {
+    const isAct = Boolean(state.view === 'watch' && state.activeStreamTabId === tb.id && !state.msActive);
+    const isMirror = !isAct && Boolean(state.tabMiniPlayerTabId === tb.id || tb.ext_pip_active);
+    tb.iframe?.classList.toggle('is-active', isAct);
+    tb.iframe?.classList.toggle('is-mirror-active', isMirror);
+    try {
+      tb.iframe?.contentWindow?.__xtraTabApi?.setVisualVisible?.(isAct);
+    } catch (_) {}
+  }
+}
+
 function showStreamTabStageFor(tabId) {
   if (IS_POPOUT_WINDOW) return;
   const stage = $('streamTabsStage');
@@ -31077,10 +31124,7 @@ function showStreamTabStageFor(tabId) {
   state.lastActiveStreamTabId = tab.id;
 
   stage.classList.remove('is-bg');
-  for (const tb of state.streamTabs) {
-    const isAct = tb.id === tab.id;
-    tb.iframe?.classList.toggle('is-active', isAct);
-  }
+  syncStreamTabVisibilityStates();
   document.documentElement.classList.toggle('is-tab-theatre', Boolean(tab.theatre));
   try {
     tab.iframe?.contentWindow?.focus?.();
@@ -31103,9 +31147,7 @@ function hideStreamTabsStageForBackground() {
     invoke('set_window_fullscreen', { enabled: false, id: '' }).catch(() => {});
   }
   document.documentElement.classList.remove('is-tab-theatre');
-  for (const tb of state.streamTabs || []) {
-    tb.iframe?.classList.remove('is-active');
-  }
+  syncStreamTabVisibilityStates();
   renderTopbarStreamTabs();
 }
 
@@ -31183,6 +31225,10 @@ function initStreamTabsController() {
         tb.playing = patch.playing;
         syncPowerSaveBlocker();
       }
+      if (typeof patch.ext_pip_active === 'boolean' && tb.ext_pip_active !== patch.ext_pip_active) {
+        tb.ext_pip_active = patch.ext_pip_active;
+        syncStreamTabVisibilityStates();
+      }
       if (patch.firstFrame && state.pendingReturnPopoutId) {
         completeReturnFromPopoutHandoff();
       }
@@ -31253,6 +31299,8 @@ function initStreamTabsController() {
         opened: false,
         muted: false,
         replaced: false,
+        bgTabGpuHidden: false,
+        bgTabInstantRestore: false,
         focusPersistsOffWatch: false,
         miniDockedOffWatch: false,
         miniUndockedOnWatch: false,
@@ -31278,6 +31326,32 @@ function initStreamTabsController() {
         res.muted = Boolean(tb.muted === true);
         replaceStreamTab(id, { channel_login: 'xtraplus_smoke_b', channel_name: 'SmokeB', is_live: false });
         res.replaced = Boolean(tb.channel_login === 'xtraplus_smoke_b' && state.streamTabs.length === 1);
+
+        // Open a 2nd background tab and verify its iframe is visibility:hidden + is-tab-bg-hidden (0 GPU 3D compositing)
+        const id2 = openStreamInNewTab(
+          {
+            channel_login: 'xtraplus_smoke_c',
+            channel_name: 'SmokeC',
+            is_live: false,
+          },
+          { background: true }
+        );
+        const tb2 = state.streamTabs.find((x) => x.id === id2);
+        const dl2 = Date.now() + 4000;
+        while (Date.now() < dl2 && !tb2?.iframe?.contentWindow?.__xtraTabApi) {
+          await new Promise((r) => setTimeout(r, 60));
+        }
+        if (tb2?.iframe) {
+          syncStreamTabVisibilityStates();
+          const visHidden = getComputedStyle(tb2.iframe).visibility === 'hidden';
+          const bgCls = Boolean(tb2.iframe.contentDocument?.documentElement?.classList?.contains('is-tab-bg-hidden'));
+          res.bgTabGpuHidden = Boolean(visHidden && bgCls);
+          activateStreamTab(id2);
+          const visNow = getComputedStyle(tb2.iframe).visibility === 'visible';
+          const bgClsGone = !tb2.iframe.contentDocument?.documentElement?.classList?.contains('is-tab-bg-hidden');
+          res.bgTabInstantRestore = Boolean(visNow && bgClsGone);
+          await closeStreamTab(id2);
+        }
 
         navigate('dashboard');
         const activePill = document.querySelector(`.stream-tab-pill[data-tab-id="${id}"]`);
@@ -31747,6 +31821,7 @@ function createStreamTabIframeEntry(session, { background = false } = {}) {
     is_vod: session.kind === 'vod',
     muted: Boolean(session.initial_muted),
     playing: false,
+    ext_pip_active: false,
     theatre: false,
     session,
   };
@@ -31758,6 +31833,7 @@ function createStreamTabIframeEntry(session, { background = false } = {}) {
   if (!background) {
     activateStreamTab(tabId);
   } else {
+    syncStreamTabVisibilityStates();
     renderTopbarStreamTabs();
     renderMainNav();
   }
@@ -31790,6 +31866,7 @@ function openStreamInNewTab(stream, { background = false, fastHandoff = false } 
       is_live: stream.is_live !== false,
       fast_handoff: Boolean(fastHandoff),
       initial_muted: false,
+      start_in_background: Boolean(background),
       stream,
     },
     { background }

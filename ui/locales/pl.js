@@ -1432,4 +1432,5 @@ export default {
   cov_per_channel_short: "Na kanał",
   set_ch_overlay_per_ch: "Zapamiętaj układ dla każdego kanału",
   set_ch_overlay_per_ch_desc: "Zapisuje osobną pozycję, rozmiar i kotwiczenie nakładki czatu dla każdego streamera.",
+  toast_chat_anon_readonly: "Tryb anonimowy aktywny (czat tylko do odczytu). Wyłącz go w ustawieniach czatu, aby wysyłać wiadomości.",
 };

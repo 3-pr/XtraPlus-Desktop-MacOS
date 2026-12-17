@@ -1422,4 +1422,5 @@ export default {
   cov_per_channel_short: "依頻道記憶",
   set_ch_overlay_per_ch: "依頻道記住位置與大小",
   set_ch_overlay_per_ch_desc: "為每位實況主分別保存懸浮聊天的位置、尺寸與對齊方式。",
+  toast_chat_anon_readonly: "匿名模式已開啟（唯讀聊天）。請在聊天設定中關閉後再傳送訊息。",
 };

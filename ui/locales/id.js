@@ -1447,4 +1447,5 @@ export default {
   cov_per_channel_short: "Per channel",
   set_ch_overlay_per_ch: "Simpan tata letak per channel",
   set_ch_overlay_per_ch_desc: "Menyimpan posisi, ukuran, dan penempelan overlay secara terpisah untuk setiap streamer.",
+  toast_chat_anon_readonly: "Mode anonim aktif (chat hanya baca). Nonaktifkan di pengaturan chat untuk mengirim pesan.",
 };

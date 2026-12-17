@@ -1422,4 +1422,5 @@ export default {
   cov_per_channel_short: "配信者ごと",
   set_ch_overlay_per_ch: "チャンネルごとに位置を記憶",
   set_ch_overlay_per_ch_desc: "配信者ごとにオーバーレイの位置・サイズ・固定位置を個別に保存します。",
+  toast_chat_anon_readonly: "匿名モードが有効です（閲覧専用チャット）。メッセージを送信するにはチャット設定で無効にしてください。",
 };

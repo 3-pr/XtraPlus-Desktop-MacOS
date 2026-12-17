@@ -125,7 +125,6 @@ let mainWindow = null;
 let pipWindow = null;
 let loginWindow = null;
 let activateWindow = null;
-let clipWindow = null;
 let tray = null;
 let powerSaveId = null;
 let minimizeToTray = false;
@@ -207,15 +206,19 @@ function setUiZoomFactor(factor, wc) {
 }
 
 function stepUiZoom(dir, wc) {
+  const cur = getUiZoomFactor();
   if (dir === 0) {
     setUiZoomFactor(1, wc);
+    emitToWebContents(wc, 'ui-zoom-changed', { factor: 1, percent: 100 });
     return;
   }
-  const cur = getUiZoomFactor();
   let idx = UI_ZOOM_STEPS.findIndex((f) => f >= cur - 0.001);
   if (idx < 0) idx = UI_ZOOM_STEPS.length - 1;
   const next = UI_ZOOM_STEPS[Math.max(0, Math.min(UI_ZOOM_STEPS.length - 1, idx + dir))];
-  if (next !== cur) setUiZoomFactor(next, wc);
+  if (next !== cur) {
+    setUiZoomFactor(next, wc);
+    emitToWebContents(wc, 'ui-zoom-changed', { factor: next, percent: Math.round(next * 100) });
+  }
 }
 
 function attachUiZoom(win) {
@@ -231,9 +234,9 @@ function attachUiZoom(win) {
   wc.on('before-input-event', (event, input) => {
     if (input.type !== 'keyDown' || !(input.control || input.meta) || input.alt) return;
     let dir = null;
-    if (input.key === '=' || input.key === '+') dir = 1;
-    else if (input.key === '-' || input.key === '_') dir = -1;
-    else if (input.key === '0') dir = 0;
+    if (input.key === '=' || input.key === '+' || input.code === 'NumpadAdd') dir = 1;
+    else if (input.key === '-' || input.key === '_' || input.code === 'NumpadSubtract') dir = -1;
+    else if (input.key === '0' || input.code === 'Digit0' || input.code === 'Numpad0') dir = 0;
     if (dir === null) return;
     event.preventDefault();
     stepUiZoom(dir, wc);
@@ -1233,9 +1236,6 @@ function createMainWindow() {
     if (activateWindow && !activateWindow.isDestroyed()) {
       activateWindow.destroy();
     }
-    if (clipWindow && !clipWindow.isDestroyed()) {
-      clipWindow.destroy();
-    }
     for (const entry of Array.from(popoutWindows.values())) {
       if (entry.win && !entry.win.isDestroyed()) {
         try { entry.win.destroy(); } catch (_) {}
@@ -1371,19 +1371,6 @@ async function handleOpenHevcCodecStore() {
     await shell.openExternal('https://apps.microsoft.com/detail/9nmzlz57r3t7').catch(() => {});
   }
   return null;
-}
-
-async function handleCreateAndOpenClip(args) {
-  const editUrl = await callRustRpc('create_clip_url', args);
-  if (typeof editUrl === 'string') {
-    let parsed = null;
-    try { parsed = new URL(editUrl.trim()); } catch (_) {}
-    if (parsed && (parsed.protocol === 'https:' || parsed.protocol === 'http:')) {
-      try { clipboard.writeText(parsed.href); } catch (_) {}
-      await shell.openExternal(parsed.href);
-    }
-  }
-  return { url: editUrl };
 }
 
 // ---------------------------------------------------------------------------
@@ -2260,8 +2247,6 @@ ipcMain.handle('xtra:invoke', async (ev, cmd, args = {}) => {
       return handleOpenExternalUrl(args);
     case 'open_hevc_codec_store':
       return handleOpenHevcCodecStore();
-    case 'create_and_open_clip':
-      return handleCreateAndOpenClip(args);
     case 'open_pip_window':
       return handleOpenPipWindow(args);
     case 'get_pip_session':
@@ -2672,6 +2657,8 @@ app.whenReady().then(async () => {
           let tabOpened = false;
           let tabMuted = false;
           let tabReplaced = false;
+          let tabBgGpuHidden = false;
+          let tabBgInstantRestore = false;
           let tabFocusPersistsOffWatch = false;
           let tabMiniDockedOffWatch = false;
           let tabMiniUndockedOnWatch = false;
@@ -2681,6 +2668,8 @@ app.whenReady().then(async () => {
             tabOpened = Boolean(tr?.opened);
             tabMuted = Boolean(tr?.muted);
             tabReplaced = Boolean(tr?.replaced);
+            tabBgGpuHidden = Boolean(tr?.bgTabGpuHidden);
+            tabBgInstantRestore = Boolean(tr?.bgTabInstantRestore);
             tabFocusPersistsOffWatch = Boolean(tr?.focusPersistsOffWatch);
             tabMiniDockedOffWatch = Boolean(tr?.miniDockedOffWatch);
             tabMiniUndockedOnWatch = Boolean(tr?.miniUndockedOnWatch);
@@ -2700,6 +2689,8 @@ app.whenReady().then(async () => {
             tabOpened,
             tabMuted,
             tabReplaced,
+            tabBgGpuHidden,
+            tabBgInstantRestore,
             tabFocusPersistsOffWatch,
             tabMiniDockedOffWatch,
             tabMiniUndockedOnWatch,

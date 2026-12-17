@@ -1076,4 +1076,5 @@ export default {
   cov_per_channel_short: "Per channel",
   set_ch_overlay_per_ch: "Remember layout per channel",
   set_ch_overlay_per_ch_desc: "Saves a separate overlay position, size, and anchor for each streamer (handy for different webcam layouts).",
+  toast_chat_anon_readonly: "Anonymous mode is active (read-only chat). Disable it in Chat settings to send messages.",
 };

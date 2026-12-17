@@ -1432,4 +1432,5 @@ export default {
   cov_per_channel_short: "Kanal bazlı",
   set_ch_overlay_per_ch: "Kanal bazlı düzeni hatırla",
   set_ch_overlay_per_ch_desc: "Her yayıncı için sohbet katmanı konumunu, boyutunu ve sabitlemesini ayrı ayrı kaydeder.",
+  toast_chat_anon_readonly: "Anonim mod aktif (salt okunur sohbet). Mesaj göndermek için sohbet ayarlarından kapatın.",
 };

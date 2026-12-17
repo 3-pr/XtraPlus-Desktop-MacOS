@@ -1420,4 +1420,5 @@ export default {
   cov_per_channel_short: "Per canale",
   set_ch_overlay_per_ch: "Ricorda posizione per canale",
   set_ch_overlay_per_ch_desc: "Salva posizione, dimensioni e ancoraggio dell'overlay separatamente per ogni streamer.",
+  toast_chat_anon_readonly: "Modalità anonima attiva (chat in sola lettura). Disattivala nelle impostazioni della chat per inviare messaggi.",
 };
