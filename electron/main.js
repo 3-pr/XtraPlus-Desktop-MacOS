@@ -1266,6 +1266,20 @@ async function handleStartCodeLogin() {
   return sess;
 }
 
+async function handleOpenExternalUrl(args = {}) {
+  let parsed;
+  try {
+    parsed = new URL(String(args?.url || '').trim());
+  } catch (_) {
+    throw new Error('Invalid URL (http/https only)');
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw new Error('Invalid URL (http/https only)');
+  }
+  await shell.openExternal(parsed.href);
+  return null;
+}
+
 async function handleCreateAndOpenClip(args) {
   const editUrl = await callRustRpc('create_clip_url', args);
   if (typeof editUrl === 'string' && editUrl.startsWith('http')) {
@@ -2062,6 +2076,8 @@ ipcMain.handle('xtra:invoke', async (ev, cmd, args = {}) => {
       return handleOpenWebLogin();
     case 'start_code_login':
       return handleStartCodeLogin();
+    case 'open_external_url':
+      return handleOpenExternalUrl(args);
     case 'create_and_open_clip':
       return handleCreateAndOpenClip(args);
     case 'open_pip_window':
