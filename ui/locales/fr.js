@@ -1047,4 +1047,11 @@ export default {
   set_ch_overlay_input: "Afficher la zone d'envoi dans l'overlay",
   set_ch_overlay_input_desc: "Permet d'écrire dans le chat et d'utiliser les emotes/points directement en plein écran.",
   set_ch_overlay_reset_desc: "Replace l'overlay chat à sa position et sa taille par défaut.",
+
+  // Desktop Auto PiP
+  set_auto_pip: "Picture-in-Picture automatique",
+  set_auto_pip_desc: "Ouvre automatiquement la fenêtre flottante sans couper le stream lorsque vous quittez ou réduisez XtraPlus, puis la referme au retour.",
+  set_auto_pip_off: "Désactivé",
+  set_auto_pip_minimize: "À la réduction de la fenêtre",
+  set_auto_pip_blur: "Au changement d'application (Alt+Tab) ou réduction",
 };

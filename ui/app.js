@@ -245,6 +245,8 @@ const state = {
   docPipWindow: null,
   extPipActive: false,
   extPipOpening: false,
+  autoPipActive: false,
+  autoPipDismissedUntilFocus: false,
   pipRtcPc: null,
   pipRtcBc: null,
   activeHlsUrl: null,
@@ -19110,6 +19112,7 @@ function buildSettingsSearchIndex() {
     { key: 'ms_qual', cat: 'player', sub: 'video', title: t('set_ms_qual'), desc: t('set_ms_qual_auto_desc'), crumb: crumb('player', 'set_sub_video') },
     { key: 'sharpness', cat: 'player', sub: 'video', title: t('set_sharpness'), desc: t('set_sharpness_desc'), crumb: crumb('player', 'set_sub_video') },
     { key: 'card_prev', cat: 'player', sub: 'video', title: t('set_card_prev'), desc: t('set_card_prev_desc'), crumb: crumb('player', 'set_sub_video') },
+    { key: 'auto_pip', cat: 'player', sub: 'video', title: t('set_auto_pip'), desc: t('set_auto_pip_desc'), crumb: crumb('player', 'set_sub_video') },
     // Player - Audio
     { key: 'norm', cat: 'player', sub: 'audio', title: t('set_norm'), desc: t('set_norm_desc'), crumb: crumb('player', 'set_sub_audio') },
     { key: 'boost200', cat: 'player', sub: 'audio', title: t('set_boost200'), desc: t('set_boost200_desc'), crumb: crumb('player', 'set_sub_audio') },
@@ -20373,6 +20376,21 @@ function renderSettingsPane() {
           `<button class="switch ${c.player.hover_video_preview !== false ? 'on' : ''}" data-toggle="hover_video_preview"></button>`,
           'card_prev'
         )}
+        ${(() => {
+          const apMode = String(c.player.auto_pip_mode || 'off').toLowerCase();
+          return settingRow(
+            Icons.pip(15),
+            'tone-accent',
+            escapeHtml(t('set_auto_pip')),
+            escapeHtml(t('set_auto_pip_desc')),
+            `<select id="setAutoPipMode" class="pro-select">
+              <option value="off" ${apMode === 'off' ? 'selected' : ''}>${escapeHtml(t('set_auto_pip_off'))}</option>
+              <option value="minimize" ${apMode === 'minimize' ? 'selected' : ''}>${escapeHtml(t('set_auto_pip_minimize'))}</option>
+              <option value="blur" ${apMode === 'blur' ? 'selected' : ''}>${escapeHtml(t('set_auto_pip_blur'))}</option>
+            </select>`,
+            'auto_pip'
+          );
+        })()}
       </div>`;
     } else if (sub === 'audio') {
       bodyHtml = `<div class="settings-group">
@@ -20585,6 +20603,12 @@ function renderSettingsPane() {
     });
     $('setDefaultQuality')?.addEventListener('change', async (e) => {
       c.player.default_quality = e.target.value || 'best';
+      await persistConfig();
+    });
+    $('setAutoPipMode')?.addEventListener('change', async (e) => {
+      const val = String(e.target.value || 'off').toLowerCase();
+      c.player.auto_pip_mode = val === 'minimize' || val === 'blur' ? val : 'off';
+      state.autoPipDismissedUntilFocus = false;
       await persistConfig();
     });
     $('setMsQualityProfile')?.addEventListener('change', async (e) => {
@@ -24376,6 +24400,16 @@ function bindTauriEvents() {
     window.handleNativePipClosed?.(Boolean(p.return_to_main), Number(p.current_time));
   });
 
+  listen('window-auto-pip-trigger', (ev) => {
+    const reason = String(ev.payload?.reason || 'blur');
+    window.triggerAutoPip?.(reason);
+  });
+
+  listen('window-auto-pip-restore', (ev) => {
+    const reason = String(ev.payload?.reason || 'focus');
+    window.restoreFromAutoPip?.(reason);
+  });
+
   listen('pip-volume-changed', (ev) => {
     const p = ev.payload;
     if (!p || !state.config?.player) return;
@@ -26280,6 +26314,7 @@ function bindEvents() {
     if (!wasActive) return;
     const neededResume = state.extPipActive;
     state.extPipActive = false;
+    state.autoPipActive = false;
     state.docPipWindow = null;
     state.docPipSyncUi = null;
     state.docPipAttachVideo = null;
@@ -26291,7 +26326,7 @@ function bindEvents() {
       } catch (_) {}
       const stage = $('videoStage');
       const liveVideo = $('mainVideo');
-      if (stage && liveVideo && liveVideo.parentElement !== stage) {
+      if (!state.inMiniPlayer && stage && liveVideo && liveVideo.parentElement !== stage) {
         const wasPlaying = !liveVideo.paused;
         stage.insertBefore(liveVideo, stage.firstChild);
         if (wasPlaying && liveVideo.paused && resumePlayback) {
@@ -26376,9 +26411,10 @@ function bindEvents() {
     }
   });
 
-  const enterElectronZeroCutPip = () => {
+  const enterElectronZeroCutPip = (opts = {}) => {
     if (!state.activeStream) return false;
-    const pipWin = window.open('about:blank', 'xtra-pip');
+    const isAuto = Boolean(opts && opts.auto);
+    const pipWin = window.open('about:blank', isAuto ? 'xtra-pip-auto' : 'xtra-pip');
     if (!pipWin || !pipWin.document) return false;
 
     const s = state.activeStream;
@@ -26729,7 +26765,10 @@ function bindEvents() {
     });
 
     btnReturn.onclick = () => window.exitExternalPip(true, true);
-    btnClose.onclick = () => window.exitExternalPip(true, false);
+    btnClose.onclick = () => {
+      if (state.autoPipActive) state.autoPipDismissedUntilFocus = true;
+      window.exitExternalPip(true, false);
+    };
     btnPlay.onclick = () => {
       togglePlay();
       syncPipUi();
@@ -26789,22 +26828,26 @@ function bindEvents() {
     state.docPipSyncUi = syncPipUi;
     state.extPipOpening = false;
     state.extPipActive = true;
+    state.autoPipActive = isAuto;
+    if (!isAuto) state.autoPipDismissedUntilFocus = false;
     setOverlayPipsSuspended(true);
-    showExternalPipPlaceholder();
+    if (!state.inMiniPlayer) showExternalPipPlaceholder();
     $('btnPip')?.classList.add('active');
     invoke('pip_set_title', { title: chName }).catch(() => {});
     syncPipUi();
-    diagLog('HLS', `[pip] Fenêtre PiP Electron 0ms ouverte (${chName})`);
+    diagLog('HLS', `[pip] Fenêtre PiP Electron 0ms ouverte (${chName}${isAuto ? ', auto' : ''})`);
     return true;
   };
 
-  const enterExternalPip = async () => {
+  const enterExternalPip = async (opts = {}) => {
     if (!state.activeStream || state.extPipOpening) return;
-    if (state.inMiniPlayer) undockFromMiniPlayer();
+    const isAuto = Boolean(opts && opts.auto);
+    const isElectron = window.__XTRA_RUNTIME__?.engine === 'electron';
+    if (state.inMiniPlayer && !(isAuto && isElectron)) undockFromMiniPlayer();
 
-    // Electron Zero-Cut PiP: moves the live #mainVideo into a frameless alwaysOnTop child window (0 ms audio/video cut!)
-    if (window.__XTRA_RUNTIME__?.engine === 'electron') {
-      if (enterElectronZeroCutPip()) return;
+    // Electron Zero-Cut PiP: mirrors #mainVideo into a frameless alwaysOnTop child window (0 ms audio/video cut!)
+    if (isElectron) {
+      if (enterElectronZeroCutPip({ auto: isAuto })) return;
     }
 
     const s = state.activeStream;
@@ -26860,11 +26903,34 @@ function bindEvents() {
     }
   };
 
+  window.triggerAutoPip = async (reason = 'blur') => {
+    if (IS_POPOUT_WINDOW || state.inTray || state.msActive) return;
+    if (state.extPipActive || state.extPipOpening || document.pictureInPictureElement) return;
+    if (state.autoPipDismissedUntilFocus || state.isChannelOffline || state.audioOnlyMode) return;
+    if (!state.activeStream) return;
+    const mode = String(state.config?.player?.auto_pip_mode || 'off').toLowerCase();
+    if (mode === 'off') return;
+    if (mode === 'minimize' && reason !== 'minimize') return;
+    if (mode === 'blur' && reason !== 'blur' && reason !== 'minimize') return;
+    const activeVid = state.swapBackupActive && $('backupVideo') ? $('backupVideo') : $('mainVideo');
+    if (!activeVid || activeVid.paused || activeVid.readyState < 2) return;
+    await enterExternalPip({ auto: true });
+  };
+
+  window.restoreFromAutoPip = (_reason = 'focus') => {
+    state.autoPipDismissedUntilFocus = false;
+    if (!state.autoPipActive) return;
+    if (state.extPipActive || state.extPipOpening || state.docPipWindow) {
+      state.autoPipActive = false;
+      window.exitExternalPip(true, false);
+    }
+  };
+
   $('btnPip').onclick = async () => {
     if (state.extPipActive || state.extPipOpening || document.pictureInPictureElement) {
       window.exitExternalPip(true);
     } else {
-      await enterExternalPip();
+      await enterExternalPip({ auto: false });
     }
   };
 

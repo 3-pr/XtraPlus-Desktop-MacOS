@@ -163,6 +163,8 @@ function attachInputContextMenu(win) {
 
 let pipSession = null;
 let pipResizeSession = null;
+let lastPipBounds = null;
+let autoPipBlurTimer = null;
 const popoutWindows = new Map();
 const popoutIconCache = new Map(); // avatarUrl -> { image, icoPath }
 let popoutSeq = 1;
@@ -776,6 +778,54 @@ function createMainWindow() {
     emitToWindow(mainWindow, 'window-fullscreen-changed', { fullscreen: false });
   });
 
+  const emitAutoPipEvent = (channel, payload) => {
+    emitToWindow(mainWindow, channel, payload);
+  };
+
+  mainWindow.on('minimize', () => {
+    if (autoPipBlurTimer) {
+      clearTimeout(autoPipBlurTimer);
+      autoPipBlurTimer = null;
+    }
+    if (SMOKE_TEST || quittingApp) return;
+    emitAutoPipEvent('window-auto-pip-trigger', { reason: 'minimize' });
+  });
+  mainWindow.on('restore', () => {
+    if (autoPipBlurTimer) {
+      clearTimeout(autoPipBlurTimer);
+      autoPipBlurTimer = null;
+    }
+    emitAutoPipEvent('window-auto-pip-restore', { reason: 'restore' });
+  });
+  mainWindow.on('show', () => {
+    if (autoPipBlurTimer) {
+      clearTimeout(autoPipBlurTimer);
+      autoPipBlurTimer = null;
+    }
+    emitAutoPipEvent('window-auto-pip-restore', { reason: 'show' });
+  });
+  mainWindow.on('focus', () => {
+    if (autoPipBlurTimer) {
+      clearTimeout(autoPipBlurTimer);
+      autoPipBlurTimer = null;
+    }
+    emitAutoPipEvent('window-auto-pip-restore', { reason: 'focus' });
+  });
+  mainWindow.on('blur', () => {
+    if (autoPipBlurTimer) {
+      clearTimeout(autoPipBlurTimer);
+      autoPipBlurTimer = null;
+    }
+    if (SMOKE_TEST || quittingApp) return;
+    autoPipBlurTimer = setTimeout(() => {
+      autoPipBlurTimer = null;
+      if (!mainWindow || mainWindow.isDestroyed()) return;
+      if (mainWindow.isFocused() || !mainWindow.isVisible()) return;
+      if (BrowserWindow.getFocusedWindow()) return;
+      emitAutoPipEvent('window-auto-pip-trigger', { reason: 'blur' });
+    }, 180);
+  });
+
   mainWindow.on('close', (e) => {
     saveWindowStateNow(mainWindow);
     if (minimizeToTray && !quittingApp && !SMOKE_TEST) {
@@ -799,16 +849,25 @@ function createMainWindow() {
   });
 
   mainWindow.webContents.setWindowOpenHandler(({ url, frameName }) => {
-    if (frameName === 'xtra-pip') {
+    if (frameName === 'xtra-pip' || frameName === 'xtra-pip-auto') {
+      const isAutoPip = frameName === 'xtra-pip-auto';
       const display =
         mainWindow && !mainWindow.isDestroyed()
           ? screen.getDisplayMatching(mainWindow.getBounds())
           : screen.getPrimaryDisplay();
       const wa = display.workArea;
-      const pipW = 480;
-      const pipH = 270;
-      const px = Math.round(wa.x + Math.max(24, wa.width - pipW - 24));
-      const py = Math.round(wa.y + Math.max(24, wa.height - pipH - 24));
+      let pipW = 480;
+      let pipH = 270;
+      let px = Math.round(wa.x + Math.max(24, wa.width - pipW - 24));
+      let py = Math.round(wa.y + Math.max(24, wa.height - pipH - 24));
+      if (lastPipBounds && Number.isFinite(lastPipBounds.width) && Number.isFinite(lastPipBounds.height)) {
+        const refDisp = screen.getDisplayMatching(lastPipBounds) || display;
+        const rwa = refDisp.workArea;
+        pipW = Math.max(256, Math.min(Math.round(rwa.width * 0.9), Math.round(lastPipBounds.width)));
+        pipH = Math.max(144, Math.min(Math.round(rwa.height * 0.9), Math.round(lastPipBounds.height)));
+        px = Math.max(rwa.x, Math.min(rwa.x + rwa.width - pipW, Math.round(lastPipBounds.x)));
+        py = Math.max(rwa.y, Math.min(rwa.y + rwa.height - pipH, Math.round(lastPipBounds.y)));
+      }
       return {
         action: 'allow',
         overrideBrowserWindowOptions: {
@@ -819,6 +878,7 @@ function createMainWindow() {
           minHeight: 144,
           x: px,
           y: py,
+          show: !isAutoPip,
           frame: false,
           alwaysOnTop: true,
           resizable: false,
@@ -846,10 +906,33 @@ function createMainWindow() {
   });
 
   mainWindow.webContents.on('did-create-window', (childWin, details) => {
-    if (details.frameName === 'xtra-pip') {
+    if (details.frameName === 'xtra-pip' || details.frameName === 'xtra-pip-auto') {
       pipWindow = childWin;
       childWin._aspectRatio = 16 / 9;
       childWin.setAlwaysOnTop(true, 'floating');
+      if (details.frameName === 'xtra-pip-auto') {
+        const showWithoutFocus = () => {
+          if (!childWin.isDestroyed() && !childWin.isVisible()) {
+            try {
+              childWin.showInactive();
+              childWin.setAlwaysOnTop(true, 'floating');
+            } catch (_) {}
+          }
+        };
+        childWin.once('ready-to-show', showWithoutFocus);
+        setTimeout(showWithoutFocus, 80);
+      }
+      const rememberPipBounds = () => {
+        if (!childWin.isDestroyed()) {
+          try {
+            const b = childWin.getBounds();
+            if (b && b.width >= 256 && b.height >= 144) lastPipBounds = b;
+          } catch (_) {}
+        }
+      };
+      childWin.on('moved', rememberPipBounds);
+      childWin.on('resized', rememberPipBounds);
+      childWin.on('close', rememberPipBounds);
       childWin.on('closed', () => {
         pipResizeSession = null;
         if (pipWindow === childWin) pipWindow = null;
@@ -1819,12 +1902,14 @@ ipcMain.handle('xtra:invoke', async (ev, cmd, args = {}) => {
         const ratio = Number(pipWindow._aspectRatio) || 16 / 9;
         const w = Math.max(256, Math.round(Number.isFinite(Number(args.width)) ? Number(args.width) : cur.width));
         const h = Math.max(144, Math.round(Number.isFinite(Number(args.height)) ? Number(args.height) : Math.round(w / ratio)));
-        pipWindow.setBounds({
+        const nextBounds = {
           x: Math.round(Number.isFinite(Number(args.x)) ? Number(args.x) : cur.x),
           y: Math.round(Number.isFinite(Number(args.y)) ? Number(args.y) : cur.y),
           width: w,
           height: h,
-        });
+        };
+        pipWindow.setBounds(nextBounds);
+        lastPipBounds = nextBounds;
       }
       return null;
     case 'pip_resize_start':
@@ -1880,12 +1965,14 @@ ipcMain.handle('xtra:invoke', async (ev, cmd, args = {}) => {
         const lockedW = Math.max(minW, Math.round(lockedH * ratio));
         const x = edge.includes('w') ? startBounds.x + startBounds.width - lockedW : startBounds.x;
         const y = edge.includes('n') ? startBounds.y + startBounds.height - lockedH : startBounds.y;
-        pipWindow.setBounds({
+        const nextResizeBounds = {
           x: Math.round(x),
           y: Math.round(y),
           width: lockedW,
           height: lockedH,
-        });
+        };
+        pipWindow.setBounds(nextResizeBounds);
+        lastPipBounds = nextResizeBounds;
       }
       return null;
     case 'pip_resize_end':

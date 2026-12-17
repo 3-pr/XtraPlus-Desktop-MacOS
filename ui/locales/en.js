@@ -1047,4 +1047,11 @@ export default {
   set_ch_overlay_input: "Show chat composer in overlay",
   set_ch_overlay_input_desc: "Keep the message input, emotes, and channel points available directly in fullscreen overlay.",
   set_ch_overlay_reset_desc: "Restores the chat overlay to its default position and size.",
+
+  // Desktop Auto PiP
+  set_auto_pip: "Automatic Picture-in-Picture",
+  set_auto_pip_desc: "Automatically pops out a floating zero-cut PiP window when you minimize or switch away from XtraPlus, and returns when you come back.",
+  set_auto_pip_off: "Disabled",
+  set_auto_pip_minimize: "When minimizing the window",
+  set_auto_pip_blur: "When switching apps (Alt+Tab) or minimizing",
 };

@@ -254,6 +254,10 @@ fn default_ms_custom_caps() -> [u32; 5] {
     [0, 720, 720, 480, 480]
 }
 
+fn default_auto_pip_mode() -> String {
+    "off".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlayerConfig {
     pub hwdec: HwDecMode,
@@ -336,6 +340,9 @@ pub struct PlayerConfig {
     /// Custom Multi-Stream max heights for [2, 3, 4, 5, 6] streams (0 = Max, 72030 = 720p30)
     #[serde(default = "default_ms_custom_caps")]
     pub multistream_custom_caps: [u32; 5],
+    /// Desktop Auto Picture-in-Picture mode: "off" (default) | "minimize" | "blur"
+    #[serde(default = "default_auto_pip_mode")]
+    pub auto_pip_mode: String,
 }
 
 impl Default for PlayerConfig {
@@ -382,6 +389,7 @@ impl Default for PlayerConfig {
             compat_video_render_mode: String::new(),
             multistream_quality_profile: default_ms_quality_profile(),
             multistream_custom_caps: default_ms_custom_caps(),
+            auto_pip_mode: default_auto_pip_mode(),
         }
     }
 }
