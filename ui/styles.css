@@ -13370,8 +13370,6 @@ html.is-tab-window .topbar,
 html.is-tab-window #sidebar,
 html.is-tab-window #miniPlayerDock,
 html.is-tab-window #msInlineBar,
-html.is-tab-window #btnWatchMini,
-html.is-tab-window #btnStopStream,
 html.is-tab-window #popoutStageTopBar,
 html.is-tab-window #streamTabsStage {
   display: none !important;
