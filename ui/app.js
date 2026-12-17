@@ -3599,12 +3599,16 @@ function bindSidebarHoverPreview(btn, stream) {
     hideSidebarHoverPreview();
     showStreamContextMenu(e, s);
   });
+  btn.addEventListener('mousedown', (e) => {
+    if (e.button === 1) e.preventDefault();
+  });
   btn.addEventListener('auxclick', (e) => {
     const s = btn._sbStream;
     if (e.button === 1 && s) {
       e.preventDefault();
+      e.stopPropagation();
       hideSidebarHoverPreview();
-      openStreamInNewTab(s, { background: Boolean(state.activeStreamTabId || state.activeStream) });
+      openStreamInNewTab(s, { background: Boolean(state.activeStreamTabId || state.activeStream || state.streamTabs?.length) });
     }
   });
   btn.addEventListener('mouseenter', () => {
@@ -4153,11 +4157,17 @@ function buildStreamCardElement(s, container, streamsRef) {
     showStreamContextMenu(e, card._streamData || s);
   });
   if (s.is_live) {
+    card.addEventListener('mousedown', (e) => {
+      if (e.button === 1 && !e.target.closest('.thumb-action-btn, .stream-tag-pill')) {
+        e.preventDefault();
+      }
+    });
     card.addEventListener('auxclick', (e) => {
       if (e.button === 1 && !e.target.closest('.thumb-action-btn, .stream-tag-pill')) {
         e.preventDefault();
+        e.stopPropagation();
         stopCardHoverPreview();
-        openStreamInNewTab(card._streamData || s, { background: Boolean(state.activeStream || state.activeStreamTabId) });
+        openStreamInNewTab(card._streamData || s, { background: Boolean(state.activeStream || state.activeStreamTabId || state.streamTabs?.length) });
       }
     });
   }
@@ -5601,7 +5611,16 @@ async function toggleFollow(s, explicitCurrentlyFollowing = null) {
 }
 
 // ==================== WATCH PLAYER + REAL LIVE DVR + FIXED VOLUME ====================
+function ensureVideoPreservesPitch(v) {
+  if (!v) return;
+  try {
+    if ('preservesPitch' in v && v.preservesPitch !== true) v.preservesPitch = true;
+    if ('webkitPreservesPitch' in v && v.webkitPreservesPitch !== true) v.webkitPreservesPitch = true;
+  } catch (_) {}
+}
+
 function ensureWebAudio(video) {
+  ensureVideoPreservesPitch(video);
   if (state.audioCtx) {
     if (state.audioCtx.state === 'suspended') state.audioCtx.resume().catch(() => {});
     return;
@@ -5654,6 +5673,7 @@ function ensureWebAudio(video) {
 }
 
 function ensureBackupWebAudio(backup) {
+  ensureVideoPreservesPitch(backup);
   if (!backup || !state.audioCtx || !state._audioMixNode || state._backupAudioSrc) return;
   try {
     const bSrc = state.audioCtx.createMediaElementSource(backup);
@@ -7693,7 +7713,7 @@ function tickOneSecondaryLiveItem(item, targets, nowMs) {
     ctrl.mode = nextMode;
     ctrl.speed = nextSpeed;
     try {
-      if ('preservesPitch' in video && video.preservesPitch !== false) video.preservesPitch = false;
+      ensureVideoPreservesPitch(video);
       if (Math.abs((video.playbackRate || 1.0) - nextSpeed) >= 0.004) video.playbackRate = nextSpeed;
     } catch (_) {}
     return;
@@ -7800,9 +7820,7 @@ function tickOneSecondaryLiveItem(item, targets, nowMs) {
   ctrl.speed = nextSpeed;
 
   try {
-    if ('preservesPitch' in video && video.preservesPitch !== false) {
-      video.preservesPitch = false;
-    }
+    ensureVideoPreservesPitch(video);
     if (Math.abs((video.playbackRate || 1.0) - nextSpeed) >= 0.004) {
       video.playbackRate = nextSpeed;
     }
@@ -7969,7 +7987,7 @@ function tickLiveLatencyController() {
     ctrl.mode = nextMode;
     ctrl.speed = nextSpeed;
     try {
-      if ('preservesPitch' in video && video.preservesPitch !== false) video.preservesPitch = false;
+      ensureVideoPreservesPitch(video);
       if (Math.abs((video.playbackRate || 1.0) - nextSpeed) >= 0.004) video.playbackRate = nextSpeed;
     } catch (_) {}
     return;
@@ -8199,9 +8217,7 @@ function tickLiveLatencyController() {
   ctrl.speed = nextSpeed;
 
   try {
-    if ('preservesPitch' in video && video.preservesPitch !== false) {
-      video.preservesPitch = false;
-    }
+    ensureVideoPreservesPitch(video);
     if (Math.abs((video.playbackRate || 1.0) - nextSpeed) >= 0.004) {
       video.playbackRate = nextSpeed;
     }
@@ -28063,6 +28079,9 @@ function bindEvents() {
     e.stopPropagation();
     expandFromMiniPlayer(e);
   });
+  $('miniPlayerDock')?.addEventListener('mousedown', (e) => {
+    if (e.button === 1) e.preventDefault();
+  });
   $('miniPlayerDock')?.addEventListener('auxclick', (e) => {
     if (e.button === 1) {
       e.preventDefault();
@@ -31585,6 +31604,9 @@ function renderTopbarStreamTabs() {
         return;
       }
       activateStreamTab(entry.id);
+    });
+    pill.addEventListener('mousedown', (e) => {
+      if (e.button === 1) e.preventDefault();
     });
     pill.addEventListener('auxclick', (e) => {
       if (e.button === 1) {
