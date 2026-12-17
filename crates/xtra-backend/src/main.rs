@@ -939,32 +939,6 @@ async fn dispatch_command(
             Ok(Value::Null)
         }
 
-        "open_external_url" => {
-            let url = req_str(&args, "url")?;
-            let trimmed = url.trim();
-            if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
-                return Err("Invalid URL (http/https only)".into());
-            }
-            #[cfg(target_os = "windows")]
-            {
-                use std::os::windows::process::CommandExt;
-                const CREATE_NO_WINDOW: u32 = 0x08000000;
-                std::process::Command::new("cmd")
-                    .args(["/C", "start", "", trimmed])
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .spawn()
-                    .map_err(|e| format!("Unable to open browser: {e}"))?;
-            }
-            #[cfg(not(target_os = "windows"))]
-            {
-                std::process::Command::new("xdg-open")
-                    .arg(trimmed)
-                    .spawn()
-                    .map_err(|e| format!("Unable to open browser: {e}"))?;
-            }
-            Ok(Value::Null)
-        }
-
         "fetch_followed_live" => {
             let twitch = state.twitch.read().clone();
             let mut results: Vec<StreamInfo> = Vec::new();
