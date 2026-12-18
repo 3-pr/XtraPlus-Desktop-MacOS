@@ -1438,7 +1438,8 @@ export default {
   toast_local_follow_on: "{name} añadido a seguidos locales",
   toast_local_follow_off: "{name} quitado de seguidos locales",
   local_follow_badge: "Local",
-  local_follow_badge_tip: "Seguimiento local (no vinculado a tu cuenta de Twitch)",
+  local_follow_badge_tip: "Seguimiento local (no vinculado a tu cuenta de Twitch)",  ctx_unfollow: "Dejar de seguir",
+
   ctx_local_follow: "Seguir en local",
   ctx_local_unfollow: "Quitar seguimiento local",
   ctx_overlay_active: "Superponer en el directo activo",

@@ -32509,7 +32509,15 @@ function showStreamContextMenu(e, stream, anchorEl = null) {
 
   const chLabel = stream.channel_name || stream.channel_login;
   const hasWatchTarget = hasActiveWatchTargetForShortcut();
-  const isLoc = isLocalOnlyFollowed(stream.channel_login);
+  const lowLogin = String(stream.channel_login || '').trim().toLowerCase();
+  const isLoc = isLocalOnlyFollowed(lowLogin);
+  const isLoggedIn = Boolean(getActiveAccount());
+  const isTwitchFollowed =
+    isLoggedIn &&
+    !isLoc &&
+    ((state.followedLive || []).some((x) => (x.channel_login || '').toLowerCase() === lowLogin) ||
+      (state.followedOffline || []).some((x) => (x.login || '').toLowerCase() === lowLogin) ||
+      (state.activeStream && state.activeStream.channel_login?.toLowerCase() === lowLogin && Boolean(state.followingActiveChannel)));
   const livePart = stream.is_live
     ? `<button type="button" class="stream-ctx-item" data-act="tab">${Icons.tabs(14)}<span>${escapeHtml(t('tab_open_menu'))}</span></button>
        <button type="button" class="stream-ctx-item" data-act="popout">${Icons.externalLink(14)}<span>${escapeHtml(t('popout_open_menu'))}</span></button>
@@ -32518,7 +32526,11 @@ function showStreamContextMenu(e, stream, anchorEl = null) {
        <button type="button" class="stream-ctx-item" data-act="multi">${Icons.grid(14)}<span>${escapeHtml(hasWatchTarget ? t('ctx_add_multistream') : 'Multi-Stream')}</span></button>
        <div class="stream-ctx-sep"></div>`
     : '';
-  const localFollowBtn = `<button type="button" class="stream-ctx-item" data-act="local-follow">${Icons.bookmark(14, isLoc)}<span>${escapeHtml(isLoc ? t('ctx_local_unfollow') : t('ctx_local_follow'))}</span></button>
+  const twitchFollowBtn = isLoggedIn
+    ? `<button type="button" class="stream-ctx-item" data-act="follow">${Icons.heart(14, isTwitchFollowed)}<span>${escapeHtml(isTwitchFollowed ? t('ctx_unfollow') : t('follow'))}</span></button>`
+    : '';
+  const localFollowBtn = `${twitchFollowBtn}
+    <button type="button" class="stream-ctx-item" data-act="local-follow">${Icons.bookmark(14, isLoc)}<span>${escapeHtml(isLoc ? t('ctx_local_unfollow') : t('ctx_local_follow'))}</span></button>
     <div class="stream-ctx-sep"></div>`;
   const hideCatBtn = stream.game_name
     ? `<button type="button" class="stream-ctx-item is-hide" data-act="hide-cat">${Icons.eyeOff(14)}<span>${escapeHtml(t('ctx_hide_category', { cat: stream.game_name }))}</span></button>`
@@ -32578,6 +32590,13 @@ function showStreamContextMenu(e, stream, anchorEl = null) {
     multiBtn.onclick = () => {
       hideStreamContextMenu();
       dispatchWatchShortcutToActiveTarget('multi', stream);
+    };
+  }
+  const followCtxBtn = menu.querySelector('[data-act="follow"]');
+  if (followCtxBtn) {
+    followCtxBtn.onclick = () => {
+      hideStreamContextMenu();
+      toggleFollow(stream, isTwitchFollowed);
     };
   }
   const lfCtxBtn = menu.querySelector('[data-act="local-follow"]');

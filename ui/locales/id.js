@@ -1509,7 +1509,8 @@ export default {
   toast_local_follow_on: "{name} ditambahkan ke ikuti lokal",
   toast_local_follow_off: "{name} dihapus dari ikuti lokal",
   local_follow_badge: "Lokal",
-  local_follow_badge_tip: "Ikuti lokal (tidak terhubung ke akun Twitch)",
+  local_follow_badge_tip: "Ikuti lokal (tidak terhubung ke akun Twitch)",  ctx_unfollow: "Berhenti mengikuti",
+
   ctx_local_follow: "Ikuti secara lokal",
   ctx_local_unfollow: "Hapus ikuti lokal",
   ctx_overlay_active: "Tampilkan mengambang di stream aktif",

@@ -1482,7 +1482,8 @@ export default {
   toast_local_follow_on: "{name} добавлен в локальные подписки",
   toast_local_follow_off: "{name} удалён из локальных подписок",
   local_follow_badge: "Локально",
-  local_follow_badge_tip: "Локальная подписка (не связана с аккаунтом Twitch)",
+  local_follow_badge_tip: "Локальная подписка (не связана с аккаунтом Twitch)",  ctx_unfollow: "Отписаться",
+
   ctx_local_follow: "Отслеживать локально",
   ctx_local_unfollow: "Убрать локальное отслеживание",
   ctx_overlay_active: "Наложить поверх активного стрима",

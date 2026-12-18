@@ -1415,7 +1415,8 @@ export default {
   toast_local_follow_on: "{name} zu lokalen Follows hinzugefügt",
   toast_local_follow_off: "{name} aus lokalen Follows entfernt",
   local_follow_badge: "Lokal",
-  local_follow_badge_tip: "Lokaler Follow (nicht mit deinem Twitch-Konto verknüpft)",
+  local_follow_badge_tip: "Lokaler Follow (nicht mit deinem Twitch-Konto verknüpft)",  ctx_unfollow: "Nicht mehr folgen",
+
   ctx_local_follow: "Lokal folgen",
   ctx_local_unfollow: "Lokales Folgen entfernen",
   ctx_overlay_active: "Über aktivem Stream einblenden",

@@ -1494,7 +1494,8 @@ export default {
   toast_local_follow_on: "{name} dodano do lokalnych obserwowanych",
   toast_local_follow_off: "{name} usunięto z lokalnych obserwowanych",
   local_follow_badge: "Lokalnie",
-  local_follow_badge_tip: "Obserwowanie lokalne (niepowiązane z kontem Twitch)",
+  local_follow_badge_tip: "Obserwowanie lokalne (niepowiązane z kontem Twitch)",  ctx_unfollow: "Przestań obserwować",
+
   ctx_local_follow: "Obserwuj lokalnie",
   ctx_local_unfollow: "Usuń obserwowanie lokalne",
   ctx_overlay_active: "Nałóż na aktywny stream",

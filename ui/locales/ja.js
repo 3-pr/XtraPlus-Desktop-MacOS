@@ -1484,7 +1484,8 @@ export default {
   toast_local_follow_on: "{name} をローカルフォローに追加しました",
   toast_local_follow_off: "{name} をローカルフォローから解除しました",
   local_follow_badge: "ローカル",
-  local_follow_badge_tip: "ローカルフォロー（Twitchアカウント未連携）",
+  local_follow_badge_tip: "ローカルフォロー（Twitchアカウント未連携）",  ctx_unfollow: "フォロー解除",
+
   ctx_local_follow: "ローカルフォロー",
   ctx_local_unfollow: "ローカルフォローを解除",
   ctx_overlay_active: "視聴中の配信に重ねる",

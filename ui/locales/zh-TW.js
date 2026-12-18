@@ -1484,7 +1484,8 @@ export default {
   toast_local_follow_on: "已將 {name} 加入本機追蹤",
   toast_local_follow_off: "已將 {name} 從本機追蹤移除",
   local_follow_badge: "本機",
-  local_follow_badge_tip: "本機追蹤（未連結 Twitch 帳號）",
+  local_follow_badge_tip: "本機追蹤（未連結 Twitch 帳號）",  ctx_unfollow: "取消追隨",
+
   ctx_local_follow: "本機追蹤",
   ctx_local_unfollow: "取消本機追蹤",
   ctx_overlay_active: "疊加至目前直播",

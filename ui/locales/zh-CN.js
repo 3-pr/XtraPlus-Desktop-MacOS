@@ -1484,7 +1484,8 @@ export default {
   toast_local_follow_on: "已将 {name} 添加到本地关注",
   toast_local_follow_off: "已将 {name} 从本地关注移除",
   local_follow_badge: "本地",
-  local_follow_badge_tip: "本地关注（未绑定 Twitch 账号）",
+  local_follow_badge_tip: "本地关注（未绑定 Twitch 账号）",  ctx_unfollow: "取消关注",
+
   ctx_local_follow: "本地关注",
   ctx_local_unfollow: "取消本地关注",
   ctx_overlay_active: "叠加到当前直播",

@@ -1493,7 +1493,8 @@ export default {
   toast_local_follow_on: "تمت إضافة {name} إلى المتابعات المحلية",
   toast_local_follow_off: "تمت إزالة {name} من المتابعات المحلية",
   local_follow_badge: "محلي",
-  local_follow_badge_tip: "متابعة محلية (غير مرتبطة بحساب Twitch)",
+  local_follow_badge_tip: "متابعة محلية (غير مرتبطة بحساب Twitch)",  ctx_unfollow: "إلغاء المتابعة",
+
   ctx_local_follow: "متابعة محلية",
   ctx_local_unfollow: "إزالة المتابعة المحلية",
   ctx_overlay_active: "عرض فوق البث النشط",

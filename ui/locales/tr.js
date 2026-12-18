@@ -1494,7 +1494,8 @@ export default {
   toast_local_follow_on: "{name} yerel takiplere eklendi",
   toast_local_follow_off: "{name} yerel takiplerden çıkarıldı",
   local_follow_badge: "Yerel",
-  local_follow_badge_tip: "Yerel takip (Twitch hesabına bağlı değil)",
+  local_follow_badge_tip: "Yerel takip (Twitch hesabına bağlı değil)",  ctx_unfollow: "Takibi bırak",
+
   ctx_local_follow: "Yerel olarak takip et",
   ctx_local_unfollow: "Yerel takipten çıkar",
   ctx_overlay_active: "Aktif yayının üzerine bindir",
