@@ -69,6 +69,7 @@ const state = {
   pipOverlayNextId: 1,
   msResizeObserver: null,
   followedLive: [],
+  followedLiveLoaded: false,
   followedOffline: [],
   recommendedLive: [],
   similarLive: [],
@@ -3542,6 +3543,7 @@ async function loadFollowedLive() {
   try {
     const freshLive = await invoke('fetch_followed_live');
     state.followedLive = freshLive;
+    state.followedLiveLoaded = true;
     for (const s of state.followedLive) {
       if (s.avatar_url) cacheAvatarUrl(s.channel_login, s.avatar_url);
     }
@@ -10845,6 +10847,7 @@ function enterMultiStreamWith(extraStream = null, skipPicker = false) {
   navigate('watch');
   renderIntegratedMultiStream();
   syncDiscordRichPresence(true);
+  if (IS_TAB_WINDOW) notifyTabMetaToParent();
   if (!skipPicker && state.msTiles.length === 1) {
     openMsPickerModal();
   }
@@ -11033,6 +11036,7 @@ function exitMultiStream(switchToFocused = true) {
   applyChatPlacement();
   applyHudButtonVisibility();
   syncDiscordRichPresence(true);
+  if (IS_TAB_WINDOW) notifyTabMetaToParent();
 
   if (switchingToOther && focusedTile) {
     // Immediately detach old primary stream so it never flashes behind the new solo stream!
@@ -11290,6 +11294,7 @@ function buildMultiTileElement(t, i) {
     const isPausedNow = Boolean(t.videoEl.paused);
     playBtn.innerHTML = isPausedNow ? Icons.play(13) : Icons.pause(13);
     if (!isPausedNow) t.paused = false;
+    if (IS_TAB_WINDOW && !t.isPrimary) notifyTabMetaToParent();
   };
   t.videoEl.addEventListener('play', t._playSyncFn);
   t.videoEl.addEventListener('playing', t._playSyncFn);
@@ -11492,6 +11497,7 @@ function removeMultiTile(idx) {
     exitMultiStream(true);
   } else {
     renderIntegratedMultiStream();
+    if (IS_TAB_WINDOW) notifyTabMetaToParent();
   }
 }
 
@@ -11503,10 +11509,17 @@ async function replaceMultiTile(idx, stream) {
     showToast(t('toast_ms_already', { name: stream.channel_name || login }));
     return;
   }
+  if (!t.isPrimary) {
+    flushSecondaryWatchStatsForItem(t);
+  }
   t.login = login;
   t.name = stream.channel_name || login;
   t.channelId = stream.channel_id || '';
+  t.gameName = stream.game_name || null;
   t.avatarUrl = stream.avatar_url || findKnownAvatar(login);
+  if (!t.isPrimary && state.config?.ui?.watch_stats_enabled !== false) {
+    invoke('record_stream_opened', { login, name: t.name }).catch(() => {});
+  }
   hydrateTileAvatar(t);
   invoke('get_streamer_volume', { login })
     .then((savedVol) => {
@@ -11533,6 +11546,7 @@ async function replaceMultiTile(idx, stream) {
     startSecondaryTileHls(t);
   }
   renderIntegratedMultiStream();
+  if (IS_TAB_WINDOW) notifyTabMetaToParent();
   if (state.msAudioIndex === idx) {
     connectChatTo(t.login, t.channelId, t.name);
   }
@@ -12824,8 +12838,60 @@ function renderMsPickerGamesGrid() {
   });
 }
 
+function syncPickerStreamsFromParentSync() {
+  if (!IS_TAB_WINDOW) return false;
+  const bridge = getTabParentBridge();
+  if (!bridge) return false;
+  try {
+    const parentFollowed = bridge.getFollowedLive?.();
+    if (Array.isArray(parentFollowed)) {
+      state.followedLive = parentFollowed;
+      for (const s of parentFollowed) {
+        if (s?.avatar_url && s?.channel_login) cacheAvatarUrl(s.channel_login, s.avatar_url);
+      }
+    }
+    const parentTop = bridge.getTopStreams?.();
+    if (Array.isArray(parentTop) && parentTop.length) {
+      state.topStreams = parentTop;
+      for (const s of parentTop) {
+        if (s?.avatar_url && s?.channel_login) cacheAvatarUrl(s.channel_login, s.avatar_url);
+      }
+    }
+    const parentAvatars = bridge.getAvatarCache?.();
+    if (parentAvatars && typeof parentAvatars === 'object') {
+      Object.assign(state.avatarCache, parentAvatars);
+    }
+    return Boolean(bridge.isFollowedLiveLoaded?.());
+  } catch (_) {
+    return false;
+  }
+}
+
+async function ensurePickerFollowedLiveReady(listEl) {
+  const parentLoaded = syncPickerStreamsFromParentSync();
+  if (!IS_POPOUT_WINDOW || parentLoaded) return;
+  if (!getActiveAccount()) return;
+  const now = Date.now();
+  if (state._pickerFollowedFetchedAt && now - state._pickerFollowedFetchedAt < 30_000) return;
+  if (listEl && !state.followedLive.length) {
+    listEl.innerHTML = `<div class="ms-picker-skel-grid">${renderSkeletonPickerHtml(6)}</div>`;
+  }
+  state._pickerFollowedFetchedAt = now;
+  try {
+    const freshLive = await invoke('fetch_followed_live');
+    if (Array.isArray(freshLive)) {
+      state.followedLive = freshLive;
+      state.followedLiveLoaded = true;
+      for (const s of freshLive) {
+        if (s?.avatar_url && s?.channel_login) cacheAvatarUrl(s.channel_login, s.avatar_url);
+      }
+    }
+  } catch (_) {}
+}
+
 async function renderMsPickerTabContent() {
   wireMsPickerScrollOnce();
+  syncPickerStreamsFromParentSync();
   $('msPickerTabs').querySelectorAll('.seg-btn').forEach((b) => {
     b.classList.toggle('active', b.dataset.ptab === state.msPickerTab);
   });
@@ -12868,7 +12934,19 @@ async function renderMsPickerTabContent() {
     }
   } else if (state.msPickerTab === 'followed') {
     state.msPickerCatGame = null;
-    const items = state.followedLive.filter((s) => msPickerNotInGrid(s) && matchesQ(s));
+    await ensurePickerFollowedLiveReady(listEl);
+    if (state.msPickerTab !== 'followed') return;
+    const curQ = ($('msPickerSearchInput')?.value || '').trim().toLowerCase();
+    const matchesCurQ = (s) => {
+      if (!curQ) return true;
+      return (
+        (s.channel_login || '').toLowerCase().includes(curQ) ||
+        (s.channel_name || '').toLowerCase().includes(curQ) ||
+        (s.game_name || '').toLowerCase().includes(curQ) ||
+        (s.title || '').toLowerCase().includes(curQ)
+      );
+    };
+    const items = state.followedLive.filter((s) => msPickerNotInGrid(s) && matchesCurQ(s));
     if (!items.length) {
       listEl.innerHTML = `<div style="grid-column:1/-1;color:var(--muted);font-size:12.5px;padding:12px 4px">${escapeHtml(t('ms_no_followed_picker'))}</div>`;
       return;
@@ -12924,7 +13002,8 @@ async function renderMsPickerTabContent() {
     renderMsPickerGamesGrid();
   } else if (state.msPickerTab === 'groups') {
     state.msPickerCatGame = null;
-    await loadMultiGroups();
+    await Promise.all([loadMultiGroups(), ensurePickerFollowedLiveReady(null)]);
+    if (state.msPickerTab !== 'groups') return;
     if (!state.msGroups.length) {
       listEl.innerHTML = `<div style="grid-column:1/-1;color:var(--muted);font-size:12.5px;padding:12px 4px">${escapeHtml(t('ms_no_groups_picker'))}</div>`;
       return;
@@ -23536,6 +23615,11 @@ function getActiveWatchingMap() {
         if (ov?.login) mark(ov.login, Boolean(ov.playing));
       }
     }
+    if (Array.isArray(tb.ms_tiles)) {
+      for (const mt of tb.ms_tiles) {
+        if (mt?.login) mark(mt.login, Boolean(mt.playing));
+      }
+    }
   }
 
   // 2) Multi-Stream tiles (when active in main window)
@@ -26331,6 +26415,7 @@ function bindTauriEvents() {
     state.dashTopClips = [];
     state.dashRecommended = [];
     state.followedLive = [];
+    state.followedLiveLoaded = false;
     state.followedOffline = [];
     state.coStreamMap = {};
     state.activeDrops = [];
@@ -32263,6 +32348,17 @@ function notifyTabMetaToParent(isFirstFrame = false) {
         login: String(p.login).toLowerCase(),
         playing: Boolean(p.videoEl && !p.videoEl.paused && !p.videoEl.ended),
       })),
+    ms_tiles: state.msActive
+      ? (state.msTiles || [])
+          .filter((t) => t && t.login)
+          .map((t) => {
+            const tv = t.isPrimary ? $('mainVideo') : t.videoEl;
+            return {
+              login: String(t.login).toLowerCase(),
+              playing: Boolean(tv && !tv.paused && !tv.ended),
+            };
+          })
+      : [],
     firstFrame: Boolean(isFirstFrame),
   });
 }
@@ -32382,6 +32478,10 @@ function initStreamTabsController() {
       const tb = (state.streamTabs || []).find((x) => x.id === tabId);
       return tb ? tb.session : null;
     },
+    getFollowedLive: () => state.followedLive || [],
+    isFollowedLiveLoaded: () => Boolean(state.followedLiveLoaded),
+    getTopStreams: () => state.topStreams || [],
+    getAvatarCache: () => state.avatarCache || {},
     syncMeta: (tabId, patch = {}) => {
       const tb = (state.streamTabs || []).find((x) => x.id === tabId);
       if (!tb) return;
@@ -32416,6 +32516,9 @@ function initStreamTabsController() {
       }
       if (Array.isArray(patch.pip_overlays)) {
         tb.pip_overlays = patch.pip_overlays;
+      }
+      if (Array.isArray(patch.ms_tiles)) {
+        tb.ms_tiles = patch.ms_tiles;
       }
       if (patch.firstFrame && state.pendingReturnPopoutId) {
         completeReturnFromPopoutHandoff();
