@@ -2764,14 +2764,16 @@ html.is-borderless-fs .chat-panel {
 .hud-quality-btn {
   display: inline-flex;
   align-items: center;
-  height: 30px;
-  padding: 0 7px;
-  border-radius: 6px;
+  justify-content: center;
+  height: 34px;
+  padding: 0 8px 1px;
+  border-radius: 5px;
   font-family: inherit;
   font-size: 12px;
   font-weight: 600;
+  line-height: 1;
   letter-spacing: 0.01em;
-  color: rgba(255, 255, 255, 0.9);
+  color: rgba(255, 255, 255, 0.92);
   background: transparent;
   font-variant-numeric: tabular-nums;
   transition: background 0.12s, color 0.12s;
@@ -3844,7 +3846,8 @@ html[data-theme="light"] .about-bio-text a { color: var(--accent); }
   align-items: center;
   justify-content: flex-end;
   gap: 11px;
-  padding-right: 2px;
+  padding-right: 0;
+  margin-top: 2px;
   min-height: 20px;
   white-space: nowrap;
   flex-shrink: 0;
@@ -3861,7 +3864,7 @@ html[data-theme="light"] .about-bio-text a { color: var(--accent); }
 }
 .meta-badge svg {
   display: block;
-  transform: translateY(-0.5px);
+  flex-shrink: 0;
 }
 .meta-badge.muted {
   color: rgba(239, 239, 241, 0.86);
