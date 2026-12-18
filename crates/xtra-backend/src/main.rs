@@ -91,6 +91,7 @@ struct LocalFollowDto {
     login: String,
     name: String,
     is_favorite: bool,
+    local_only: bool,
 }
 
 #[derive(Serialize)]
@@ -113,6 +114,8 @@ struct SearchAllPayload {
 #[derive(Serialize)]
 struct FollowStatusDto {
     following: bool,
+    following_twitch: bool,
+    following_local: bool,
     notifications_enabled: bool,
 }
 
@@ -455,13 +458,14 @@ async fn dispatch_command(
             let accounts = state.storage.list_accounts().unwrap_or_default();
             let local_follows = state
                 .storage
-                .list_local_follows()
+                .list_local_follows_detailed()
                 .unwrap_or_default()
                 .into_iter()
-                .map(|(login, name, is_favorite)| LocalFollowDto {
+                .map(|(login, name, _av, is_favorite, local_only)| LocalFollowDto {
                     login,
                     name,
                     is_favorite,
+                    local_only,
                 })
                 .collect();
             to_val(BootstrapPayload {
@@ -927,10 +931,11 @@ async fn dispatch_command(
             }
             let local_logins: Vec<String> = state
                 .storage
-                .list_local_follows()
+                .list_local_follows_detailed()
                 .unwrap_or_default()
                 .into_iter()
-                .map(|(l, _, _)| l)
+                .filter(|(_, _, _, _, local_only)| *local_only)
+                .map(|(l, _, _, _, _)| l)
                 .filter(|l| !results.iter().any(|s| s.channel_login.eq_ignore_ascii_case(l)))
                 .collect();
             if !local_logins.is_empty() {
@@ -1000,27 +1005,17 @@ async fn dispatch_command(
             if let Ok(true) = twitch.check_is_following(&channel_login).await {
                 return to_val(true);
             }
-            let local = state.storage.list_local_follows().unwrap_or_default();
-            to_val(
-                local
-                    .iter()
-                    .any(|(l, _, _)| l.eq_ignore_ascii_case(&channel_login)),
-            )
+            to_val(state.storage.is_local_only_follow(&channel_login))
         }
 
         "check_follow_status" => {
             let channel_login = req_str(&args, "channel_login")?;
             let twitch = state.twitch.read().clone();
-            if let Ok((true, notif)) = twitch.check_follow_and_notifications(&channel_login).await {
-                return to_val(FollowStatusDto {
-                    following: true,
-                    notifications_enabled: notif,
-                });
-            }
-            let local = state.storage.list_local_follows().unwrap_or_default();
-            let is_local = local
-                .iter()
-                .any(|(l, _, _)| l.eq_ignore_ascii_case(&channel_login));
+            let (twitch_following, twitch_notif) = twitch
+                .check_follow_and_notifications(&channel_login)
+                .await
+                .unwrap_or((false, false));
+            let is_local = state.storage.is_local_only_follow(&channel_login);
             let local_notif = state
                 .config
                 .read()
@@ -1029,8 +1024,14 @@ async fn dispatch_command(
                 .iter()
                 .any(|l| l.eq_ignore_ascii_case(&channel_login));
             to_val(FollowStatusDto {
-                following: is_local,
-                notifications_enabled: is_local && local_notif,
+                following: twitch_following || is_local,
+                following_twitch: twitch_following,
+                following_local: is_local,
+                notifications_enabled: if twitch_following {
+                    twitch_notif
+                } else {
+                    is_local && local_notif
+                },
             })
         }
 
@@ -1532,8 +1533,7 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
             let avatar_url = opt_str(&args, "avatar_url").unwrap_or_default();
             let currently_following = opt_bool(&args, "currently_following");
 
-            let existing = state.storage.list_local_follows().unwrap_or_default();
-            let local_has = existing.iter().any(|(l, _, _)| l.eq_ignore_ascii_case(&login));
+            let local_has = state.storage.is_local_only_follow(&login);
             let is_currently = currently_following.unwrap_or(local_has);
             let want_follow = !is_currently;
 
@@ -1544,8 +1544,9 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
                     cid = resolved_id;
                 }
             }
+            let mut twitch_mutated = false;
             if !cid.is_empty() {
-                twitch
+                twitch_mutated = twitch
                     .set_follow_channel(&cid, want_follow)
                     .await
                     .map_err(|e| e.to_string())?;
@@ -1556,7 +1557,63 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
                 );
             }
 
+            if !twitch_mutated {
+                // Guest mode / unauthenticated: persist as local follow
+                if want_follow {
+                    state
+                        .storage
+                        .follow_channel_local(&login, &cid, &name, &avatar_url)
+                        .map_err(|e| e.to_string())?;
+                } else {
+                    state
+                        .storage
+                        .unfollow_channel_local(&login)
+                        .map_err(|e| e.to_string())?;
+                }
+            } else if !want_follow && local_has {
+                // Keep clean state if unfollowing on Twitch and there was also an old mirrored local entry
+                let _ = state.storage.unfollow_channel_local(&login);
+            }
+            let out: Vec<LocalFollowDto> = state
+                .storage
+                .list_local_follows_detailed()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(login, name, _av, is_favorite, local_only)| LocalFollowDto {
+                    login,
+                    name,
+                    is_favorite,
+                    local_only,
+                })
+                .collect();
+            to_val(out)
+        }
+
+        "toggle_local_follow" => {
+            let login = req_str(&args, "login")?.trim().to_lowercase();
+            let mut cid = opt_str(&args, "channel_id").unwrap_or_default();
+            let mut name = opt_str(&args, "name").unwrap_or_else(|| login.clone());
+            let mut avatar_url = opt_str(&args, "avatar_url").unwrap_or_default();
+            let local_has = state.storage.is_local_only_follow(&login);
+            let want_follow = opt_bool(&args, "want_follow").unwrap_or(!local_has);
+
             if want_follow {
+                if cid.is_empty() || avatar_url.is_empty() {
+                    let twitch = state.twitch.read().clone();
+                    if let Ok((resolved_id, resolved_name, resolved_av)) =
+                        twitch.fetch_user_profile(&login).await
+                    {
+                        if cid.is_empty() {
+                            cid = resolved_id;
+                        }
+                        if name.eq_ignore_ascii_case(&login) && !resolved_name.is_empty() {
+                            name = resolved_name;
+                        }
+                        if avatar_url.is_empty() {
+                            avatar_url = resolved_av;
+                        }
+                    }
+                }
                 state
                     .storage
                     .follow_channel_local(&login, &cid, &name, &avatar_url)
@@ -1569,13 +1626,14 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
             }
             let out: Vec<LocalFollowDto> = state
                 .storage
-                .list_local_follows()
+                .list_local_follows_detailed()
                 .unwrap_or_default()
                 .into_iter()
-                .map(|(login, name, is_favorite)| LocalFollowDto {
+                .map(|(login, name, _av, is_favorite, local_only)| LocalFollowDto {
                     login,
                     name,
                     is_favorite,
+                    local_only,
                 })
                 .collect();
             to_val(out)
@@ -1763,8 +1821,11 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
                 twitch.fetch_personal_sidebar_sections(channel_login.as_deref()),
             );
             let mut followed_offline = off_res.unwrap_or_default();
-            if let Ok(local) = state.storage.list_local_follows() {
-                for (login, display_name, _is_fav) in local {
+            if let Ok(local) = state.storage.list_local_follows_detailed() {
+                for (login, display_name, avatar_url, _is_fav, local_only) in local {
+                    if !local_only {
+                        continue;
+                    }
                     if !followed_offline
                         .iter()
                         .any(|f| f.login.eq_ignore_ascii_case(&login))
@@ -1773,7 +1834,7 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
                             id: String::new(),
                             login,
                             display_name,
-                            avatar_url: String::new(),
+                            avatar_url,
                         });
                     }
                 }

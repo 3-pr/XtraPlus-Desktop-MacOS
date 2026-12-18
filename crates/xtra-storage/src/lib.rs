@@ -243,6 +243,11 @@ impl Storage {
                 ON stats_sent_messages (channel_login, sent_at_ms ASC, id ASC);
             ",
         )?;
+        // Idempotent migration: distinguish explicit local follows from favorite-only pins
+        let _ = conn.execute(
+            "ALTER TABLE local_channel_follows ADD COLUMN local_only INTEGER NOT NULL DEFAULT 1",
+            [],
+        );
         Ok(())
     }
 
@@ -325,9 +330,13 @@ impl Storage {
         let conn = self.conn.lock();
         let now = Utc::now().timestamp_millis();
         conn.execute(
-            "INSERT INTO local_channel_follows (channel_login, channel_id, channel_name, avatar_url, added_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(channel_login) DO UPDATE SET channel_name=excluded.channel_name, avatar_url=excluded.avatar_url",
+            "INSERT INTO local_channel_follows (channel_login, channel_id, channel_name, avatar_url, local_only, added_at_ms)
+             VALUES (?1, ?2, ?3, ?4, 1, ?5)
+             ON CONFLICT(channel_login) DO UPDATE SET
+               channel_id = CASE WHEN excluded.channel_id != '' THEN excluded.channel_id ELSE local_channel_follows.channel_id END,
+               channel_name = CASE WHEN excluded.channel_name != '' THEN excluded.channel_name ELSE local_channel_follows.channel_name END,
+               avatar_url = CASE WHEN excluded.avatar_url != '' THEN excluded.avatar_url ELSE local_channel_follows.avatar_url END,
+               local_only = 1",
             params![login.to_lowercase(), channel_id, name, avatar_url, now],
         )?;
         Ok(())
@@ -335,10 +344,25 @@ impl Storage {
 
     pub fn unfollow_channel_local(&self, login: &str) -> Result<()> {
         let conn = self.conn.lock();
-        conn.execute(
-            "DELETE FROM local_channel_follows WHERE channel_login = ?1",
-            params![login.to_lowercase()],
-        )?;
+        let lower = login.to_lowercase();
+        let is_fav: i64 = conn
+            .query_row(
+                "SELECT is_favorite FROM local_channel_follows WHERE channel_login = ?1",
+                params![&lower],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if is_fav != 0 {
+            conn.execute(
+                "UPDATE local_channel_follows SET local_only = 0 WHERE channel_login = ?1",
+                params![&lower],
+            )?;
+        } else {
+            conn.execute(
+                "DELETE FROM local_channel_follows WHERE channel_login = ?1",
+                params![&lower],
+            )?;
+        }
         Ok(())
     }
 
@@ -357,7 +381,7 @@ impl Storage {
             None => {
                 let now = Utc::now().timestamp_millis();
                 conn.execute(
-                    "INSERT INTO local_channel_follows (channel_login, channel_name, is_favorite, added_at_ms) VALUES (?1, ?2, 1, ?3)",
+                    "INSERT INTO local_channel_follows (channel_login, channel_name, is_favorite, local_only, added_at_ms) VALUES (?1, ?2, 1, 0, ?3)",
                     params![&lower, login, now],
                 )?;
                 return Ok(true);
@@ -379,6 +403,36 @@ impl Storage {
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0)))?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    pub fn list_local_follows_detailed(&self) -> Result<Vec<(String, String, String, bool, bool)>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT channel_login, channel_name, avatar_url, is_favorite, local_only FROM local_channel_follows ORDER BY is_favorite DESC, channel_name ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get::<_, i64>(3)? != 0,
+                    r.get::<_, i64>(4)? != 0,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn is_local_only_follow(&self, login: &str) -> bool {
+        let conn = self.conn.lock();
+        conn.query_row(
+            "SELECT local_only FROM local_channel_follows WHERE channel_login = ?1",
+            params![login.to_lowercase()],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|v| v != 0)
+        .unwrap_or(false)
     }
 
     // --- Per-streamer Volume (Twitch Guard) ---

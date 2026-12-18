@@ -14003,3 +14003,778 @@ html.is-tab-window .chat-panel.is-chat-overlay {
   height: var(--cov-h, 80%) !important;
   max-height: none !important;
 }
+
+/* ============================================================================
+   UI / UX Polish v2 (Preview) — Depth, Slide-Over Drawer, Borderless Cards,
+   Watch Bar Refinement, Unified Gear Menu, Sidebar Drop Zones & Local Follow
+   ============================================================================ */
+
+:root,
+html[data-theme="dark"] {
+  --bg: #0c0c11;
+  --surface: #13131b;
+  --surface-2: #1b1b25;
+  --surface-hover: #242433;
+  --border: rgba(255, 255, 255, 0.075);
+  --border-strong: rgba(255, 255, 255, 0.14);
+  --ui-shine: inset 0 1px 0 rgba(255, 255, 255, 0.055);
+}
+html[data-theme="amoled"] {
+  --ui-shine: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+html[data-theme="light"] {
+  --bg: #f4f5f8;
+  --surface: #ffffff;
+  --surface-2: #eceef4;
+  --surface-hover: #e2e5ee;
+  --ui-shine: inset 0 1px 0 rgba(255, 255, 255, 0.9);
+}
+
+html, body {
+  font-family: "Inter", "Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+}
+h1, h2, h3, .page-title, .section-title, .channel-name {
+  letter-spacing: -0.018em;
+}
+
+/* Soft, refined segmented controls (no harsh saturated blocks) */
+.segmented {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  box-shadow: var(--ui-shine);
+  padding: 3px;
+  border-radius: 10px;
+}
+.seg-btn {
+  border-radius: 7px;
+  font-weight: 550;
+  color: var(--text-2);
+  border: 1px solid transparent;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+.seg-btn:hover:not(.active) {
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--text);
+}
+html[data-theme="light"] .seg-btn:hover:not(.active) {
+  background: rgba(15, 23, 42, 0.05);
+}
+.seg-btn.active {
+  background: rgba(var(--accent-rgb), 0.16);
+  color: var(--accent-light);
+  border-color: rgba(var(--accent-rgb), 0.34);
+  font-weight: 650;
+}
+html[data-theme="light"] .seg-btn.active {
+  background: rgba(var(--accent-rgb), 0.13);
+  color: var(--accent);
+  border-color: rgba(var(--accent-rgb), 0.36);
+}
+
+/* Refined buttons with subtle top-edge sheen */
+.btn.primary {
+  box-shadow: 0 2px 10px rgba(var(--accent-rgb), 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.22);
+}
+.btn.secondary {
+  box-shadow: var(--ui-shine);
+}
+
+/* Sleeker Topbar & Integrated Browser-Style Stream Tabs */
+.topbar {
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+}
+.stream-tab-pill {
+  border-radius: 9px;
+  border: 1px solid transparent;
+  background: transparent;
+  transition: background 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
+}
+.stream-tab-pill:hover {
+  background: var(--surface-2);
+}
+.stream-tab-pill.active {
+  background: var(--surface-2);
+  border-color: var(--border);
+  box-shadow: var(--ui-shine), inset 0 -2px 0 var(--accent);
+}
+html[data-theme="light"] .stream-tab-pill.active {
+  background: #ffffff;
+  border-color: var(--border);
+  box-shadow: inset 0 -2px 0 var(--accent), 0 1px 6px rgba(15, 23, 42, 0.07);
+}
+.search-box {
+  border-radius: 99px;
+  border-color: var(--border);
+  box-shadow: var(--ui-shine);
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+.search-box:focus-within {
+  border-color: rgba(var(--accent-rgb), 0.55);
+}
+
+/* Watch Channel Bar: separated Adblock status pill + unified display-mode segmented bar */
+.channel-action-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  background: transparent !important;
+  border: none !important;
+  border-radius: 0 !important;
+  overflow: visible !important;
+}
+.cag-adblock-pill {
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 99px !important;
+  border: 1px solid var(--border-strong) !important;
+  background: var(--surface-2);
+  box-shadow: var(--ui-shine);
+  font-size: 12px;
+  font-weight: 650;
+}
+.cag-adblock-pill.ab-active {
+  background: rgba(34, 197, 94, 0.12);
+  border-color: rgba(34, 197, 94, 0.34) !important;
+  color: #4ade80;
+}
+html[data-theme="light"] .cag-adblock-pill.ab-active {
+  background: rgba(22, 163, 74, 0.1);
+  border-color: rgba(22, 163, 74, 0.34) !important;
+  color: #15803d;
+}
+.cag-adblock-pill.ab-active:hover {
+  background: rgba(34, 197, 94, 0.2);
+}
+.cag-mode-seg {
+  display: inline-flex;
+  align-items: stretch;
+  border-radius: 10px;
+  overflow: hidden;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  box-shadow: var(--ui-shine);
+}
+html[data-theme="light"] .cag-mode-seg {
+  background: rgba(15, 23, 42, 0.04);
+}
+.cag-mode-seg .cag-btn {
+  height: 32px;
+  border-right: 1px solid var(--border);
+}
+.cag-mode-seg .cag-btn:last-child {
+  border-right: none;
+}
+
+/* Local Follow Button & Discrete Sidebar/Following Pill */
+.ch-icon-btn.local-followed,
+.ch-icon-group .ch-icon-btn.local-followed {
+  color: var(--accent-light);
+  background: rgba(var(--accent-rgb), 0.16);
+  border-color: rgba(var(--accent-rgb), 0.34);
+}
+.ch-icon-btn.local-followed:hover,
+.ch-icon-group .ch-icon-btn.local-followed:hover {
+  background: rgba(var(--accent-rgb), 0.24);
+}
+html[data-theme="light"] .ch-icon-btn.local-followed,
+html[data-theme="light"] .ch-icon-group .ch-icon-btn.local-followed {
+  color: var(--accent);
+}
+.local-follow-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 5px;
+  margin-left: 4px;
+  border-radius: 99px;
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+  background: rgba(var(--accent-rgb), 0.14);
+  border: 1px solid rgba(var(--accent-rgb), 0.3);
+  color: var(--accent-light);
+  flex-shrink: 0;
+  line-height: 1.35;
+}
+html[data-theme="light"] .local-follow-pill {
+  color: var(--accent);
+}
+
+/* Unified Player Settings Gear Popover (matches XtraPlus Design System) */
+.player-settings-popover {
+  background: var(--surface) !important;
+  border: 1px solid var(--border-strong) !important;
+  border-radius: 12px !important;
+  padding: 8px !important;
+  box-shadow: 0 16px 42px rgba(0, 0, 0, 0.62), var(--ui-shine) !important;
+  color: var(--text) !important;
+  font-family: inherit !important;
+  animation: xpPopIn 140ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.player-settings-popover .ps-row,
+.player-settings-popover .ps-close-row,
+.player-settings-popover .ps-radio-row {
+  border-radius: 8px;
+  color: var(--text);
+  transition: background 0.12s ease;
+}
+.player-settings-popover .ps-row:hover,
+.player-settings-popover .ps-close-row:hover,
+.player-settings-popover .ps-radio-row:hover {
+  background: var(--surface-hover);
+}
+.player-settings-popover .ps-val-wrap {
+  color: var(--text-2);
+}
+.player-settings-popover .ps-back-btn {
+  border-radius: 8px;
+  background: var(--surface-2);
+  color: var(--text);
+}
+.player-settings-popover .ps-back-btn:hover {
+  background: var(--surface-hover);
+}
+.player-settings-popover .ps-section-title {
+  color: var(--text-2);
+  border-bottom-color: var(--border);
+}
+
+/* Borderless Modern Video Cards (Home / Popular / Following / Browse / VODs / Clips) */
+.stream-card {
+  background: transparent !important;
+  border: none !important;
+  border-radius: 0 !important;
+  overflow: visible !important;
+  transition: none !important;
+}
+.stream-card:hover,
+.stream-card.ctx-open {
+  transform: none !important;
+  border-color: transparent !important;
+}
+.stream-card .thumb-wrap {
+  border-radius: 11px;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.24);
+  transition: box-shadow 0.18s ease, transform 0.18s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.stream-card:hover .thumb-wrap,
+.stream-card.ctx-open .thumb-wrap {
+  box-shadow: 0 0 0 2px var(--accent), 0 10px 24px rgba(0, 0, 0, 0.36);
+}
+.stream-card .thumb-img {
+  transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.stream-card:hover .thumb-img {
+  transform: scale(1.035);
+}
+.stream-card .card-body {
+  padding: 9px 2px 2px !important;
+}
+.stream-card .card-title {
+  font-weight: 620;
+  line-height: 1.32;
+  letter-spacing: -0.01em;
+}
+.stream-card:hover .card-title {
+  color: var(--text);
+}
+.stream-card .badge-dark {
+  background: rgba(10, 10, 16, 0.8);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 6px;
+}
+.stream-card .badge-live {
+  border-radius: 6px;
+}
+.stream-card .thumb-action-btn {
+  background: rgba(12, 12, 18, 0.86);
+  border: 1px solid rgba(255, 255, 255, 0.15);
+  border-radius: 7px;
+  transition: background 0.12s ease, transform 0.12s ease, border-color 0.12s ease;
+}
+.stream-card .thumb-action-btn:hover {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+  transform: translateY(-1px);
+}
+
+/* Lightweight GPU-only Entrance Micro-Animations for Menus & Modals */
+@keyframes xpPopIn {
+  from { opacity: 0; transform: translateY(5px) scale(0.98); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+@keyframes msDrawerSlideIn {
+  from { opacity: 0; transform: translateX(26px); }
+  to { opacity: 1; transform: translateX(0); }
+}
+.stream-ctx-menu:not(.hidden),
+.ab-popover:not(.hidden),
+.account-dropdown:not(.hidden) {
+  animation: xpPopIn 130ms cubic-bezier(0.22, 1, 0.36, 1);
+  box-shadow: var(--shadow), var(--ui-shine);
+}
+.modal-backdrop:not(.hidden):not(.ms-drawer-backdrop) .modal-card {
+  animation: xpPopIn 150ms cubic-bezier(0.22, 1, 0.36, 1);
+  box-shadow: var(--shadow), var(--ui-shine);
+}
+
+/* Slide-Over Right Drawer for Superposer & Multi-Stream (Video stays visible!) */
+.ms-drawer-backdrop {
+  justify-content: flex-end !important;
+  align-items: stretch !important;
+  padding: 0 !important;
+  background: rgba(6, 7, 12, 0.38) !important;
+}
+html[data-theme="light"] .ms-drawer-backdrop {
+  background: rgba(15, 23, 42, 0.24) !important;
+}
+.ms-drawer-panel {
+  width: min(430px, 94vw) !important;
+  max-width: 430px !important;
+  height: 100% !important;
+  max-height: 100% !important;
+  border-radius: 0 !important;
+  border: none !important;
+  border-left: 1px solid var(--border-strong) !important;
+  box-shadow: -18px 0 46px rgba(0, 0, 0, 0.52), var(--ui-shine) !important;
+  display: flex;
+  flex-direction: column;
+  animation: msDrawerSlideIn 170ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.ms-drawer-panel .ms-picker-head {
+  flex-shrink: 0;
+  border-bottom: 1px solid var(--border);
+}
+.ms-drawer-top {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 11px 14px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+}
+.ms-mode-switch {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  box-shadow: var(--ui-shine);
+}
+.ms-mode-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 7px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-2);
+  border: 1px solid transparent;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+.ms-mode-btn:hover:not(.active) {
+  color: var(--text);
+  background: rgba(255, 255, 255, 0.04);
+}
+.ms-mode-btn.active {
+  background: rgba(var(--accent-rgb), 0.16);
+  color: var(--accent-light);
+  border-color: rgba(var(--accent-rgb), 0.34);
+}
+html[data-theme="light"] .ms-mode-btn.active {
+  color: var(--accent);
+}
+.ms-drawer-top .ms-picker-search-wrap {
+  max-width: none !important;
+  min-width: 0 !important;
+  width: 100%;
+}
+.ms-drawer-top .ms-picker-search-wrap input {
+  height: 36px;
+  border-radius: 10px;
+}
+.ms-drawer-tabs {
+  width: 100%;
+  display: flex;
+  overflow-x: auto;
+  gap: 2px;
+}
+.ms-drawer-tabs .seg-btn {
+  flex: 1 1 auto;
+  white-space: nowrap;
+  font-size: 12px;
+  padding: 5px 8px;
+}
+.ms-drawer-panel .ms-picker-context-bar {
+  flex-shrink: 0;
+  border-radius: 0;
+  border-left: none;
+  border-right: none;
+  border-top: none;
+  padding: 9px 14px;
+  background: var(--bg);
+}
+.ms-ov-ctrl-head {
+  width: 100%;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  margin-bottom: 5px;
+}
+.ms-ov-ctrl-list {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.ms-ov-ctrl-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 9px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+}
+.ms-ov-ctrl-l {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.ms-ov-ctrl-l img,
+.ms-ov-ctrl-av-ph {
+  width: 22px;
+  height: 22px;
+  border-radius: 99px;
+  object-fit: cover;
+  background: var(--surface-hover);
+  flex-shrink: 0;
+}
+.ms-ov-ctrl-name {
+  font-size: 12.5px;
+  font-weight: 650;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ms-ov-ctrl-r {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.ms-ov-ctrl-btn {
+  height: 26px;
+  min-width: 26px;
+  padding: 0 7px;
+  border-radius: 7px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-2);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  transition: background 0.12s ease, color 0.12s ease;
+}
+.ms-ov-ctrl-btn:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+.ms-ov-ctrl-btn.is-swap {
+  color: var(--accent-light);
+}
+html[data-theme="light"] .ms-ov-ctrl-btn.is-swap {
+  color: var(--accent);
+}
+.ms-ov-ctrl-btn.is-muted {
+  color: #f87171;
+  background: rgba(239, 68, 68, 0.14);
+  border-color: rgba(239, 68, 68, 0.3);
+}
+.ms-ov-ctrl-btn.is-close:hover {
+  background: rgba(239, 68, 68, 0.22);
+  color: #f87171;
+  border-color: rgba(239, 68, 68, 0.35);
+}
+
+/* Compact Horizontal Stream Rows inside the Drawer (zero cramped 3-col cards!) */
+.ms-drawer-panel .ms-picker-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  padding: 10px 14px 14px !important;
+  overflow-y: auto;
+}
+.ms-drawer-panel .picker-grid {
+  grid-template-columns: 1fr !important;
+  gap: 7px !important;
+}
+.ms-drawer-panel .picker-card {
+  flex-direction: row !important;
+  align-items: center;
+  gap: 10px;
+  padding: 7px;
+  border-radius: 11px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  outline: none;
+}
+.ms-drawer-panel .picker-card:hover,
+.ms-drawer-panel .picker-card:focus-visible {
+  border-color: rgba(var(--accent-rgb), 0.55);
+  background: var(--surface-hover);
+  transform: none;
+}
+.ms-drawer-panel .picker-card.checked {
+  border-color: var(--accent);
+  background: rgba(var(--accent-rgb), 0.13);
+}
+.ms-drawer-panel .picker-card-thumb-wrap {
+  width: 104px;
+  flex-shrink: 0;
+  border-radius: 7px;
+  aspect-ratio: 16 / 9;
+}
+.ms-drawer-panel .picker-card-info {
+  flex: 1;
+  min-width: 0;
+  padding: 0 !important;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.ms-drawer-panel .picker-card-meta {
+  min-width: 0;
+  flex: 1;
+}
+.ms-drawer-panel .picker-card-head-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.ms-drawer-panel .picker-card-head-row .follow-avatar {
+  width: 18px;
+  height: 18px;
+  flex-shrink: 0;
+}
+.ms-drawer-panel .picker-card-name {
+  font-size: 12.5px;
+  font-weight: 650;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ms-drawer-panel .picker-card-game {
+  font-size: 11.5px;
+  color: var(--accent-light);
+  margin-top: 1px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+html[data-theme="light"] .ms-drawer-panel .picker-card-game {
+  color: var(--accent);
+}
+.ms-drawer-panel .picker-card-title {
+  font-size: 11px;
+  color: var(--muted);
+  margin-top: 1px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.picker-card-act {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--text-2);
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+.picker-card:hover .picker-card-act {
+  border-color: rgba(var(--accent-rgb), 0.45);
+  color: var(--accent-light);
+}
+.picker-card.checked .picker-card-act {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+
+/* Unified Search Section Headers & Category Breadcrumb */
+.ms-search-sec-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+  padding: 6px 2px 2px;
+}
+.ms-search-sec-hdr:first-child { padding-top: 0; }
+.ms-search-sec-cnt {
+  font-variant-numeric: tabular-nums;
+  color: var(--text-2);
+}
+.ms-search-empty-inline {
+  font-size: 12px;
+  color: var(--muted);
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--surface-2);
+}
+.ms-picker-breadcrumb {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 2px 6px !important;
+  background: transparent !important;
+  border: none !important;
+}
+.ms-bc-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 8px;
+  border-radius: 7px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--accent-light);
+  background: rgba(var(--accent-rgb), 0.12);
+}
+html[data-theme="light"] .ms-bc-btn { color: var(--accent); }
+.ms-bc-btn:hover { background: rgba(var(--accent-rgb), 0.2); }
+.ms-bc-sep { color: var(--muted); font-size: 13px; }
+.ms-bc-cur { font-size: 12.5px; font-weight: 700; color: var(--text); }
+
+/* Drawer Multi-Stream Footer with Quick Layout Picker */
+.ms-drawer-footer {
+  flex-shrink: 0;
+  flex-direction: column !important;
+  align-items: stretch !important;
+  gap: 10px !important;
+  padding: 11px 14px 13px !important;
+  border-top: 1px solid var(--border);
+  background: var(--bg);
+}
+.ms-drawer-layout-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.ms-drawer-layout-lbl {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--muted);
+}
+.ms-drawer-layout-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+}
+.ms-dl-btn {
+  padding: 4px 8px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-2);
+  transition: background 0.12s ease, color 0.12s ease;
+}
+.ms-dl-btn:hover { color: var(--text); }
+.ms-dl-btn.active {
+  background: rgba(var(--accent-rgb), 0.18);
+  color: var(--accent-light);
+}
+html[data-theme="light"] .ms-dl-btn.active { color: var(--accent); }
+.ms-drawer-footer-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+/* Sidebar -> Player Drag & Drop Overlay (Superposer | Multi-Stream) */
+.stream-drop-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 60;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 16px;
+  padding: 22px;
+  background: rgba(8, 9, 14, 0.78);
+  animation: xpPopIn 130ms ease;
+}
+.sdo-zone {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 24px;
+  text-align: center;
+  border-radius: 18px;
+  border: 2px dashed rgba(255, 255, 255, 0.24);
+  background: rgba(255, 255, 255, 0.04);
+  color: #f4f4f8;
+  transition: background 0.14s ease, border-color 0.14s ease, transform 0.14s ease;
+}
+.sdo-zone.drag-over {
+  background: rgba(var(--accent-rgb), 0.24);
+  border-color: var(--accent);
+  transform: scale(1.015);
+}
+.sdo-ico {
+  width: 54px;
+  height: 54px;
+  border-radius: 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(var(--accent-rgb), 0.18);
+  color: var(--accent-light);
+  border: 1px solid rgba(var(--accent-rgb), 0.35);
+}
+.sdo-title {
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+}
+.sdo-sub {
+  font-size: 12.5px;
+  color: rgba(244, 244, 248, 0.74);
+  max-width: 280px;
+}
+
+/* Keep sharp/round radius personalization coherent with borderless cards */
+html[data-radius="sharp"] .stream-card .thumb-wrap { border-radius: 4px !important; }
+html[data-radius="round"] .stream-card .thumb-wrap { border-radius: 15px !important; }
+

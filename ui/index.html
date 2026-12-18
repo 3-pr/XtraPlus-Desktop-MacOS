@@ -107,6 +107,18 @@
       <!-- Main Viewport -->
       <main id="mainContent" class="main-content">
         <div id="streamTabsStage" class="stream-tabs-stage is-bg" aria-live="off"></div>
+        <div id="streamDropOverlay" class="stream-drop-overlay hidden" aria-hidden="true">
+          <div class="sdo-zone" data-drop-act="pip">
+            <div class="sdo-ico" id="sdoIcoPip"></div>
+            <div class="sdo-title" data-i18n="sdo_drop_pip_title">Déposer pour Superposer</div>
+            <div class="sdo-sub" data-i18n="sdo_drop_pip_sub">Affiche ce live en fenêtre flottante par-dessus le lecteur</div>
+          </div>
+          <div class="sdo-zone" data-drop-act="multi">
+            <div class="sdo-ico" id="sdoIcoMulti"></div>
+            <div class="sdo-title" data-i18n="sdo_drop_multi_title">Déposer en Multi-Stream</div>
+            <div class="sdo-sub" data-i18n="sdo_drop_multi_sub">Lance ou ajoute ce live à la grille Multi-Stream</div>
+          </div>
+        </div>
         <!-- CUSTOMIZABLE XTRAPLUS HOME DASHBOARD VIEW -->
         <section id="view-dashboard" class="view-section active">
           <div class="page-header">
@@ -541,15 +553,18 @@
                       <span id="watchCollabInline" class="ch-collab-inline hidden"></span>
                       <div class="ch-icon-group">
                         <button id="btnWatchFollow" class="ch-icon-btn" data-i18n-title="tt_follow" title="Follow channel"></button>
+                        <button id="btnWatchLocalFollow" class="ch-icon-btn hidden" data-i18n-title="tt_local_follow" title="Local follow"></button>
                         <button id="btnWatchBell" class="ch-icon-btn" data-i18n-title="tt_bell_off" title="Enable live notifications"></button>
                         <button id="btnWatchFavorite" class="ch-icon-btn" data-i18n-title="tt_fav_pin" title="Pin as favorite"></button>
                       </div>
                     </div>
                     <div class="channel-action-group">
-                      <button id="btnWatchAdblock" class="cag-btn" data-i18n-title="ab_pop_title" title="Ad Blocker & Proxies"></button>
-                      <button id="btnWatchMulti" class="cag-btn"></button>
-                      <button id="btnWatchPipOverlay" class="cag-btn" data-i18n-title="tt_pip_overlay" title="Add floating PiP stream over player (max 2)"></button>
-                      <button id="btnWatchPopout" class="cag-btn" data-i18n-title="tt_popout_window" title="Open stream in a separate window"></button>
+                      <button id="btnWatchAdblock" class="cag-btn cag-adblock-pill" data-i18n-title="ab_pop_title" title="Ad Blocker & Proxies"></button>
+                      <div class="cag-mode-seg">
+                        <button id="btnWatchMulti" class="cag-btn"></button>
+                        <button id="btnWatchPipOverlay" class="cag-btn" data-i18n-title="tt_pip_overlay" title="Add floating PiP stream over player (max 2)"></button>
+                        <button id="btnWatchPopout" class="cag-btn" data-i18n-title="tt_popout_window" title="Open stream in a separate window"></button>
+                      </div>
                     </div>
                   </div>
                   <div class="channel-row-mid">
@@ -912,9 +927,9 @@
       </div>
     </div>
 
-    <!-- Visual Multi-Stream & Superposer Stream Picker Modal -->
-    <div id="msPickerModal" class="modal-backdrop hidden">
-      <div class="modal-card ms-picker-modal-card">
+    <!-- Slide-Over Multi-Stream & Superposer Drawer (keeps video visible!) -->
+    <div id="msPickerModal" class="modal-backdrop ms-drawer-backdrop hidden">
+      <div class="modal-card ms-picker-modal-card ms-drawer-panel">
         <div class="modal-header ms-picker-head">
           <div class="ms-picker-head-l">
             <span id="msPickerHeadIco" class="ms-picker-head-ico"></span>
@@ -928,29 +943,44 @@
           </div>
           <button id="btnCloseMsPicker" class="icon-btn small"></button>
         </div>
-        <div class="modal-body ms-picker-body">
-          <div class="ms-picker-bar">
-            <div class="segmented" id="msPickerTabs">
-              <button type="button" data-ptab="together" class="seg-btn hidden" id="msPickerTabTogether" data-i18n="together_tab">Ensemble</button>
-              <button type="button" data-ptab="followed" class="seg-btn active" data-i18n="nav_following">Suivis</button>
-              <button type="button" data-ptab="recommended" class="seg-btn" data-i18n="sort_relevance">Recommandés</button>
-              <button type="button" data-ptab="browse" class="seg-btn" data-i18n="nav_browse">Parcourir</button>
-              <button type="button" data-ptab="groups" class="seg-btn" data-i18n="ms_groups">Groupes</button>
-            </div>
-            <form id="msPickerSearchForm" class="ms-picker-search-wrap">
-              <span id="msPickerSearchIco" class="ms-picker-search-ico"></span>
-              <input id="msPickerSearchInput" type="text" data-i18n-placeholder="ms_picker_search" placeholder="Filtrer ou rechercher un live…" autocomplete="off" />
-              <button type="button" id="btnMsPickerSearchClear" class="ms-picker-search-clear hidden" data-i18n-title="ep_clear" title="Clear">×</button>
-            </form>
+        <div class="ms-drawer-top">
+          <div id="msPickerModeSwitch" class="ms-mode-switch">
+            <button type="button" data-pmode="pip" class="ms-mode-btn" id="btnMsModePip"></button>
+            <button type="button" data-pmode="multi" class="ms-mode-btn" id="btnMsModeMulti"></button>
           </div>
-          <div id="msPickerContextBar" class="ms-picker-context-bar hidden"></div>
+          <form id="msPickerSearchForm" class="ms-picker-search-wrap">
+            <span id="msPickerSearchIco" class="ms-picker-search-ico"></span>
+            <input id="msPickerSearchInput" type="text" data-i18n-placeholder="ms_picker_search" placeholder="Filtrer ou rechercher un live…" autocomplete="off" />
+            <button type="button" id="btnMsPickerSearchClear" class="ms-picker-search-clear hidden" data-i18n-title="ep_clear" title="Clear">×</button>
+          </form>
+          <div class="segmented ms-drawer-tabs" id="msPickerTabs">
+            <button type="button" data-ptab="together" class="seg-btn hidden" id="msPickerTabTogether" data-i18n="together_tab">Ensemble</button>
+            <button type="button" data-ptab="followed" class="seg-btn active" data-i18n="nav_following">Suivis</button>
+            <button type="button" data-ptab="recommended" class="seg-btn" data-i18n="sort_relevance">Recommandés</button>
+            <button type="button" data-ptab="browse" class="seg-btn" data-i18n="nav_browse">Parcourir</button>
+            <button type="button" data-ptab="groups" class="seg-btn" data-i18n="ms_groups">Groupes</button>
+          </div>
+        </div>
+        <div id="msPickerContextBar" class="ms-picker-context-bar hidden"></div>
+        <div class="modal-body ms-picker-body">
           <div id="msPickerList" class="picker-grid"></div>
         </div>
-        <div id="msPickerFooter" class="modal-footer hidden">
-          <span id="msPickerSelCount" class="ms-picker-sel-count">0</span>
-          <div class="toolbar-group">
-            <button type="button" id="btnMsPickerClear" class="btn secondary small" data-i18n="ms_clear_sel">Tout décocher</button>
-            <button type="button" id="btnMsPickerConfirm" class="btn primary small" data-i18n="ms_confirm_sel">Ajouter la sélection</button>
+        <div id="msPickerFooter" class="modal-footer ms-drawer-footer hidden">
+          <div id="msPickerLayoutRow" class="ms-drawer-layout-row">
+            <span class="ms-drawer-layout-lbl" data-i18n="ms_layout_lbl">Disposition</span>
+            <div class="ms-drawer-layout-seg" id="msPickerLayoutPick">
+              <button type="button" data-mlay="auto" class="ms-dl-btn active">Auto</button>
+              <button type="button" data-mlay="side" class="ms-dl-btn" data-i18n="ms_lay_side">Côte à côte</button>
+              <button type="button" data-mlay="focus" class="ms-dl-btn">Focus</button>
+              <button type="button" data-mlay="cinema" class="ms-dl-btn" data-i18n="ms_lay_cinema">Cinéma</button>
+            </div>
+          </div>
+          <div class="ms-drawer-footer-actions">
+            <span id="msPickerSelCount" class="ms-picker-sel-count">0</span>
+            <div class="toolbar-group">
+              <button type="button" id="btnMsPickerClear" class="btn secondary small" data-i18n="ms_clear_sel">Tout décocher</button>
+              <button type="button" id="btnMsPickerConfirm" class="btn primary small" data-i18n="ms_confirm_sel">Ajouter la sélection</button>
+            </div>
           </div>
         </div>
       </div>

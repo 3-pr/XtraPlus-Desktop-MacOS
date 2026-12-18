@@ -65,7 +65,7 @@ export const Icons = {
   layoutCinema: (s = 15) => svg('<rect x="3" y="3.5" width="18" height="11" rx="1.5"/><rect x="3" y="16.5" width="5" height="4" rx="1"/><rect x="9.5" y="16.5" width="5" height="4" rx="1"/><rect x="16" y="16.5" width="5" height="4" rx="1"/>', s),
   layoutSide: (s = 15) => svg('<rect x="3" y="4" width="8" height="16" rx="1.5"/><rect x="13" y="4" width="8" height="16" rx="1.5"/>', s),
   stopCircle: (s = 15) => svg('<circle cx="12" cy="12" r="9"/><rect x="9" y="9" width="6" height="6" rx="1" fill="currentColor" stroke="none"/>', s),
-  bookmark: (s = 15) => svg('<path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/>', s),
+  bookmark: (s = 15, filled = false) => svg(`<path ${filled ? 'fill="currentColor"' : ''} d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/>`, s),
   pin: (s = 14) => svg('<polygon points="12 2 15 8.5 22 9.3 17 14 18.2 21 12 17.6 5.8 21 7 14 2 9.3 9 8.5 12 2"/>', s),
   logOut: (s = 15) => svg('<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/>', s),
   reply: (s = 13) => svg('<polyline points="9 17 4 12 9 7"/><path d="M20 18v-2a4 4 0 0 0-4-4H4"/>', s),

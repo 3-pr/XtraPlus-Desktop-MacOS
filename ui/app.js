@@ -106,6 +106,7 @@ const state = {
   // Watch & Player
   activeStream: null,
   followingActiveChannel: false,
+  localFollowingActiveChannel: false,
   notifyingActiveChannel: false,
   seenLiveStreamIds: null,
   isVod: false,
@@ -864,6 +865,12 @@ async function init() {
         togglePip: () => {
           $('btnPip')?.click();
         },
+        addPipOverlay: (nextStream) => {
+          if (nextStream?.channel_login) addPipOverlayStream(nextStream);
+        },
+        enterMultiStream: (nextStream) => {
+          if (nextStream?.channel_login) enterMultiStreamWith(nextStream, true);
+        },
         getActiveVideoElement: () => {
           return state.swapBackupActive && $('backupVideo') ? $('backupVideo') : $('mainVideo');
         },
@@ -989,6 +996,7 @@ async function init() {
   }
   initResponsiveLayoutObservers();
   initStreamTabsController();
+  initSidebarStreamDropOverlay();
   const startPage = state.config.ui.startup_page || 'dashboard';
   navigate(['dashboard', 'home', 'following', 'browse'].includes(startPage) ? startPage : 'dashboard');
 
@@ -1213,6 +1221,8 @@ function mountStaticIcons() {
   $('btnMiniClose').innerHTML = Icons.x(13);
   $('btnCloseMsPicker').innerHTML = Icons.x(15);
   if ($('msPickerSearchIco')) $('msPickerSearchIco').innerHTML = Icons.search(14);
+  if ($('sdoIcoPip')) $('sdoIcoPip').innerHTML = Icons.pipOverlay(26);
+  if ($('sdoIcoMulti')) $('sdoIcoMulti').innerHTML = Icons.grid(26);
   $('btnDiagMark').innerHTML = `${Icons.flag(14)}<span>${t('logs_mark')}</span>`;
   $('btnDiagCopy').innerHTML = `${Icons.copy(14)}<span>${t('logs_copy')}</span>`;
   $('btnDiagExport').innerHTML = `${Icons.download(14)}<span>${t('logs_export')}</span>`;
@@ -3661,11 +3671,16 @@ async function loadSimilarChannelsForActive() {
   } catch (_) {}
 }
 
+function isLocalOnlyFollowed(login) {
+  const low = String(login || '').trim().toLowerCase();
+  return Boolean(low && (state.localFollows || []).some((f) => (f.login || '').toLowerCase() === low && f.local_only !== false));
+}
+
 function isKnownFollowed(login) {
   const low = (login || '').toLowerCase();
   return (
     state.followedLive.some((s) => s.channel_login.toLowerCase() === low) ||
-    state.localFollows.some((f) => f.login.toLowerCase() === low)
+    isLocalOnlyFollowed(low)
   );
 }
 
@@ -3675,15 +3690,24 @@ async function refreshActiveFollowState() {
   const low = login.toLowerCase();
   const liveMatch = state.followedLive.find((s) => s.channel_login.toLowerCase() === low);
   const localNotifs = (state.config?.ui?.notified_channels || []).some((l) => l.toLowerCase() === low);
+  const loggedIn = Boolean(getActiveAccount());
   // Immediate optimistic value from sidebar followedLive/localFollows
-  state.followingActiveChannel = isKnownFollowed(login);
-  state.notifyingActiveChannel = Boolean(liveMatch?.notifications_enabled || (state.followingActiveChannel && localNotifs));
+  state.localFollowingActiveChannel = isLocalOnlyFollowed(low);
+  state.followingActiveChannel = loggedIn
+    ? Boolean(liveMatch && !state.localFollowingActiveChannel)
+    : state.localFollowingActiveChannel;
+  state.notifyingActiveChannel = Boolean(
+    liveMatch?.notifications_enabled || ((state.followingActiveChannel || state.localFollowingActiveChannel) && localNotifs)
+  );
   updateWatchFollowBtn();
-  // Authoritative check against Twitch account (follow + live notification bell)
+  // Authoritative check against Twitch account + local SQLite follows
   try {
     const res = await invoke('check_follow_status', { channelLogin: login });
     if (state.activeStream && state.activeStream.channel_login === login) {
-      state.followingActiveChannel = Boolean(res?.following);
+      const fLocal = Boolean(res?.following_local);
+      const fTwitch = Boolean(res?.following_twitch);
+      state.localFollowingActiveChannel = fLocal;
+      state.followingActiveChannel = loggedIn ? fTwitch : Boolean(res?.following);
       state.notifyingActiveChannel = Boolean(res?.notifications_enabled);
       updateWatchFollowBtn();
     }
@@ -3735,8 +3759,31 @@ function hideSidebarHoverPreview() {
 function bindSidebarHoverPreview(btn, stream) {
   if (!btn || !stream || !stream.channel_login) return;
   btn._sbStream = stream;
+  if (!IS_POPOUT_WINDOW && stream.is_live !== false) {
+    btn.draggable = true;
+  }
   if (btn._sbPreviewBound) return;
   btn._sbPreviewBound = true;
+  if (!IS_POPOUT_WINDOW) {
+    btn.addEventListener('dragstart', (e) => {
+      const s = btn._sbStream;
+      if (!s || s.is_live === false || !hasActiveWatchTargetForShortcut()) {
+        e.preventDefault();
+        return;
+      }
+      hideSidebarHoverPreview();
+      state._draggedSidebarStream = s;
+      try {
+        e.dataTransfer.effectAllowed = 'copy';
+        e.dataTransfer.setData('text/plain', s.channel_login);
+      } catch (_) {}
+      showSidebarStreamDropOverlay();
+    });
+    btn.addEventListener('dragend', () => {
+      state._draggedSidebarStream = null;
+      hideSidebarStreamDropOverlay();
+    });
+  }
   btn.addEventListener('contextmenu', (e) => {
     const s = btn._sbStream;
     if (!s) return;
@@ -3926,7 +3973,9 @@ function renderSidebarFollows() {
       }
       // Match Twitch sidebar: show each channel's own real viewer count (combined breakdown stays on hover & watch bar!)
       const viewersTxt = fmtCompact(s.viewer_count || 0);
-      const metaSig = `${s.channel_name}|${fav ? 1 : 0}|${coCount}|${hasPop ? 1 : 0}|${miniAv}|${extraHtml}`;
+      const isLoc = Boolean(getActiveAccount() && isLocalOnlyFollowed(low));
+      const locTag = isLoc ? `<span class="local-follow-pill" title="${escapeHtml(t('local_follow_badge_tip'))}">${escapeHtml(t('local_follow_badge'))}</span>` : '';
+      const metaSig = `${s.channel_name}|${fav ? 1 : 0}|${isLoc ? 1 : 0}|${coCount}|${hasPop ? 1 : 0}|${miniAv}|${extraHtml}`;
 
       let btn = existingByKey.get(key);
       if (btn) {
@@ -3954,7 +4003,7 @@ function renderSidebarFollows() {
           }
           const nameEl = btn.querySelector('.follow-name');
           if (nameEl) {
-            nameEl.innerHTML = `${fav ? `<span class="follow-fav-star">${Icons.starFilled(12)}</span>` : ''}<span class="follow-name-txt">${escapeHtml(s.channel_name)}</span>${coCount > 0 ? `<span class="sb-collab-plus">+${coCount}</span>` : ''}${hasPop ? `<span class="sb-popout-badge" title="${escapeHtml(t('popout_in_window_badge'))}">${Icons.externalLink(11)}</span>` : ''}`;
+            nameEl.innerHTML = `${fav ? `<span class="follow-fav-star">${Icons.starFilled(12)}</span>` : ''}<span class="follow-name-txt">${escapeHtml(s.channel_name)}</span>${locTag}${coCount > 0 ? `<span class="sb-collab-plus">+${coCount}</span>` : ''}${hasPop ? `<span class="sb-popout-badge" title="${escapeHtml(t('popout_in_window_badge'))}">${Icons.externalLink(11)}</span>` : ''}`;
           }
           const infoEl = btn.querySelector('.follow-info');
           if (infoEl) {
@@ -3976,7 +4025,7 @@ function renderSidebarFollows() {
             ${miniAv ? `<img class="sb-collab-mini" src="${escapeHtml(miniAv)}" loading="lazy" alt="" />` : ''}
           </div>
           <div class="follow-info">
-            <div class="follow-name">${fav ? `<span class="follow-fav-star">${Icons.starFilled(12)}</span>` : ''}<span class="follow-name-txt">${escapeHtml(s.channel_name)}</span>${coCount > 0 ? `<span class="sb-collab-plus">+${coCount}</span>` : ''}${hasPop ? `<span class="sb-popout-badge" title="${escapeHtml(t('popout_in_window_badge'))}">${Icons.externalLink(11)}</span>` : ''}</div>
+            <div class="follow-name">${fav ? `<span class="follow-fav-star">${Icons.starFilled(12)}</span>` : ''}<span class="follow-name-txt">${escapeHtml(s.channel_name)}</span>${locTag}${coCount > 0 ? `<span class="sb-collab-plus">+${coCount}</span>` : ''}${hasPop ? `<span class="sb-popout-badge" title="${escapeHtml(t('popout_in_window_badge'))}">${Icons.externalLink(11)}</span>` : ''}</div>
             <div class="follow-game">${escapeHtml(s.game_name)}</div>
             ${extraHtml}
           </div>
@@ -3995,7 +4044,9 @@ function renderSidebarFollows() {
       const low = (f.login || '').toLowerCase();
       const key = `off:${low}`;
       const fav = isFavoriteChannel(f.login);
-      const offSig = `${f.display_name}|${fav ? 1 : 0}|${t('sb_offline_lbl')}`;
+      const isLoc = Boolean(getActiveAccount() && isLocalOnlyFollowed(low));
+      const locTag = isLoc ? `<span class="local-follow-pill" title="${escapeHtml(t('local_follow_badge_tip'))}">${escapeHtml(t('local_follow_badge'))}</span>` : '';
+      const offSig = `${f.display_name}|${fav ? 1 : 0}|${isLoc ? 1 : 0}|${t('sb_offline_lbl')}`;
       let btn = existingByKey.get(key);
       if (btn) {
         btn._sbItem = item;
@@ -4004,7 +4055,7 @@ function renderSidebarFollows() {
           btn.title = t('sb_offline_tip', { name: f.display_name });
           const nameEl = btn.querySelector('.follow-name');
           if (nameEl) {
-            nameEl.innerHTML = `${fav ? `<span class="follow-fav-star">${Icons.starFilled(12)}</span>` : ''}<span class="follow-name-txt">${escapeHtml(f.display_name)}</span>`;
+            nameEl.innerHTML = `${fav ? `<span class="follow-fav-star">${Icons.starFilled(12)}</span>` : ''}<span class="follow-name-txt">${escapeHtml(f.display_name)}</span>${locTag}`;
           }
           const lblEl = btn.querySelector('.follow-offline-lbl');
           if (lblEl) lblEl.textContent = t('sb_offline_lbl');
@@ -4019,7 +4070,7 @@ function renderSidebarFollows() {
         btn.innerHTML = `
           ${f.avatar_url ? `<img class="follow-avatar" src="${escapeHtml(f.avatar_url)}" loading="lazy" alt="" />` : `<span class="avatar-dot" style="width:28px;height:28px">${escapeHtml((f.display_name || '?')[0].toUpperCase())}</span>`}
           <div class="follow-info">
-            <div class="follow-name">${fav ? `<span class="follow-fav-star">${Icons.starFilled(12)}</span>` : ''}<span class="follow-name-txt">${escapeHtml(f.display_name)}</span></div>
+            <div class="follow-name">${fav ? `<span class="follow-fav-star">${Icons.starFilled(12)}</span>` : ''}<span class="follow-name-txt">${escapeHtml(f.display_name)}</span>${locTag}</div>
           </div>
           <span class="follow-offline-lbl">${escapeHtml(t('sb_offline_lbl'))}</span>`;
         btn._sbItem = item;
@@ -4265,6 +4316,7 @@ function buildStreamCardElement(s, container, streamsRef) {
       ${s.is_live ? `<div class="thumb-badge-bl"><span class="badge-dark">${Icons.user(11)}${fmtCompact(s.viewer_count)}</span></div>` : ''}
       <div class="thumb-hover-actions">
         <button class="thumb-action-btn act-follow" title="${escapeHtml(t('tt_follow'))}">${Icons.heart(12, followed)}</button>
+        ${s.is_live ? `<button class="thumb-action-btn act-pip" title="${escapeHtml(t('ctx_overlay_active'))}">${Icons.pipOverlay(12)}</button>` : ''}
         ${s.is_live ? `<button class="thumb-action-btn act-popout" title="${escapeHtml(t('tt_popout_window'))}">${Icons.externalLink(12)}</button>` : ''}
         <button class="thumb-action-btn act-multi" title="${escapeHtml(t('ms_picker_title'))}">${Icons.plus(12)} Multi</button>
         <button type="button" class="thumb-action-btn act-more" title="${escapeHtml(t('tt_card_more'))}">${Icons.moreVertical(13)}</button>
@@ -4332,11 +4384,20 @@ function buildStreamCardElement(s, container, streamsRef) {
       fBtn.innerHTML = Icons.heart(12, isKnownFollowed(cur.channel_login));
     };
   }
+  const pipBtn = card.querySelector('.act-pip');
+  if (pipBtn) {
+    pipBtn.onclick = (e) => {
+      e.stopPropagation();
+      stopCardHoverPreview();
+      dispatchWatchShortcutToActiveTarget('pip', card._streamData || s);
+    };
+  }
   const mBtn = card.querySelector('.act-multi');
   if (mBtn) {
     mBtn.onclick = (e) => {
       e.stopPropagation();
-      enterMultiStreamWith(card._streamData || s);
+      stopCardHoverPreview();
+      dispatchWatchShortcutToActiveTarget('multi', card._streamData || s);
     };
   }
   const moreBtn = card.querySelector('.act-more');
@@ -5200,6 +5261,7 @@ function renderFollowingPage() {
     });
   }
   for (const lf of state.localFollows || []) {
+    if (lf.local_only === false) continue;
     const low = (lf.login || '').toLowerCase();
     if (!low || seen.has(low)) continue;
     seen.add(low);
@@ -5312,12 +5374,14 @@ function renderFollowingPage() {
   for (const ch of shownChannels) {
     const low = (ch.login || '').toLowerCase();
     const fav = isFavoriteChannel(ch.login);
+    const isLoc = Boolean(getActiveAccount() && isLocalOnlyFollowed(low));
+    const locBadge = isLoc ? `<span class="local-follow-pill" title="${escapeHtml(t('local_follow_badge_tip'))}">${escapeHtml(t('local_follow_badge'))}</span>` : '';
     const sub = ch.is_live
       ? `${ch.game_name || t('live_now')}${ch.viewer_count ? ` · ${fmtCompact(ch.viewer_count)}` : ''}`
       : ch.watch_ms > 60_000
         ? `${t('offline')} · ${fmtDurationMs(ch.watch_ms)}`
         : t('offline');
-    const nameSig = `${fav ? 1 : 0}|${ch.display_name}`;
+    const nameSig = `${fav ? 1 : 0}|${isLoc ? 1 : 0}|${ch.display_name}`;
     let card = existingTiles.get(low);
     if (card) {
       card._chData = ch;
@@ -5335,7 +5399,7 @@ function renderFollowingPage() {
       const nameEl = card.querySelector('.channel-tile-name');
       if (nameEl && nameEl.dataset.nSig !== nameSig) {
         nameEl.dataset.nSig = nameSig;
-        nameEl.innerHTML = `${fav ? `<span class="follow-fav-star">${Icons.starFilled(12)}</span>` : ''}<span class="follow-name-txt">${escapeHtml(ch.display_name)}</span>`;
+        nameEl.innerHTML = `${fav ? `<span class="follow-fav-star">${Icons.starFilled(12)}</span>` : ''}<span class="follow-name-txt">${escapeHtml(ch.display_name)}</span>${locBadge}`;
       }
       const subEl = card.querySelector('.channel-tile-sub');
       if (subEl && subEl.textContent !== sub) subEl.textContent = sub;
@@ -5353,7 +5417,7 @@ function renderFollowingPage() {
           ${ch.is_live ? '<span class="channel-tile-live-tag">LIVE</span>' : ''}
         </div>
         <div class="channel-tile-info">
-          <div class="channel-tile-name" data-n-sig="${escapeHtml(nameSig)}" style="display:flex;align-items:center;gap:4px">${fav ? `<span class="follow-fav-star">${Icons.starFilled(12)}</span>` : ''}<span class="follow-name-txt">${escapeHtml(ch.display_name)}</span></div>
+          <div class="channel-tile-name" data-n-sig="${escapeHtml(nameSig)}" style="display:flex;align-items:center;gap:4px">${fav ? `<span class="follow-fav-star">${Icons.starFilled(12)}</span>` : ''}<span class="follow-name-txt">${escapeHtml(ch.display_name)}</span>${locBadge}</div>
           <div class="channel-tile-sub">${escapeHtml(sub)}</div>
         </div>`;
       card._chData = ch;
@@ -5392,6 +5456,7 @@ async function openChannelProfile(ch) {
     avatar_url: ch?.avatar_url || liveMatch?.avatar_url || state.avatarCache[login] || '',
     liveStream: liveMatch,
     following: isKnownFollowed(login),
+    following_local: isLocalOnlyFollowed(login),
     notifying: Boolean(liveMatch?.notifications_enabled),
     followers_count: null,
   };
@@ -5417,7 +5482,9 @@ async function openChannelProfile(ch) {
       stopChannelProfilePreview();
     }
     if (fStat) {
-      state.channelProfile.following = Boolean(fStat.following);
+      const loggedIn = Boolean(getActiveAccount());
+      state.channelProfile.following = loggedIn ? Boolean(fStat.following_twitch) : Boolean(fStat.following);
+      state.channelProfile.following_local = Boolean(fStat.following_local);
       state.channelProfile.notifying = Boolean(fStat.notifications_enabled);
     }
     renderChannelProfileHeader();
@@ -5483,6 +5550,7 @@ function renderChannelProfileHeader() {
         <div class="ch-prof-title-row">
           <span class="ch-prof-name">${escapeHtml(cp.display_name)}</span>
           <button id="btnChProfFollow" class="ch-icon-btn ${cp.following ? 'followed' : ''}" title="${escapeHtml(cp.following ? t('tt_unfollow') : t('tt_follow'))}">${Icons.heart(17, cp.following)}</button>
+          ${getActiveAccount() && (!cp.following || cp.following_local) ? `<button id="btnChProfLocalFollow" class="ch-icon-btn ${cp.following_local ? 'local-followed' : ''}" title="${escapeHtml(cp.following_local ? t('tt_local_unfollow') : t('tt_local_follow'))}">${Icons.bookmark(16, cp.following_local)}</button>` : ''}
           <button id="btnChProfBell" class="ch-icon-btn ${cp.notifying ? 'notified' : ''}" title="${escapeHtml(cp.notifying ? t('tt_bell_on') : t('tt_bell_off'))}">${Icons.bell(17, cp.notifying)}</button>
           <button id="btnChProfFav" class="ch-icon-btn ${isFavoriteChannel(cp.login) ? 'fav-active' : ''}" title="${escapeHtml(isFavoriteChannel(cp.login) ? t('tt_fav_unpin') : t('tt_fav_pin'))}">${Icons.star(17)}</button>
         </div>
@@ -5551,7 +5619,18 @@ function renderChannelProfileHeader() {
       cp.following
     );
     cp.following = want;
-    if (!want) cp.notifying = false;
+    if (!want && !cp.following_local) cp.notifying = false;
+    renderChannelProfileHeader();
+  });
+  $('btnChProfLocalFollow')?.addEventListener('click', async () => {
+    const nowLocal = await toggleLocalFollow({
+      channel_login: cp.login,
+      channel_id: cp.channel_id || '',
+      channel_name: cp.display_name,
+      avatar_url: cp.avatar_url || '',
+    });
+    cp.following_local = Boolean(nowLocal);
+    if (!cp.following_local && !cp.following) cp.notifying = false;
     renderChannelProfileHeader();
   });
   $('btnChProfFav')?.addEventListener('click', () => toggleFavoriteChannel(cp.login, cp.display_name));
@@ -5748,9 +5827,50 @@ async function toggleFollow(s, explicitCurrentlyFollowing = null) {
     }
     const label = s.channel_name || s.channel_login;
     showToast(nowFollowing ? t('toast_follow_on', { name: label }) : t('toast_follow_off', { name: label }));
-    loadFollowedLive();
+    if (IS_TAB_WINDOW) {
+      getTabParentBridge()?.actionToMain(TAB_ID, { action: 'sync_local_follows', localFollows: state.localFollows });
+    } else {
+      loadFollowedLive();
+      loadSidebarExtras();
+    }
   } catch (err) {
     showToast(t('toast_follow_err', { err }));
+  }
+}
+
+async function toggleLocalFollow(s) {
+  if (!s || !s.channel_login) return false;
+  const low = String(s.channel_login).trim().toLowerCase();
+  const wasLocal = isLocalOnlyFollowed(low);
+  try {
+    state.localFollows = await invoke('toggle_local_follow', {
+      login: low,
+      channelId: s.channel_id || '',
+      name: s.channel_name || s.display_name || low,
+      avatarUrl: s.avatar_url || '',
+      wantFollow: !wasLocal,
+    });
+    const nowLocal = !wasLocal;
+    if (state.activeStream && state.activeStream.channel_login.toLowerCase() === low) {
+      state.localFollowingActiveChannel = nowLocal;
+      if (!getActiveAccount()) state.followingActiveChannel = nowLocal;
+      if (!state.followingActiveChannel && !state.localFollowingActiveChannel) state.notifyingActiveChannel = false;
+      updateWatchFollowBtn();
+    }
+    const label = s.channel_name || s.display_name || low;
+    showToast(nowLocal ? t('toast_local_follow_on', { name: label }) : t('toast_local_follow_off', { name: label }));
+    if (IS_TAB_WINDOW) {
+      getTabParentBridge()?.actionToMain(TAB_ID, { action: 'sync_local_follows', localFollows: state.localFollows });
+    } else {
+      renderSidebarFollows();
+      if (state.view === 'following') renderFollowingPage();
+      loadFollowedLive();
+      loadSidebarExtras();
+    }
+    return nowLocal;
+  } catch (err) {
+    showToast(t('toast_follow_err', { err }));
+    return wasLocal;
   }
 }
 
@@ -10208,12 +10328,24 @@ function renderWatchCategoryButton(gameName, fallbackLabel = '') {
 function updateWatchFollowBtn() {
   if (!state.activeStream) return;
   const f = state.followingActiveChannel;
+  const fl = state.localFollowingActiveChannel;
   const n = state.notifyingActiveChannel;
+  const loggedIn = Boolean(getActiveAccount());
   const fBtn = $('btnWatchFollow');
   if (fBtn) {
     fBtn.innerHTML = Icons.heart(14, f);
     fBtn.className = f ? 'ch-icon-btn followed' : 'ch-icon-btn';
     fBtn.title = f ? t('tt_unfollow') : t('tt_follow');
+  }
+  const lfBtn = $('btnWatchLocalFollow');
+  if (lfBtn) {
+    const showLocalBtn = loggedIn && (!f || fl);
+    lfBtn.classList.toggle('hidden', !showLocalBtn);
+    if (showLocalBtn) {
+      lfBtn.innerHTML = Icons.bookmark(14, fl);
+      lfBtn.className = fl ? 'ch-icon-btn local-followed' : 'ch-icon-btn';
+      lfBtn.title = fl ? t('tt_local_unfollow') : t('tt_local_follow');
+    }
   }
   const bBtn = $('btnWatchBell');
   if (bBtn) {
@@ -12157,12 +12289,30 @@ async function refreshActiveCoStreamInfo() {
   } catch (_) {}
 }
 
+function syncMsPickerModeSwitchUi() {
+  const sw = $('msPickerModeSwitch');
+  if (!sw) return;
+  const hideSwitch = state.msReplaceIdx !== null || state.msActive;
+  sw.classList.toggle('hidden', hideSwitch);
+  const bPip = $('btnMsModePip');
+  const bMulti = $('btnMsModeMulti');
+  if (bPip) {
+    bPip.innerHTML = `${Icons.pipOverlay(13)}<span>${escapeHtml(t('btn_overlay'))} (${state.pipOverlays.length}/2)</span>`;
+    bPip.classList.toggle('active', state.msPickerPurpose === 'pip');
+  }
+  if (bMulti) {
+    bMulti.innerHTML = `${Icons.grid(13)}<span>Multi-Stream</span>`;
+    bMulti.classList.toggle('active', state.msPickerPurpose !== 'pip');
+  }
+}
+
 function openPipOverlayPicker() {
   if (!state.activeStream) return;
   state.msPickerPurpose = 'pip';
   state.msReplaceIdx = null;
   state.msPickerSelected.clear();
   state.msPickerCatGame = null;
+  state.msPickerSearchActive = false;
   const coN = (state.activeCoStream?.partners || []).length;
   const togTab = $('msPickerTabTogether');
   if (togTab) {
@@ -12182,12 +12332,15 @@ function openPipOverlayPicker() {
         : t('pip_sub_pick');
   }
   if ($('msPickerSlotsPill')) $('msPickerSlotsPill').textContent = `${state.pipOverlays.length}/2`;
+  syncMsPickerModeSwitchUi();
   $('msPickerModal').classList.remove('hidden');
   $('msPickerSearchInput').value = '';
   $('btnMsPickerSearchClear')?.classList.add('hidden');
+  $('msPickerTabs')?.classList.remove('hidden');
   $('msPickerFooter')?.classList.add('hidden');
   renderMsPickerContextBar();
   renderMsPickerTabContent();
+  setTimeout(() => $('msPickerSearchInput')?.focus(), 60);
 }
 
 function removePipOverlay(id) {
@@ -12455,6 +12608,11 @@ async function addPipOverlayStream(stream, initialRect = null) {
       pipObj.osdTimer = setTimeout(() => osd.classList.add('hidden'), 1000);
     }
   };
+  pipObj.toggleMute = () => {
+    pipObj.muted = !pipObj.muted;
+    if (!pipObj.muted && pipObj.volume === 0) pipObj.volume = 50;
+    applyPipAudio(true, true);
+  };
 
   // Dragging (entire card except sliders/buttons/resizer) + Double-click to swap with main stream!
   let pipLastDraggedAt = 0;
@@ -12581,21 +12739,48 @@ function renderMsPickerContextBar() {
   const bar = $('msPickerContextBar');
   if (!bar) return;
   if (state.msPickerPurpose === 'pip') {
+    syncMsPickerModeSwitchUi();
     if (!state.pipOverlays.length) {
       bar.classList.add('hidden');
       bar.innerHTML = '';
       return;
     }
     bar.classList.remove('hidden');
-    bar.innerHTML = `<span class="ms-picker-ctx-lbl">${escapeHtml(t('ms_active_overlays'))}</span>` + state.pipOverlays
-      .map(
-        (p) => `<span class="ms-picker-chip">
-          ${p.avatarUrl ? `<img src="${escapeHtml(p.avatarUrl)}" alt="" />` : ''}
-          <span>${escapeHtml(p.name || p.login)}</span>
-          <button type="button" data-ctx-rm-pip="${escapeHtml(p.id)}" title="${escapeHtml(t('ps_close'))}">×</button>
-        </span>`
-      )
-      .join('');
+    bar.innerHTML = `<div class="ms-ov-ctrl-head"><span>${escapeHtml(t('ms_active_overlays'))} (${state.pipOverlays.length}/2)</span></div>` +
+      `<div class="ms-ov-ctrl-list">${state.pipOverlays
+        .map((p) => {
+          const isMuted = Boolean(p.muted || p.volume === 0);
+          return `<div class="ms-ov-ctrl-row">
+            <div class="ms-ov-ctrl-l">
+              ${p.avatarUrl ? `<img src="${escapeHtml(p.avatarUrl)}" alt="" />` : '<span class="ms-ov-ctrl-av-ph"></span>'}
+              <span class="ms-ov-ctrl-name">${escapeHtml(p.name || p.login)}</span>
+            </div>
+            <div class="ms-ov-ctrl-r">
+              <button type="button" class="ms-ov-ctrl-btn is-swap" data-ctx-swap-pip="${escapeHtml(p.id)}" title="${escapeHtml(t('pip_swap_main_tip'))}">${Icons.swap(12)}<span>${escapeHtml(t('pip_main_short'))}</span></button>
+              <button type="button" class="ms-ov-ctrl-btn ${isMuted ? 'is-muted' : ''}" data-ctx-mute-pip="${escapeHtml(p.id)}" title="${escapeHtml(t('tt_mute'))}">${isMuted ? Icons.volumeOff(13) : Icons.volume(13)}</button>
+              <button type="button" class="ms-ov-ctrl-btn is-close" data-ctx-rm-pip="${escapeHtml(p.id)}" title="${escapeHtml(t('ps_close'))}">${Icons.x(12)}</button>
+            </div>
+          </div>`;
+        })
+        .join('')}</div>`;
+    bar.querySelectorAll('[data-ctx-swap-pip]').forEach((btn) => {
+      btn.onclick = async (e) => {
+        e.stopPropagation();
+        await swapPipWithMain(btn.dataset.ctxSwapPip);
+        renderMsPickerContextBar();
+        renderMsPickerTabContent();
+      };
+    });
+    bar.querySelectorAll('[data-ctx-mute-pip]').forEach((btn) => {
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        const p = state.pipOverlays.find((x) => x.id === btn.dataset.ctxMutePip);
+        if (p) {
+          p.toggleMute?.();
+          renderMsPickerContextBar();
+        }
+      };
+    });
     bar.querySelectorAll('[data-ctx-rm-pip]').forEach((btn) => {
       btn.onclick = (e) => {
         e.stopPropagation();
@@ -12655,11 +12840,23 @@ function updateMsPickerFooter() {
   footer.classList.toggle('hidden', n === 0);
   $('msPickerSelCount').textContent = t('ms_sel_streamers', { n });
   $('btnMsPickerConfirm').textContent = t('ms_launch_plus', { n });
+  const totalAfter = baseCount + n;
+  const layPick = $('msPickerLayoutPick');
+  if (layPick) {
+    const allowed = totalAfter <= 2 ? ['side', 'focus'] : ['auto', 'focus', 'cinema'];
+    if (!allowed.includes(state.msLayout)) state.msLayout = allowed[0];
+    layPick.querySelectorAll('.ms-dl-btn').forEach((b) => {
+      const ok = allowed.includes(b.dataset.mlay);
+      b.classList.toggle('hidden', !ok);
+      b.classList.toggle('active', b.dataset.mlay === state.msLayout);
+    });
+  }
 }
 
 function openMsPickerModal(replaceIdx = null) {
   state.msPickerPurpose = 'multi';
   state.msPickerCatGame = null;
+  state.msPickerSearchActive = false;
   const baseCount = getMultiStreamBaseCount();
   if (replaceIdx === null && baseCount >= 6) {
     showToast(t('toast_ms_max6'));
@@ -12690,12 +12887,15 @@ function openMsPickerModal(replaceIdx = null) {
         ? t('ms_pick_replace_sub')
         : t('ms_pick_add_sub', { n: slotsLeft });
   }
+  syncMsPickerModeSwitchUi();
   $('msPickerModal').classList.remove('hidden');
   $('msPickerSearchInput').value = '';
   $('btnMsPickerSearchClear')?.classList.add('hidden');
+  $('msPickerTabs')?.classList.remove('hidden');
   updateMsPickerFooter();
   renderMsPickerContextBar();
   renderMsPickerTabContent();
+  setTimeout(() => $('msPickerSearchInput')?.focus(), 60);
 }
 
 function msPickerNotInGrid(s) {
@@ -13060,55 +13260,34 @@ async function renderMsPickerTabContent() {
   }
 }
 
-function renderMsPickerList(streams, hasMore = false, catTitle = null) {
-  const catHeader = catTitle
-    ? `<div class="ms-picker-cat-back">
-        <span>${escapeHtml(catTitle)}</span>
-        <button type="button" id="btnMsPickerCatBack" class="btn secondary small">${Icons.chevronLeft(13)}<span>${escapeHtml(t('back'))}</span></button>
-      </div>`
-    : '';
-  if (!streams.length) {
-    $('msPickerList').innerHTML = `${catHeader}<div style="grid-column:1/-1;color:var(--muted);font-size:12.5px;padding:12px 4px">${escapeHtml(t('empty_no_streams'))}</div>`;
-    $('btnMsPickerCatBack')?.addEventListener('click', () => {
-      state.msPickerCatGame = null;
-      renderMsPickerTabContent();
-    });
-    return;
-  }
-  const multiMode = state.msPickerPurpose !== 'pip' && state.msReplaceIdx === null;
-  $('msPickerList').innerHTML =
-    catHeader +
-    streams
-      .map((s) => {
-        const low = (s.channel_login || '').toLowerCase();
-        const checked = multiMode && state.msPickerSelected.has(low);
-        const thumb = buildFreshLiveThumbUrl(
-          s.thumbnail_url || `https://static-cdn.jtvnw.net/previews-ttv/live_user_${encodeURIComponent(low)}-320x180.jpg`
-        );
-        return `<div class="picker-card ${checked ? 'checked' : ''}" data-login="${escapeHtml(s.channel_login)}" data-name="${escapeHtml(s.channel_name)}" data-cid="${escapeHtml(s.channel_id || '')}" data-avatar="${escapeHtml(s.avatar_url || '')}" data-thumb="${escapeHtml((s.thumbnail_url || `https://static-cdn.jtvnw.net/previews-ttv/live_user_${encodeURIComponent(low)}-320x180.jpg`).split('?')[0])}">
-        <div class="picker-card-thumb-wrap">
-          <img class="picker-card-thumb" src="${escapeHtml(thumb)}" loading="lazy" alt="" />
-          ${s.viewer_count ? `<span class="picker-card-viewers">${fmtCompact(s.viewer_count)}</span>` : ''}
-          ${multiMode ? `<span class="picker-card-check">${checked ? '✓' : ''}</span>` : ''}
-        </div>
-        <div class="picker-card-info">
+function renderPickerCardMarkup(s, multiMode) {
+  const low = (s.channel_login || '').toLowerCase();
+  const checked = multiMode && state.msPickerSelected.has(low);
+  const thumb = buildFreshLiveThumbUrl(
+    s.thumbnail_url || `https://static-cdn.jtvnw.net/previews-ttv/live_user_${encodeURIComponent(low)}-320x180.jpg`
+  );
+  return `<div class="picker-card ${checked ? 'checked' : ''}" tabindex="0" data-login="${escapeHtml(s.channel_login)}" data-name="${escapeHtml(s.channel_name)}" data-cid="${escapeHtml(s.channel_id || '')}" data-avatar="${escapeHtml(s.avatar_url || '')}" data-thumb="${escapeHtml((s.thumbnail_url || `https://static-cdn.jtvnw.net/previews-ttv/live_user_${encodeURIComponent(low)}-320x180.jpg`).split('?')[0])}">
+    <div class="picker-card-thumb-wrap">
+      <img class="picker-card-thumb" src="${escapeHtml(thumb)}" loading="lazy" alt="" />
+      ${s.viewer_count ? `<span class="picker-card-viewers">${fmtCompact(s.viewer_count)}</span>` : ''}
+    </div>
+    <div class="picker-card-info">
+      <div class="picker-card-meta">
+        <div class="picker-card-head-row">
           ${s.avatar_url ? `<img class="follow-avatar" src="${escapeHtml(s.avatar_url)}" alt="" />` : '<div class="follow-avatar"></div>'}
-          <div class="picker-card-meta">
-            <div class="picker-card-name">${escapeHtml(s.channel_name || s.channel_login)}</div>
-            <div class="picker-card-game">${escapeHtml(s.game_name || 'Twitch')}</div>
-            ${s.title ? `<div class="picker-card-title">${escapeHtml(s.title)}</div>` : ''}
-          </div>
+          <div class="picker-card-name">${escapeHtml(s.channel_name || s.channel_login)}</div>
         </div>
-      </div>`;
-      })
-      .join('') +
-    (hasMore ? '<div id="msPickerLoadMore" class="ms-picker-load-more"></div>' : '');
+        <div class="picker-card-game">${escapeHtml(s.game_name || 'Twitch')}</div>
+        ${s.title ? `<div class="picker-card-title">${escapeHtml(s.title)}</div>` : ''}
+      </div>
+      <span class="picker-card-act">${checked ? Icons.check(13) : Icons.plus(13)}</span>
+    </div>
+  </div>`;
+}
 
-  $('btnMsPickerCatBack')?.addEventListener('click', () => {
-    state.msPickerCatGame = null;
-    renderMsPickerTabContent();
-  });
-  $('msPickerList').querySelectorAll('.picker-card').forEach((r) => {
+function wireMsPickerCardElements(container) {
+  if (!container) return;
+  container.querySelectorAll('.picker-card').forEach((r) => {
     const pImg = r.querySelector('.picker-card-thumb');
     if (pImg) {
       attachSmartThumbnail(pImg, {
@@ -13118,7 +13297,7 @@ function renderMsPickerList(streams, hasMore = false, catTitle = null) {
         thumbnail_url: r.dataset.thumb || '',
       });
     }
-    r.onclick = () => {
+    const triggerSelect = async () => {
       const streamObj = {
         channel_login: r.dataset.login,
         channel_name: r.dataset.name,
@@ -13130,9 +13309,21 @@ function renderMsPickerList(streams, hasMore = false, catTitle = null) {
           showToast(t('toast_pip_max2_remove'));
           return;
         }
-        $('msPickerModal').classList.add('hidden');
-        state.msPickerPurpose = 'multi';
-        addPipOverlayStream(streamObj);
+        await addPipOverlayStream(streamObj);
+        if ($('msPickerSlotsPill')) $('msPickerSlotsPill').textContent = `${state.pipOverlays.length}/2`;
+        if ($('msPickerSubtitle')) {
+          $('msPickerSubtitle').textContent =
+            state.pipOverlays.length >= 2 ? t('pip_sub_full') : t('pip_sub_pick');
+        }
+        if (state.pipOverlays.length >= 2) {
+          $('msPickerModal').classList.add('hidden');
+          state.msPickerPurpose = 'multi';
+        } else {
+          renderMsPickerContextBar();
+          const curQ = ($('msPickerSearchInput')?.value || '').trim();
+          if (curQ) renderMsPickerUnifiedSearch(curQ, state._lastPickerTwitchResults || null, false);
+          else renderMsPickerTabContent();
+        }
         return;
       }
       if (state.msReplaceIdx !== null) {
@@ -13146,8 +13337,8 @@ function renderMsPickerList(streams, hasMore = false, catTitle = null) {
       if (state.msPickerSelected.has(low)) {
         state.msPickerSelected.delete(low);
         r.classList.remove('checked');
-        const chk = r.querySelector('.picker-card-check');
-        if (chk) chk.textContent = '';
+        const act = r.querySelector('.picker-card-act');
+        if (act) act.innerHTML = Icons.plus(13);
       } else {
         const remainingSlots = Math.max(0, 6 - getMultiStreamBaseCount());
         if (state.msPickerSelected.size >= remainingSlots) {
@@ -13156,13 +13347,91 @@ function renderMsPickerList(streams, hasMore = false, catTitle = null) {
         }
         state.msPickerSelected.set(low, streamObj);
         r.classList.add('checked');
-        const chk = r.querySelector('.picker-card-check');
-        if (chk) chk.textContent = '✓';
+        const act = r.querySelector('.picker-card-act');
+        if (act) act.innerHTML = Icons.check(13);
       }
       updateMsPickerFooter();
       renderMsPickerContextBar();
     };
+    r.onclick = () => triggerSelect();
+    r.onkeydown = (ev) => {
+      if (ev.key === 'Enter' || ev.key === ' ') {
+        ev.preventDefault();
+        triggerSelect();
+      }
+    };
   });
+}
+
+function renderMsPickerUnifiedSearch(rawQ, twitchResults = null, loadingTwitch = false) {
+  syncPickerStreamsFromParentSync();
+  const q = (rawQ || '').trim().toLowerCase();
+  const listEl = $('msPickerList');
+  if (!listEl) return;
+  const multiMode = state.msPickerPurpose !== 'pip' && state.msReplaceIdx === null;
+  const matchesQ = (s) =>
+    (s.channel_login || '').toLowerCase().includes(q) ||
+    (s.channel_name || '').toLowerCase().includes(q) ||
+    (s.game_name || '').toLowerCase().includes(q) ||
+    (s.title || '').toLowerCase().includes(q);
+  const followedHits = (state.followedLive || []).filter((s) => msPickerNotInGrid(s) && matchesQ(s));
+  const followedSet = new Set(followedHits.map((s) => (s.channel_login || '').toLowerCase()));
+  const twitchHits = Array.isArray(twitchResults)
+    ? twitchResults.filter((s) => {
+        const low = (s.channel_login || '').toLowerCase();
+        return low && !followedSet.has(low) && msPickerNotInGrid(s);
+      })
+    : [];
+
+  let html = `<div class="ms-search-sec-hdr"><span>${escapeHtml(t('ms_search_followed_hdr'))}</span><span class="ms-search-sec-cnt">${followedHits.length}</span></div>`;
+  if (followedHits.length) {
+    html += followedHits.map((s) => renderPickerCardMarkup(s, multiMode)).join('');
+  } else {
+    html += `<div class="ms-search-empty-inline">${escapeHtml(t('ms_search_no_followed'))}</div>`;
+  }
+
+  if (q.length >= 2) {
+    html += `<div class="ms-search-sec-hdr"><span>${escapeHtml(t('ms_search_twitch_hdr'))}</span><span class="ms-search-sec-cnt">${loadingTwitch ? '…' : twitchHits.length}</span></div>`;
+    if (loadingTwitch) {
+      html += `<div class="ms-picker-skel-grid">${renderSkeletonPickerHtml(3)}</div>`;
+    } else if (twitchHits.length) {
+      html += twitchHits.map((s) => renderPickerCardMarkup(s, multiMode)).join('');
+    } else {
+      html += `<div class="ms-search-empty-inline">${escapeHtml(t('empty_no_streams'))}</div>`;
+    }
+  }
+
+  listEl.innerHTML = html;
+  wireMsPickerCardElements(listEl);
+}
+
+function renderMsPickerList(streams, hasMore = false, catTitle = null) {
+  const catHeader = catTitle
+    ? `<div class="ms-picker-cat-back ms-picker-breadcrumb">
+        <button type="button" id="btnMsPickerCatBack" class="ms-bc-btn">${Icons.chevronLeft(13)}<span>${escapeHtml(t('nav_browse'))}</span></button>
+        <span class="ms-bc-sep">›</span>
+        <span class="ms-bc-cur">${escapeHtml(catTitle)}</span>
+      </div>`
+    : '';
+  if (!streams.length) {
+    $('msPickerList').innerHTML = `${catHeader}<div style="grid-column:1/-1;color:var(--muted);font-size:12.5px;padding:12px 4px">${escapeHtml(t('empty_no_streams'))}</div>`;
+    $('btnMsPickerCatBack')?.addEventListener('click', () => {
+      state.msPickerCatGame = null;
+      renderMsPickerTabContent();
+    });
+    return;
+  }
+  const multiMode = state.msPickerPurpose !== 'pip' && state.msReplaceIdx === null;
+  $('msPickerList').innerHTML =
+    catHeader +
+    streams.map((s) => renderPickerCardMarkup(s, multiMode)).join('') +
+    (hasMore ? '<div id="msPickerLoadMore" class="ms-picker-load-more"></div>' : '');
+
+  $('btnMsPickerCatBack')?.addEventListener('click', () => {
+    state.msPickerCatGame = null;
+    renderMsPickerTabContent();
+  });
+  wireMsPickerCardElements($('msPickerList'));
 }
 
 async function loadMultiGroups() {
@@ -28675,15 +28944,15 @@ function bindEvents() {
       .pip-resize-handle {
         position: absolute; z-index: 12; touch-action: none;
       }
-      .pip-rh-n { top: 0; left: 10px; right: 10px; height: 6px; cursor: ns-resize; }
-      .pip-rh-s { bottom: 0; left: 10px; right: 16px; height: 6px; cursor: ns-resize; }
-      .pip-rh-w { left: 0; top: 10px; bottom: 10px; width: 6px; cursor: ew-resize; }
-      .pip-rh-e { right: 0; top: 10px; bottom: 16px; width: 6px; cursor: ew-resize; }
-      .pip-rh-nw { top: 0; left: 0; width: 10px; height: 10px; z-index: 14; cursor: nwse-resize; }
-      .pip-rh-ne { top: 0; right: 0; width: 10px; height: 10px; z-index: 14; cursor: nesw-resize; }
-      .pip-rh-sw { bottom: 0; left: 0; width: 10px; height: 10px; z-index: 14; cursor: nesw-resize; }
+      .pip-rh-n { top: 0; left: 14px; right: 14px; height: 7px; cursor: ns-resize; }
+      .pip-rh-s { bottom: 0; left: 14px; right: 18px; height: 7px; cursor: ns-resize; }
+      .pip-rh-w { left: 0; top: 14px; bottom: 14px; width: 7px; cursor: ew-resize; }
+      .pip-rh-e { right: 0; top: 14px; bottom: 18px; width: 7px; cursor: ew-resize; }
+      .pip-rh-nw { top: 0; left: 0; width: 14px; height: 14px; z-index: 14; cursor: nwse-resize; }
+      .pip-rh-ne { top: 0; right: 0; width: 14px; height: 14px; z-index: 14; cursor: nesw-resize; }
+      .pip-rh-sw { bottom: 0; left: 0; width: 14px; height: 14px; z-index: 14; cursor: nesw-resize; }
       .pip-rh-se {
-        bottom: 0; right: 0; width: 16px; height: 16px; z-index: 14; cursor: nwse-resize;
+        bottom: 0; right: 0; width: 18px; height: 18px; z-index: 14; cursor: nwse-resize;
       }
       .pip-rh-se::after {
         content: ''; position: absolute; right: 3px; bottom: 3px; width: 8px; height: 8px;
@@ -29207,6 +29476,10 @@ function bindEvents() {
   });
 
   $('btnWatchFollow').onclick = () => state.activeStream && toggleFollow(state.activeStream, state.followingActiveChannel);
+  $('btnWatchLocalFollow')?.addEventListener('click', () => {
+    if (!state.activeStream) return;
+    toggleLocalFollow(state.activeStream);
+  });
   $('btnWatchFavorite')?.addEventListener('click', () => {
     if (!state.activeStream) return;
     toggleFavoriteChannel(state.activeStream.channel_login, state.activeStream.channel_name || state.activeStream.channel_login);
@@ -29215,7 +29488,7 @@ function bindEvents() {
     if (!state.activeStream) return;
     const s = state.activeStream;
     const wantOn = !state.notifyingActiveChannel;
-    if (wantOn && !state.followingActiveChannel) {
+    if (wantOn && !state.followingActiveChannel && !state.localFollowingActiveChannel) {
       await toggleFollow(s, false);
     }
     try {
@@ -30136,6 +30409,18 @@ function bindEvents() {
     };
   });
   $('btnMsAddPicker').onclick = () => openMsPickerModal(null);
+  $('btnMsModePip')?.addEventListener('click', () => {
+    if (state.msPickerPurpose !== 'pip') openPipOverlayPicker();
+  });
+  $('btnMsModeMulti')?.addEventListener('click', () => {
+    if (state.msPickerPurpose === 'pip') openMsPickerModal(null);
+  });
+  $('msPickerLayoutPick')?.querySelectorAll('.ms-dl-btn').forEach((b) => {
+    b.onclick = () => {
+      state.msLayout = b.dataset.mlay || 'auto';
+      updateMsPickerFooter();
+    };
+  });
   $('msPickerTabs').querySelectorAll('.seg-btn').forEach((b) => {
     b.onclick = () => {
       state.msPickerTab = b.dataset.ptab;
@@ -30148,6 +30433,7 @@ function bindEvents() {
   const closeMsPickerCancel = () => {
     state.msReplaceIdx = null;
     state.msPickerSelected.clear();
+    state._lastPickerTwitchResults = null;
     $('msPickerModal').classList.add('hidden');
     // If user clicked Multi-Stream and cancelled without adding a 2nd stream, return cleanly to classic solo player!
     if (state.msPickerPurpose !== 'pip' && state.msActive && state.msTiles.length <= 1) {
@@ -30161,7 +30447,9 @@ function bindEvents() {
     state.msPickerSelected.clear();
     updateMsPickerFooter();
     renderMsPickerContextBar();
-    renderMsPickerTabContent();
+    const curQ = ($('msPickerSearchInput')?.value || '').trim();
+    if (curQ) renderMsPickerUnifiedSearch(curQ, state._lastPickerTwitchResults || null, false);
+    else renderMsPickerTabContent();
   });
   $('btnMsPickerConfirm')?.addEventListener('click', () => {
     const selected = Array.from(state.msPickerSelected.values());
@@ -30175,43 +30463,84 @@ function bindEvents() {
   const runMsPickerSearch = async (rawQ) => {
     const q = (rawQ || '').trim();
     if (!q) {
+      state._lastPickerTwitchResults = null;
+      $('msPickerTabs')?.classList.remove('hidden');
       renderMsPickerTabContent();
       return;
     }
-    // Immediate local filter first, then live Twitch search merge
-    renderMsPickerTabContent();
+    $('msPickerTabs')?.classList.add('hidden');
+    // Immediate unified view: followed live matches right away + loading indicator for Twitch live search
+    renderMsPickerUnifiedSearch(q, null, q.length >= 2);
     if (q.length < 2) return;
     try {
       const res = await invoke('search_channels', { query: q });
       if (($('msPickerSearchInput')?.value || '').trim() !== q) return;
-      const filtered = (res || []).filter((s) => {
-        const low = (s.channel_login || '').toLowerCase();
-        if (!low) return false;
-        if (state.msPickerPurpose === 'pip') {
-          if (state.activeStream && state.activeStream.channel_login.toLowerCase() === low) return false;
-          return !state.pipOverlays.some((p) => p.login === low);
-        }
-        if (state.msActive) return !state.msTiles.some((t) => t.login === low);
-        if (state.activeStream && state.activeStream.channel_login.toLowerCase() === low) return false;
-        return true;
-      });
-      renderMsPickerList(filtered);
-    } catch (_) {}
+      state._lastPickerTwitchResults = Array.isArray(res) ? res : [];
+      renderMsPickerUnifiedSearch(q, state._lastPickerTwitchResults, false);
+    } catch (_) {
+      if (($('msPickerSearchInput')?.value || '').trim() === q) {
+        state._lastPickerTwitchResults = [];
+        renderMsPickerUnifiedSearch(q, [], false);
+      }
+    }
   };
   $('msPickerSearchInput')?.addEventListener('input', (e) => {
     const val = e.target.value || '';
-    $('btnMsPickerSearchClear')?.classList.toggle('hidden', !val.trim());
+    const trimmed = val.trim();
+    $('btnMsPickerSearchClear')?.classList.toggle('hidden', !trimmed);
     clearTimeout(msPickerSearchTimer);
-    if (!val.trim()) {
+    if (!trimmed) {
+      state._lastPickerTwitchResults = null;
+      $('msPickerTabs')?.classList.remove('hidden');
       renderMsPickerTabContent();
       return;
     }
-    renderMsPickerTabContent();
-    msPickerSearchTimer = setTimeout(() => runMsPickerSearch(val), 260);
+    $('msPickerTabs')?.classList.add('hidden');
+    renderMsPickerUnifiedSearch(trimmed, null, trimmed.length >= 2);
+    msPickerSearchTimer = setTimeout(() => runMsPickerSearch(trimmed), 240);
+  });
+  $('msPickerSearchInput')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      if (($('msPickerSearchInput')?.value || '').trim()) {
+        $('msPickerSearchInput').value = '';
+        $('btnMsPickerSearchClear')?.classList.add('hidden');
+        $('msPickerTabs')?.classList.remove('hidden');
+        state._lastPickerTwitchResults = null;
+        renderMsPickerTabContent();
+      } else {
+        closeMsPickerCancel();
+      }
+    } else if (e.key === 'ArrowDown') {
+      const firstCard = $('msPickerList')?.querySelector('.picker-card');
+      if (firstCard) {
+        e.preventDefault();
+        firstCard.focus();
+      }
+    }
+  });
+  $('msPickerList')?.addEventListener('keydown', (e) => {
+    const cur = document.activeElement?.closest?.('.picker-card');
+    if (!cur) return;
+    const cards = Array.from($('msPickerList').querySelectorAll('.picker-card'));
+    const idx = cards.indexOf(cur);
+    if (e.key === 'ArrowDown' && idx >= 0 && idx < cards.length - 1) {
+      e.preventDefault();
+      cards[idx + 1].focus();
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (idx > 0) cards[idx - 1].focus();
+      else $('msPickerSearchInput')?.focus();
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      closeMsPickerCancel();
+    }
   });
   $('btnMsPickerSearchClear')?.addEventListener('click', () => {
     $('msPickerSearchInput').value = '';
     $('btnMsPickerSearchClear').classList.add('hidden');
+    $('msPickerTabs')?.classList.remove('hidden');
+    state._lastPickerTwitchResults = null;
     clearTimeout(msPickerSearchTimer);
     renderMsPickerTabContent();
     $('msPickerSearchInput').focus();
@@ -31874,18 +32203,23 @@ function showStreamContextMenu(e, stream, anchorEl = null) {
   anchorEl?.classList.add('ctx-active');
 
   const chLabel = stream.channel_name || stream.channel_login;
+  const hasWatchTarget = hasActiveWatchTargetForShortcut();
+  const isLoc = isLocalOnlyFollowed(stream.channel_login);
   const livePart = stream.is_live
     ? `<button type="button" class="stream-ctx-item" data-act="tab">${Icons.tabs(14)}<span>${escapeHtml(t('tab_open_menu'))}</span></button>
        <button type="button" class="stream-ctx-item" data-act="popout">${Icons.externalLink(14)}<span>${escapeHtml(t('popout_open_menu'))}</span></button>
        <button type="button" class="stream-ctx-item" data-act="popout-chat">${Icons.chat(14)}<span>${escapeHtml(t('popout_open_menu'))} + Chat</span></button>
-       <button type="button" class="stream-ctx-item" data-act="multi">${Icons.grid(14)}<span>Multi-Stream</span></button>
+       ${hasWatchTarget ? `<button type="button" class="stream-ctx-item" data-act="pip">${Icons.pipOverlay(14)}<span>${escapeHtml(t('ctx_overlay_active'))}</span></button>` : ''}
+       <button type="button" class="stream-ctx-item" data-act="multi">${Icons.grid(14)}<span>${escapeHtml(hasWatchTarget ? t('ctx_add_multistream') : 'Multi-Stream')}</span></button>
        <div class="stream-ctx-sep"></div>`
     : '';
+  const localFollowBtn = `<button type="button" class="stream-ctx-item" data-act="local-follow">${Icons.bookmark(14, isLoc)}<span>${escapeHtml(isLoc ? t('ctx_local_unfollow') : t('ctx_local_follow'))}</span></button>
+    <div class="stream-ctx-sep"></div>`;
   const hideCatBtn = stream.game_name
     ? `<button type="button" class="stream-ctx-item is-hide" data-act="hide-cat">${Icons.eyeOff(14)}<span>${escapeHtml(t('ctx_hide_category', { cat: stream.game_name }))}</span></button>`
     : '';
 
-  menu.innerHTML = `${livePart}
+  menu.innerHTML = `${livePart}${localFollowBtn}
     <button type="button" class="stream-ctx-item is-hide" data-act="hide-ch">${Icons.eyeOff(14)}<span>${escapeHtml(t('ctx_hide_channel', { name: chLabel }))}</span></button>
     ${hideCatBtn}`;
 
@@ -31927,11 +32261,25 @@ function showStreamContextMenu(e, stream, anchorEl = null) {
       openStreamInNewWindow(stream, { withChat: true });
     };
   }
+  const pipCtxBtn = menu.querySelector('[data-act="pip"]');
+  if (pipCtxBtn) {
+    pipCtxBtn.onclick = () => {
+      hideStreamContextMenu();
+      dispatchWatchShortcutToActiveTarget('pip', stream);
+    };
+  }
   const multiBtn = menu.querySelector('[data-act="multi"]');
   if (multiBtn) {
     multiBtn.onclick = () => {
       hideStreamContextMenu();
-      enterMultiStreamWith(stream);
+      dispatchWatchShortcutToActiveTarget('multi', stream);
+    };
+  }
+  const lfCtxBtn = menu.querySelector('[data-act="local-follow"]');
+  if (lfCtxBtn) {
+    lfCtxBtn.onclick = () => {
+      hideStreamContextMenu();
+      toggleLocalFollow(stream);
     };
   }
   menu.querySelector('[data-act="hide-ch"]').onclick = () => {
@@ -32454,6 +32802,83 @@ function destroyAllStreamTabIframes() {
   syncPowerSaveBlocker();
   syncDiscordRichPresence(true);
   if (state.view === 'stats') renderStatsContent();
+}
+
+function hasActiveWatchTargetForShortcut() {
+  if (IS_POPOUT_WINDOW) return Boolean(state.activeStream);
+  return Boolean(getPrimaryActiveStreamTab() || state.activeStream);
+}
+
+function dispatchWatchShortcutToActiveTarget(action, stream) {
+  if (!stream || !stream.channel_login) return;
+  if (!IS_POPOUT_WINDOW) {
+    const tab = getPrimaryActiveStreamTab();
+    if (tab?.iframe?.contentWindow?.__xtraTabApi) {
+      activateStreamTab(tab.id);
+      try {
+        if (action === 'pip') {
+          tab.iframe.contentWindow.__xtraTabApi.addPipOverlay?.(stream);
+        } else {
+          tab.iframe.contentWindow.__xtraTabApi.enterMultiStream?.(stream);
+        }
+      } catch (_) {}
+      return;
+    }
+  }
+  if (action === 'pip') {
+    if (state.activeStream) addPipOverlayStream(stream);
+    else openStream(stream);
+  } else {
+    enterMultiStreamWith(stream, true);
+  }
+}
+
+function showSidebarStreamDropOverlay() {
+  const ov = $('streamDropOverlay');
+  if (!ov) return;
+  ov.classList.remove('hidden');
+  ov.setAttribute('aria-hidden', 'false');
+}
+
+function hideSidebarStreamDropOverlay() {
+  const ov = $('streamDropOverlay');
+  if (!ov) return;
+  ov.classList.add('hidden');
+  ov.setAttribute('aria-hidden', 'true');
+  ov.querySelectorAll('.sdo-zone').forEach((z) => z.classList.remove('drag-over'));
+}
+
+function initSidebarStreamDropOverlay() {
+  if (IS_POPOUT_WINDOW) return;
+  const ov = $('streamDropOverlay');
+  if (!ov || ov._dropWired) return;
+  ov._dropWired = true;
+  ov.querySelectorAll('.sdo-zone').forEach((zone) => {
+    zone.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+      zone.classList.add('drag-over');
+    });
+    zone.addEventListener('dragleave', () => {
+      zone.classList.remove('drag-over');
+    });
+    zone.addEventListener('drop', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const s = state._draggedSidebarStream;
+      state._draggedSidebarStream = null;
+      hideSidebarStreamDropOverlay();
+      if (!s) return;
+      const act = zone.dataset.dropAct === 'pip' ? 'pip' : 'multi';
+      dispatchWatchShortcutToActiveTarget(act, s);
+    });
+  });
+  ov.addEventListener('dragover', (e) => e.preventDefault());
+  ov.addEventListener('drop', (e) => {
+    e.preventDefault();
+    state._draggedSidebarStream = null;
+    hideSidebarStreamDropOverlay();
+  });
 }
 
 function initStreamTabsController() {
@@ -33297,6 +33722,14 @@ function handleTabActionFromChild(payload = {}) {
     searchByStreamTag(String(payload.tag));
   } else if (act === 'open_settings') {
     openSettingsAt(String(payload.cat || 'accounts'), String(payload.sub || ''));
+  } else if (act === 'sync_local_follows') {
+    if (Array.isArray(payload.localFollows)) {
+      state.localFollows = payload.localFollows;
+    }
+    renderSidebarFollows();
+    if (state.view === 'following') renderFollowingPage();
+    loadFollowedLive();
+    loadSidebarExtras();
   } else if (act === 'open_channel' && payload.login) {
     hideStreamTabsStageForBackground();
     openChannelProfile({

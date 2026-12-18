@@ -255,6 +255,7 @@ function attachUiZoom(win) {
 let pipSession = null;
 let pipResizeSession = null;
 let lastPipBounds = null;
+let lastPipAspectRatio = 16 / 9;
 let lastNormalMainBounds = null;
 let pendingPipOpen = null;
 let autoPipBlurTimer = null;
@@ -868,6 +869,8 @@ function isValidPipBounds(b) {
   if (!Number.isFinite(b.x) || !Number.isFinite(b.y)) return false;
   if (b.x < -10000 || b.y < -10000) return false;
   if (b.width < 256 || b.height < 144) return false;
+  const r = b.width / b.height;
+  if (!Number.isFinite(r) || r < 0.45 || r > 2.6) return false;
   try {
     const disp = screen.getDisplayMatching(b) || screen.getPrimaryDisplay();
     const wa = disp.workArea;
@@ -876,6 +879,36 @@ function isValidPipBounds(b) {
   } catch (_) {
     return b.width <= 1280 && b.height <= 800;
   }
+}
+
+function lockPipBoundsToRatio(bounds, ratio, edge = 'bottom-right', anchorBounds = null) {
+  const r = Number.isFinite(ratio) && ratio >= 0.45 && ratio <= 2.6 ? ratio : 16 / 9;
+  const ref = anchorBounds || bounds;
+  const minW = 256;
+  const minH = 144;
+  let dispWa = { x: 0, y: 0, width: 1920, height: 1080 };
+  try {
+    const disp = screen.getDisplayMatching(ref) || screen.getPrimaryDisplay();
+    if (disp?.workArea) dispWa = disp.workArea;
+  } catch (_) {}
+  const maxW = Math.max(minW, Math.min(Math.round(dispWa.width * 0.92), Math.round(dispWa.height * 0.92 * r)));
+  const e = String(edge || 'bottom-right').toLowerCase();
+  let targetW = bounds.width;
+  if (e === 'top' || e === 'bottom') {
+    targetW = bounds.height * r;
+  } else if (e === 'left' || e === 'right') {
+    targetW = bounds.width;
+  } else {
+    const dw = Math.abs(bounds.width - ref.width);
+    const dhAsW = Math.abs(bounds.height - ref.height) * r;
+    targetW = dw >= dhAsW ? bounds.width : bounds.height * r;
+  }
+  const clampedW = Math.max(minW, Math.min(maxW, Math.round(targetW)));
+  const lockedH = Math.max(minH, Math.round(clampedW / r));
+  const lockedW = Math.max(minW, Math.round(lockedH * r));
+  const x = e.includes('left') ? ref.x + ref.width - lockedW : bounds.x;
+  const y = e.includes('top') ? ref.y + ref.height - lockedH : bounds.y;
+  return { x: Math.round(x), y: Math.round(y), width: lockedW, height: lockedH };
 }
 
 function enforcePipBounds(win, b) {
@@ -983,8 +1016,10 @@ function attachPipWindowHandlers(wc) {
       if (isValidPipBounds(lastPipBounds)) {
         const refDisp = screen.getDisplayMatching(lastPipBounds) || display;
         const rwa = refDisp.workArea;
+        const initRatio = Number.isFinite(lastPipAspectRatio) && lastPipAspectRatio >= 0.45 && lastPipAspectRatio <= 2.6 ? lastPipAspectRatio : 16 / 9;
         pipW = Math.max(256, Math.min(Math.round(rwa.width * 0.85), Math.round(lastPipBounds.width)));
-        pipH = Math.max(144, Math.min(Math.round(rwa.height * 0.85), Math.round(lastPipBounds.height)));
+        pipH = Math.max(144, Math.min(Math.round(rwa.height * 0.85), Math.round(pipW / initRatio)));
+        pipW = Math.max(256, Math.round(pipH * initRatio));
         px = Math.max(rwa.x, Math.min(rwa.x + rwa.width - pipW, Math.round(lastPipBounds.x)));
         py = Math.max(rwa.y, Math.min(rwa.y + rwa.height - pipH, Math.round(lastPipBounds.y)));
       }
@@ -1040,16 +1075,41 @@ function attachPipWindowHandlers(wc) {
       pendingPipOpen = null;
       const isAuto = details.frameName === 'xtra-pip-auto' || Boolean(openInfo?.isAutoPip);
       const targetBounds = openInfo?.bounds || childWin.getBounds();
-      childWin._aspectRatio = targetBounds.height > 0 ? targetBounds.width / targetBounds.height : 16 / 9;
+      const initRatio = Number.isFinite(lastPipAspectRatio) && lastPipAspectRatio >= 0.45 && lastPipAspectRatio <= 2.6 ? lastPipAspectRatio : 16 / 9;
+      childWin._aspectRatio = initRatio;
       childWin._pipIsAuto = isAuto;
       childWin._pipRevealed = false;
       childWin._pipFullyVisible = false;
       childWin._pipTargetBounds = { ...targetBounds };
+      childWin._pipFixingRatio = false;
       try {
         childWin.setOpacity(0);
+        if (typeof childWin.setAspectRatio === 'function') {
+          childWin.setAspectRatio(initRatio);
+        }
         enforcePipBounds(childWin, targetBounds);
         childWin.setAlwaysOnTop(true, 'floating');
       } catch (_) {}
+      // Enforce locked aspect ratio even when Windows intercepts native border/corner drags (WM_NCHITTEST)
+      childWin.on('will-resize', (event, newBounds, resizeDetails) => {
+        if (childWin.isDestroyed() || childWin._pipFixingRatio) return;
+        const ratio = Number(childWin._aspectRatio) || 16 / 9;
+        if (!newBounds || newBounds.height <= 0) return;
+        const curRatio = newBounds.width / newBounds.height;
+        if (Math.abs(curRatio - ratio) > 0.025) {
+          event.preventDefault();
+          const curBounds = childWin.getBounds();
+          const locked = lockPipBoundsToRatio(newBounds, ratio, resizeDetails?.edge || 'bottom-right', curBounds);
+          childWin._pipFixingRatio = true;
+          try {
+            childWin.setBounds(locked, false);
+            if (childWin._pipFullyVisible && isValidPipBounds(locked)) lastPipBounds = locked;
+          } catch (_) {
+          } finally {
+            childWin._pipFixingRatio = false;
+          }
+        }
+      });
       // Safety fallback in case video is paused and requestVideoFrameCallback doesn't fire
       childWin._pipRevealTimer = setTimeout(() => {
         revealPipWindow(childWin);
@@ -1058,7 +1118,17 @@ function attachPipWindowHandlers(wc) {
         if (!childWin.isDestroyed() && childWin._pipFullyVisible) {
           try {
             const b = childWin.getBounds();
-            if (isValidPipBounds(b)) lastPipBounds = b;
+            const ratio = Number(childWin._aspectRatio) || 16 / 9;
+            if (!pipResizeSession && !childWin._pipFixingRatio && b.height > 0 && Math.abs((b.width / b.height) - ratio) > 0.04) {
+              const locked = lockPipBoundsToRatio(b, ratio, 'bottom-right', b);
+              childWin._pipFixingRatio = true;
+              try { childWin.setBounds(locked, false); } catch (_) {} finally { childWin._pipFixingRatio = false; }
+              if (isValidPipBounds(locked)) lastPipBounds = locked;
+              return;
+            }
+            if (isValidPipBounds(b) && b.height > 0 && Math.abs((b.width / b.height) - ratio) <= 0.05) {
+              lastPipBounds = b;
+            }
           } catch (_) {}
         }
       };
@@ -2485,6 +2555,12 @@ ipcMain.handle('xtra:invoke', async (ev, cmd, args = {}) => {
       if (pipWindow && !pipWindow.isDestroyed()) {
         const raw = Number(args?.ratio);
         const ratio = Number.isFinite(raw) && raw >= 0.5 && raw <= 2.5 ? raw : 16 / 9;
+        lastPipAspectRatio = ratio;
+        try {
+          if (typeof pipWindow.setAspectRatio === 'function') {
+            pipWindow.setAspectRatio(ratio);
+          }
+        } catch (_) {}
         if (Math.abs((pipWindow._aspectRatio || 16 / 9) - ratio) > 0.02) {
           pipWindow._aspectRatio = ratio;
           const cur = pipWindow._pipFullyVisible ? pipWindow.getBounds() : (pipWindow._pipTargetBounds || pipWindow.getBounds());
