@@ -10054,6 +10054,58 @@ function getDvrBounds() {
   return null;
 }
 
+function getLiveDvrDurationSecs(dvr) {
+  if (!dvr) return 0;
+  const elapsed = dvr.started_at
+    ? Math.max(0, Math.floor((Date.now() - Date.parse(dvr.started_at)) / 1000))
+    : 0;
+  return Math.max(Number(dvr.duration_secs) || 0, elapsed);
+}
+
+function getDvrPreviewFragments(h) {
+  if (!h || !Array.isArray(h.levels) || !h.levels.length) return null;
+  const lvlIdx = h.currentLevel >= 0 ? h.currentLevel : (h.nextLevel >= 0 ? h.nextLevel : 0);
+  const details = h.levels[lvlIdx]?.details || h.levels[0]?.details;
+  const frags = details?.fragments;
+  return Array.isArray(frags) && frags.length ? frags : null;
+}
+
+/**
+ * Snaps a hover timestamp onto the start keyframe of its HLS segment (mirrors ExoPlayer CLOSEST_SYNC),
+ * so Chromium decodes 1 single IDR frame instead of 200+ frames mid-segment.
+ */
+function snapDvrPreviewToSegment(h, targetSec) {
+  const frags = getDvrPreviewFragments(h);
+  if (!frags) return { seekSec: Math.max(0, targetSec), sn: null, playlistEnd: 0 };
+  const lastFrag = frags[frags.length - 1];
+  const playlistEnd = (lastFrag.start || 0) + (lastFrag.duration || 0);
+  let lo = 0;
+  let hi = frags.length - 1;
+  let bestIdx = 0;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const f = frags[mid];
+    const start = f.start || 0;
+    const end = start + (f.duration || 0);
+    if (targetSec < start) {
+      hi = mid - 1;
+    } else if (targetSec >= end) {
+      bestIdx = mid;
+      lo = mid + 1;
+    } else {
+      bestIdx = mid;
+      break;
+    }
+  }
+  const chosen = frags[bestIdx];
+  const seekSec = Math.max(0, (chosen.start || 0) + 0.05);
+  return {
+    seekSec,
+    sn: typeof chosen.sn === 'number' ? chosen.sn : bestIdx,
+    playlistEnd,
+  };
+}
+
 function destroyDvrPreviewPlayer() {
   clearTimeout(state.dvrPreviewSeekTimer);
   clearTimeout(state.dvrPreviewCleanupTimer);
@@ -10068,10 +10120,13 @@ function destroyDvrPreviewPlayer() {
   state.dvrPreviewIntentReady = false;
   state.dvrPreviewUrl = null;
   state.dvrPreviewManifestReady = false;
+  state.dvrPreviewManifestAt = 0;
+  state.dvrPreviewHasFrame = false;
   state.dvrPreviewPendingTarget = null;
   state.dvrPreviewQueuedTarget = null;
   state.dvrPreviewBusy = false;
   state.dvrPreviewLastTarget = -1;
+  state.dvrPreviewLastSn = null;
   const pv = $('dvrPreviewVideo');
   if (pv) {
     pv.pause();
@@ -10091,16 +10146,27 @@ function fmtRelativeBehind(sec) {
   return h > 0 ? `-${h}h${String(m).padStart(2, '0')}` : `-${m} min`;
 }
 
-function dvrCacheKeyFor(vid, sec) {
-  const bucket = Math.floor(Math.max(0, sec) / 15) * 15;
-  return `${vid || 'live'}:${bucket}`;
+function dvrCacheKeyFor(vid, sec, segSn = null) {
+  if (segSn !== null && segSn !== undefined) {
+    return `${vid || 'live'}:sn:${segSn}`;
+  }
+  const bucket = Math.floor(Math.max(0, sec) / 8) * 8;
+  return `${vid || 'live'}:b:${bucket}`;
 }
 
-function captureDvrThumbToCache(pv, vid, sec) {
+function lookupDvrCachedThumb(vid, sec, segSn = null) {
+  if (!state.dvrThumbCache) return null;
+  if (segSn !== null && segSn !== undefined) {
+    const bySn = state.dvrThumbCache.get(dvrCacheKeyFor(vid, sec, segSn));
+    if (bySn) return bySn;
+  }
+  return state.dvrThumbCache.get(dvrCacheKeyFor(vid, sec, null)) || null;
+}
+
+function captureDvrThumbToCache(pv, vid, sec, segSn = null) {
   try {
     if (!pv || !pv.videoWidth || !pv.videoHeight) return;
     if (!state.dvrThumbCache) state.dvrThumbCache = new Map();
-    const key = dvrCacheKeyFor(vid, sec);
     if (!state.dvrThumbCanvas) {
       state.dvrThumbCanvas = document.createElement('canvas');
       state.dvrThumbCanvas.width = 192;
@@ -10109,10 +10175,16 @@ function captureDvrThumbToCache(pv, vid, sec) {
     const ctx = state.dvrThumbCanvas.getContext('2d');
     ctx.drawImage(pv, 0, 0, 192, 108);
     const dataUrl = state.dvrThumbCanvas.toDataURL('image/jpeg', 0.72);
-    state.dvrThumbCache.set(key, dataUrl);
-    if (state.dvrThumbCache.size > 80) {
+    const put = (k) => {
+      state.dvrThumbCache.delete(k);
+      state.dvrThumbCache.set(k, dataUrl);
+    };
+    if (segSn !== null && segSn !== undefined) put(dvrCacheKeyFor(vid, sec, segSn));
+    put(dvrCacheKeyFor(vid, sec, null));
+    while (state.dvrThumbCache.size > 140) {
       const oldest = state.dvrThumbCache.keys().next().value;
-      if (oldest) state.dvrThumbCache.delete(oldest);
+      if (!oldest) break;
+      state.dvrThumbCache.delete(oldest);
     }
   } catch (_) {}
 }
@@ -10127,31 +10199,82 @@ function ensureDvrLowResPreview(targetSec) {
   }
 
   clearTimeout(state.dvrPreviewCleanupTimer);
-  const clampedTarget = Math.max(0, Math.min(Math.max(0, (dvr.duration_secs || targetSec) - 24), Math.floor(targetSec)));
+  const liveDur = getLiveDvrDurationSecs(dvr) || targetSec;
+  const clampedTarget = Math.max(0, Math.min(Math.max(0, liveDur - 18), Math.floor(targetSec)));
   const chTag = state.activeStream?.channel_login || 'dvr';
   const vidKey = dvr.video_id || chTag;
 
-  if (state.dvrThumbCache) {
-    const cachedUrl = state.dvrThumbCache.get(dvrCacheKeyFor(vidKey, clampedTarget));
-    if (cachedUrl && cacheImg) {
-      thumb.classList.remove('no-img', 'loading');
-      cacheImg.src = cachedUrl;
-      cacheImg.classList.remove('hidden');
-      return true;
-    }
+  const snapNow = state.dvrPreviewManifestReady && state.dvrPreviewHls
+    ? snapDvrPreviewToSegment(state.dvrPreviewHls, clampedTarget)
+    : { seekSec: clampedTarget, sn: null, playlistEnd: 0 };
+
+  const cachedUrl = lookupDvrCachedThumb(vidKey, clampedTarget, snapNow.sn);
+  if (cachedUrl && cacheImg) {
+    clearTimeout(state.dvrPreviewSeekTimer);
+    state.dvrPreviewSeekTimer = null;
+    state.dvrPreviewQueuedTarget = null;
+    thumb.classList.remove('no-img', 'loading');
+    cacheImg.src = cachedUrl;
+    cacheImg.classList.remove('hidden');
+    state.dvrPreviewLastTarget = snapNow.seekSec;
+    if (snapNow.sn !== null) state.dvrPreviewLastSn = snapNow.sn;
+    return true;
   }
 
-  const runPreviewSeek = (seekTo) => {
+  const runPreviewSeek = (rawTarget) => {
     const h = state.dvrPreviewHls;
-    if (!pv || !h || !state.dvrPreviewManifestReady) return;
+    const curDvr = state.liveDvrInfo;
+    if (!pv || !h || !curDvr || !state.dvrPreviewManifestReady) return;
+    const curLiveDur = getLiveDvrDurationSecs(curDvr) || rawTarget;
+    const snap = snapDvrPreviewToSegment(h, rawTarget);
+    // Refresh live DVR playlist if user hovers beyond the loaded playlist edge on a growing live stream
+    if (
+      snap.playlistEnd > 0 &&
+      rawTarget > snap.playlistEnd - 8 &&
+      curLiveDur > snap.playlistEnd + 22 &&
+      Date.now() - (state.dvrPreviewManifestAt || 0) > 20_000
+    ) {
+      state.dvrPreviewManifestReady = false;
+      state.dvrPreviewManifestAt = Date.now();
+      state.dvrPreviewPendingTarget = rawTarget;
+      state.dvrPreviewBusy = true;
+      state.dvrPreviewSeekAt = performance.now();
+      try {
+        h.stopLoad();
+        h.loadSource(curDvr.low_res_preview_url);
+      } catch (_) {
+        state.dvrPreviewBusy = false;
+      }
+      return;
+    }
+
+    const hit = lookupDvrCachedThumb(vidKey, rawTarget, snap.sn);
+    if (hit && cacheImg) {
+      clearTimeout(state.dvrPreviewSeekTimer);
+      state.dvrPreviewSeekTimer = null;
+      state.dvrPreviewQueuedTarget = null;
+      thumb.classList.remove('no-img', 'loading');
+      cacheImg.src = hit;
+      cacheImg.classList.remove('hidden');
+      state.dvrPreviewLastTarget = snap.seekSec;
+      state.dvrPreviewLastSn = snap.sn;
+      state.dvrPreviewBusy = false;
+      return;
+    }
+
+    if (snap.sn !== null && snap.sn === state.dvrPreviewLastSn && state.dvrPreviewHasFrame) {
+      return;
+    }
+
     state.dvrPreviewBusy = true;
-    state.dvrPreviewLastTarget = seekTo;
+    state.dvrPreviewLastTarget = snap.seekSec;
+    state.dvrPreviewLastSn = snap.sn;
     state.dvrPreviewSeekAt = performance.now();
-    diagLog('DVR', `[${chTag}] Miniature seek -> ${seekTo}s (depuis ${Math.round(pv.currentTime || 0)}s)`);
+    diagLog('DVR', `[${chTag}] Miniature seek -> ${Math.round(snap.seekSec)}s (sn=${snap.sn ?? '-'} · depuis ${Math.round(pv.currentTime || 0)}s)`);
     try {
       h.stopLoad();
-      pv.currentTime = seekTo;
-      h.startLoad(seekTo);
+      pv.currentTime = snap.seekSec;
+      h.startLoad(snap.seekSec);
     } catch (e) {
       state.dvrPreviewBusy = false;
       diagLog('DVR', `[${chTag}] Erreur seek miniature: ${e}`, 'WARN');
@@ -10162,25 +10285,29 @@ function ensureDvrLowResPreview(targetSec) {
     destroyDvrPreviewPlayer();
     state.dvrPreviewUrl = dvr.low_res_preview_url;
     state.dvrPreviewManifestReady = false;
+    state.dvrPreviewManifestAt = Date.now();
+    state.dvrPreviewHasFrame = false;
     state.dvrPreviewPendingTarget = clampedTarget;
     state.dvrPreviewQueuedTarget = null;
     state.dvrPreviewBusy = true;
     state.dvrPreviewLastTarget = clampedTarget;
+    state.dvrPreviewLastSn = null;
     state.dvrPreviewSeekAt = performance.now();
-    diagLog('DVR', `[${chTag}] Init miniature vidéo 160p (target=${clampedTarget}s · dur=${dvr.duration_secs}s)`);
+    diagLog('DVR', `[${chTag}] Init miniature vidéo (target=${clampedTarget}s · dur=${liveDur}s)`);
 
-    thumb.classList.remove('no-img');
+    // Keep box hidden until first real frame decodes (zero black box flash!)
+    thumb.classList.add('no-img');
     thumb.style.backgroundImage = '';
     pv.classList.remove('hidden');
     if (cacheImg) cacheImg.classList.add('hidden');
 
     const h = new window.Hls({
-      enableWorker: false,
+      enableWorker: true,
       lowLatencyMode: false,
       autoStartLoad: false,
-      maxBufferLength: 3,
-      maxMaxBufferLength: 6,
-      backBufferLength: 4,
+      maxBufferLength: 1.5,
+      maxMaxBufferLength: 3,
+      backBufferLength: 2,
       liveSyncDurationCount: 3,
       liveMaxLatencyDurationCount: Infinity,
       startPosition: clampedTarget,
@@ -10189,19 +10316,32 @@ function ensureDvrLowResPreview(targetSec) {
     pv.muted = true;
     pv.volume = 0;
     const onDecoded = () => {
+      if (state.dvrPreviewHls !== h) return;
       state.dvrPreviewBusy = false;
-      thumb.classList.remove('no-img', 'loading');
-      pv.classList.remove('hidden');
-      if (cacheImg) cacheImg.classList.add('hidden');
+      state.dvrPreviewHasFrame = true;
       try { pv.pause(); } catch (_) {}
-      const decodedAt = Math.round(pv.currentTime || 0);
-      captureDvrThumbToCache(pv, vidKey, decodedAt);
+      const decodedExact = pv.currentTime || 0;
+      const decodedAt = Math.round(decodedExact);
+      const decodedSnap = snapDvrPreviewToSegment(h, decodedExact);
+      const curVidKey = state.liveDvrInfo?.video_id || state.activeStream?.channel_login || vidKey;
+      captureDvrThumbToCache(pv, curVidKey, decodedAt, decodedSnap.sn);
+      const cacheShown = Boolean(cacheImg && !cacheImg.classList.contains('hidden'));
+      const matchesWanted =
+        !cacheShown ||
+        (decodedSnap.sn !== null && decodedSnap.sn === state.dvrPreviewLastSn) ||
+        Math.abs(decodedAt - state.dvrPreviewLastTarget) <= 6;
+      if (matchesWanted) {
+        thumb.classList.remove('no-img', 'loading');
+        pv.classList.remove('hidden');
+        if (cacheImg) cacheImg.classList.add('hidden');
+      }
       const ms = Math.round(performance.now() - (state.dvrPreviewSeekAt || performance.now()));
       diagLog('DVR', `[${chTag}] Miniature décodée t=${decodedAt}s (${ms}ms · ${pv.videoWidth}x${pv.videoHeight})`);
       if (typeof state.dvrPreviewQueuedTarget === 'number') {
         const nextT = state.dvrPreviewQueuedTarget;
         state.dvrPreviewQueuedTarget = null;
-        if (Math.abs(nextT - decodedAt) > 3) {
+        const nextSnap = snapDvrPreviewToSegment(h, nextT);
+        if ((nextSnap.sn !== null && nextSnap.sn !== state.dvrPreviewLastSn) || Math.abs(nextSnap.seekSec - decodedAt) > 2) {
           runPreviewSeek(nextT);
         }
       }
@@ -10211,18 +10351,29 @@ function ensureDvrLowResPreview(targetSec) {
     h.on(window.Hls.Events.MANIFEST_PARSED, (_ev, data) => {
       if (state.dvrPreviewHls !== h) return;
       state.dvrPreviewManifestReady = true;
+      state.dvrPreviewManifestAt = Date.now();
       const lvls = data?.levels || h.levels || [];
       const lvlIdx = pickLowestVideoLevel(lvls);
-      const startAt = typeof state.dvrPreviewPendingTarget === 'number' ? state.dvrPreviewPendingTarget : clampedTarget;
-      state.dvrPreviewLastTarget = startAt;
-      state.dvrPreviewSeekAt = performance.now();
-      diagLog('DVR', `[${chTag}] Manifest miniature prêt (${lvls.length} pistes) -> chargement t=${startAt}s`);
+      const rawStart = typeof state.dvrPreviewPendingTarget === 'number' ? state.dvrPreviewPendingTarget : clampedTarget;
+      state.dvrPreviewPendingTarget = null;
       if (lvlIdx >= 0) {
         h.currentLevel = lvlIdx;
         h.nextLevel = lvlIdx;
       }
-      h.startLoad(startAt);
+      const snap = snapDvrPreviewToSegment(h, rawStart);
+      state.dvrPreviewLastTarget = snap.seekSec;
+      state.dvrPreviewLastSn = snap.sn;
+      state.dvrPreviewSeekAt = performance.now();
+      diagLog('DVR', `[${chTag}] Manifest miniature prêt (${lvls.length} pistes) -> chargement t=${Math.round(snap.seekSec)}s (sn=${snap.sn ?? '-'})`);
+      try {
+        if (pv.readyState >= 1) pv.currentTime = snap.seekSec;
+      } catch (_) {}
+      h.startLoad(snap.seekSec);
       try { pv.pause(); } catch (_) {}
+    });
+    h.on(window.Hls.Events.LEVEL_LOADED, () => {
+      if (state.dvrPreviewHls !== h) return;
+      state.dvrPreviewManifestAt = Date.now();
     });
     h.on(window.Hls.Events.ERROR, (_ev, data) => {
       state.dvrPreviewBusy = false;
@@ -10238,30 +10389,41 @@ function ensureDvrLowResPreview(targetSec) {
     return true;
   }
 
-  thumb.classList.remove('no-img');
-  pv.classList.remove('hidden');
+  if (state.dvrPreviewHasFrame) {
+    thumb.classList.remove('no-img');
+    pv.classList.remove('hidden');
+  }
 
   if (!state.dvrPreviewManifestReady) {
     state.dvrPreviewPendingTarget = clampedTarget;
     return true;
   }
 
-  if (Math.abs(clampedTarget - state.dvrPreviewLastTarget) < 3.5) {
+  if (
+    (snapNow.sn !== null && snapNow.sn === state.dvrPreviewLastSn) ||
+    Math.abs(snapNow.seekSec - state.dvrPreviewLastTarget) < 1.5
+  ) {
     return true;
   }
 
   const elapsedBusy = performance.now() - (state.dvrPreviewSeekAt || 0);
-  if (state.dvrPreviewBusy && elapsedBusy < 650) {
+  if (state.dvrPreviewBusy && elapsedBusy < 260) {
     state.dvrPreviewQueuedTarget = clampedTarget;
+    clearTimeout(state.dvrPreviewSeekTimer);
+    state.dvrPreviewSeekTimer = setTimeout(() => {
+      if (typeof state.dvrPreviewQueuedTarget === 'number') {
+        const q = state.dvrPreviewQueuedTarget;
+        state.dvrPreviewQueuedTarget = null;
+        runPreviewSeek(q);
+      }
+    }, Math.max(40, 260 - elapsedBusy));
     return true;
   }
 
   clearTimeout(state.dvrPreviewSeekTimer);
   state.dvrPreviewSeekTimer = setTimeout(() => {
-    if (Math.abs((pv.currentTime || 0) - clampedTarget) > 2.5) {
-      runPreviewSeek(clampedTarget);
-    }
-  }, 85);
+    runPreviewSeek(clampedTarget);
+  }, 55);
   return true;
 }
 
@@ -10317,8 +10479,9 @@ function updateDvrHoverPreview(clientX) {
     const dvr = state.liveDvrInfo;
     const chTag = state.activeStream?.channel_login || 'dvr';
     const vidKey = dvr.video_id || chTag;
-    const clampedTarget = Math.max(0, Math.min(Math.max(0, (dvr.duration_secs || hoverSec) - 24), Math.floor(hoverSec)));
-    const hasCachedThumb = Boolean(state.dvrThumbCache && state.dvrThumbCache.has(dvrCacheKeyFor(vidKey, clampedTarget)));
+    const liveDur = getLiveDvrDurationSecs(dvr) || hoverSec;
+    const clampedTarget = Math.max(0, Math.min(Math.max(0, liveDur - 18), Math.floor(hoverSec)));
+    const hasCachedThumb = Boolean(lookupDvrCachedThumb(vidKey, clampedTarget, null));
     if (state.dvrDragging || state.dvrPreviewHls || state.dvrPreviewIntentReady || hasCachedThumb) {
       ensureDvrLowResPreview(hoverSec);
     } else {
@@ -10331,7 +10494,7 @@ function updateDvrHoverPreview(clientX) {
           if (typeof state.dvrPreviewLatestHoverSec === 'number') {
             ensureDvrLowResPreview(state.dvrPreviewLatestHoverSec);
           }
-        }, 250);
+        }, 120);
       }
     }
   } else {

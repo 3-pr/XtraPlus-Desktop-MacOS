@@ -2748,14 +2748,14 @@ impl TwitchClient {
             None => None,
         };
 
-        // Fallback to direct low-res CloudFront DVR playlist (160p30/360p30/480p30) for live hover video preview
-        // when Twitch hasn't published the storyboard sprite sheet yet (exactly like Twitch Guard!)
+        // Fallback to direct low-res CloudFront DVR playlist (160p30/360p30/480p30, or chunked for non-transcoded channels)
+        // for live hover video preview when Twitch hasn't published the storyboard sprite sheet yet.
         let mut low_res_preview_url = None;
         if storyboard.is_none() {
             let preview_src = info_url.as_deref().or(matched_anim.as_deref());
             if let Some(src) = preview_src {
                 if let Some((folder, _)) = src.split_once("/storyboards/") {
-                    for rend in ["160p30", "360p30", "480p30"] {
+                    for rend in ["160p30", "360p30", "480p30", "chunked"] {
                         let cand = format!("{folder}/{rend}/index-dvr.m3u8");
                         if let Ok(resp) = self
                             .http
