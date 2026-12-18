@@ -2557,6 +2557,12 @@ ipcMain.handle('xtra:invoke', async (ev, cmd, args = {}) => {
       return handlePopoutAdjustWidth(args);
     case 'popout_return_to_main':
       return handlePopoutReturnToMain(args);
+    case 'popout_play_state':
+      emitToWindow(mainWindow, 'popout-play-state', {
+        channel_login: String(args?.channel_login || args?.login || '').trim().toLowerCase(),
+        paused: Boolean(args?.paused),
+      });
+      return null;
     case 'check_app_update':
       return handleCheckAppUpdate(args);
     case 'download_and_install_update':

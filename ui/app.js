@@ -403,6 +403,7 @@ const state = {
   updatePromptedVer: '',
   stagedUpdate: null,
   openPopoutChannels: new Set(),
+  pausedPopoutChannels: new Set(),
   handoffMuted: false,
   pendingReturnPopoutId: '',
   popoutSession: null,
@@ -934,6 +935,7 @@ async function init() {
           const v = $('mainVideo');
           return Boolean(state.activeStream && !state.isChannelOffline && !state.audioOnlyMode && v && !v.paused && !v.ended);
         },
+        flushStats: () => flushAllWatchStatsTicks(),
         cleanup: cleanupTab,
       };
     }
@@ -1581,6 +1583,70 @@ function flushWatchStatsTick() {
     deltaBytes: Math.round(pending.deltaBytes),
     gameName: pending.gameName || null,
   }).catch(() => {});
+}
+
+function flushSecondaryWatchStatsForItem(item) {
+  if (!item || !item._watchPending) return Promise.resolve();
+  const pending = item._watchPending;
+  item._watchPending = null;
+  item._watchLastFlushAt = Date.now();
+  if (state.config?.ui?.watch_stats_enabled === false) return Promise.resolve();
+  if (pending.deltaMs <= 0 && pending.deltaBytes <= 0) return Promise.resolve();
+  return invoke('record_watch_tick', {
+    login: pending.login,
+    name: pending.name,
+    deltaMs: Math.round(pending.deltaMs),
+    deltaBytes: Math.round(pending.deltaBytes),
+    gameName: pending.gameName || null,
+  }).catch(() => {});
+}
+
+function tickSecondaryWatchStatsList(items, deltaMs, now, skipPredicate = null) {
+  if (!Array.isArray(items) || !items.length) return;
+  if (state.config?.ui?.watch_stats_enabled === false) return;
+  for (const item of items) {
+    if (!item || !item.login) continue;
+    if (skipPredicate && skipPredicate(item)) continue;
+    const v = item.videoEl;
+    if (!v || v.paused || v.ended || v.readyState < 2) continue;
+    const bytes = item._watchBytesAcc || 0;
+    item._watchBytesAcc = 0;
+    const login = String(item.login).toLowerCase();
+    const name = item.name || login;
+    const gameName = item.gameName || null;
+    if (item._watchPending && item._watchPending.login !== login) {
+      flushSecondaryWatchStatsForItem(item);
+    }
+    if (!item._watchPending) {
+      item._watchPending = { login, name, deltaMs: 0, deltaBytes: 0, gameName };
+      if (!item._watchLastFlushAt) item._watchLastFlushAt = now;
+    }
+    item._watchPending.deltaMs += deltaMs;
+    item._watchPending.deltaBytes += bytes;
+    if (gameName) item._watchPending.gameName = gameName;
+    if (now - (item._watchLastFlushAt || 0) >= 15_000) {
+      flushSecondaryWatchStatsForItem(item);
+    }
+  }
+}
+
+function flushAllWatchStatsTicks() {
+  const jobs = [flushWatchStatsTick()];
+  if (state.msActive && Array.isArray(state.msTiles)) {
+    for (const tile of state.msTiles) {
+      if (tile && !tile.isPrimary && tile._watchPending) {
+        jobs.push(flushSecondaryWatchStatsForItem(tile));
+      }
+    }
+  }
+  if (Array.isArray(state.pipOverlays)) {
+    for (const p of state.pipOverlays) {
+      if (p && p._watchPending) {
+        jobs.push(flushSecondaryWatchStatsForItem(p));
+      }
+    }
+  }
+  return Promise.all(jobs);
 }
 
 function cacheAvatarUrl(login, url) {
@@ -2446,6 +2512,7 @@ function navigate(view) {
     else loadTopGames();
   }
   if (view === 'stats') { renderStatsRail(); loadDashboard(); }
+  else { stopStatsLiveClock(); }
   if (view === 'logs') { pollDiagLogs(true); }
   if (view !== 'settings') { stopAboutTelemetryPolling(); }
   if (view === 'settings') { renderSettingsNav(); renderSettingsPane(); }
@@ -7639,6 +7706,14 @@ function setupSecondaryLivePlayback({ item, hls, video, url, channelLogin, getWi
     }
   };
 
+  hls.on(window.Hls.Events.FRAG_LOADED, (_ev, data) => {
+    if (!isAlive() || item.hls !== hls) return;
+    const loaded = data?.frag?.stats?.loaded || 0;
+    if (loaded) {
+      item._watchBytesAcc = (item._watchBytesAcc || 0) + loaded;
+    }
+  });
+
   hls.on(window.Hls.Events.MANIFEST_PARSED, () => {
     if (!isAlive() || item.hls !== hls) return;
     capHlsQualityForWidth(hls, getWidthPx(), false, typeof getMsOpts === 'function' ? getMsOpts() : null);
@@ -10731,6 +10806,7 @@ function enterMultiStreamWith(extraStream = null, skipPicker = false) {
         login,
         name: extraStream.channel_name || login,
         channelId: extraStream.channel_id || '',
+        gameName: extraStream.game_name || null,
         avatarUrl: extraStream.avatar_url || findKnownAvatar(login),
         isPrimary: false,
         primaryReplaced: false,
@@ -10744,6 +10820,9 @@ function enterMultiStreamWith(extraStream = null, skipPicker = false) {
         volSaveTimer: null,
       };
       state.msTiles.push(tile);
+      if (state.config?.ui?.watch_stats_enabled !== false) {
+        invoke('record_stream_opened', { login, name: tile.name }).catch(() => {});
+      }
       hydrateTileAvatar(tile);
       // Load saved per-streamer volume from SQLite (instead of hardcoded 80%!)
       invoke('get_streamer_volume', { login })
@@ -10919,6 +10998,7 @@ function exitMultiStream(switchToFocused = true) {
     clearTimeout(t.volSaveTimer);
     detachMultiTilePlaySync(t);
     if (!t.isPrimary) {
+      flushSecondaryWatchStatsForItem(t);
       if (t.hls) {
         try { t.hls.destroy(); } catch (_) {}
         t.hls = null;
@@ -11403,6 +11483,7 @@ function removeMultiTile(idx) {
     tile.hls.destroy();
     tile.hls = null;
   }
+  flushSecondaryWatchStatsForItem(tile);
   state.msTiles.splice(idx, 1);
   stopProxyChannelIfUnused(tile.login);
   if (state.msFocusIndex >= state.msTiles.length) state.msFocusIndex = 0;
@@ -12099,6 +12180,7 @@ function removePipOverlay(id) {
   const idx = state.pipOverlays.findIndex((p) => p.id === id);
   if (idx < 0) return;
   const p = state.pipOverlays[idx];
+  flushSecondaryWatchStatsForItem(p);
   clearTimeout(p.osdTimer);
   clearTimeout(p.volSaveTimer);
   if (p.hls) {
@@ -12109,6 +12191,7 @@ function removePipOverlay(id) {
   state.pipOverlays.splice(idx, 1);
   stopProxyChannelIfUnused(p.login);
   updatePipOverlayButtonBadge();
+  if (IS_TAB_WINDOW) notifyTabMetaToParent();
 }
 
 function clearAllPipOverlays() {
@@ -12190,6 +12273,7 @@ function syncPipOverlaysForActiveStream() {
   if (changed) {
     renderChatSourceSwitcher();
     updatePipOverlayButtonBadge();
+    if (IS_TAB_WINDOW) notifyTabMetaToParent();
   }
 }
 
@@ -12312,6 +12396,7 @@ async function addPipOverlayStream(stream, initialRect = null) {
     login,
     name,
     channelId: stream.channel_id || '',
+    gameName: stream.game_name || null,
     avatarUrl: stream.avatar_url || findKnownAvatar(login),
     el: card,
     videoEl: v,
@@ -12325,6 +12410,14 @@ async function addPipOverlayStream(stream, initialRect = null) {
   };
   state.pipOverlays.push(pipObj);
   updatePipOverlayButtonBadge();
+  if (state.config?.ui?.watch_stats_enabled !== false) {
+    invoke('record_stream_opened', { login, name }).catch(() => {});
+  }
+  if (IS_TAB_WINDOW) {
+    v.addEventListener('play', () => notifyTabMetaToParent());
+    v.addEventListener('pause', () => notifyTabMetaToParent());
+    notifyTabMetaToParent();
+  }
 
   const applyPipAudio = (showOsd = false, save = true) => {
     const vol = Math.max(0, Math.min(100, Math.round(pipObj.volume)));
@@ -23408,6 +23501,139 @@ function computePeriodStats(d, period) {
   };
 }
 
+function fmtDurationMsDetailed(ms) {
+  const totalSec = Math.max(0, Math.floor((Number(ms) || 0) / 1000));
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  const s = totalSec % 60;
+  if (h > 0) return `${h}h${String(m).padStart(2, '0')}m${String(s).padStart(2, '0')}s`;
+  if (m > 0) return `${m}m${String(s).padStart(2, '0')}s`;
+  return `${s}s`;
+}
+
+function getActiveWatchingMap() {
+  const map = new Map();
+  const mark = (rawLogin, isPlaying) => {
+    const low = String(rawLogin || '').trim().toLowerCase();
+    if (!low) return;
+    const prev = map.get(low);
+    map.set(low, { playing: Boolean(prev?.playing || isPlaying) });
+  };
+
+  // 1) Browser-style stream tabs (also covers External/Auto PiP & tab-embedded Superposer overlays)
+  for (const tb of state.streamTabs || []) {
+    if (!tb || !tb.channel_login) continue;
+    let isPlaying = Boolean(tb.playing);
+    try {
+      const snap = tb.iframe?.contentWindow?.__xtraTabApi?.getMiniSnapshot?.();
+      if (snap) {
+        isPlaying = Boolean(!snap.paused && !snap.isOffline);
+      }
+    } catch (_) {}
+    mark(tb.channel_login, isPlaying);
+    if (Array.isArray(tb.pip_overlays)) {
+      for (const ov of tb.pip_overlays) {
+        if (ov?.login) mark(ov.login, Boolean(ov.playing));
+      }
+    }
+  }
+
+  // 2) Multi-Stream tiles (when active in main window)
+  if (state.msActive && Array.isArray(state.msTiles)) {
+    for (const tile of state.msTiles) {
+      if (!tile || !tile.login) continue;
+      const v = tile.isPrimary ? $('mainVideo') : tile.videoEl;
+      const isPlaying = Boolean(v && !v.paused && !v.ended);
+      mark(tile.login, isPlaying);
+    }
+  }
+
+  // 3) Detached popout windows
+  for (const popLogin of state.openPopoutChannels || []) {
+    const low = String(popLogin || '').trim().toLowerCase();
+    if (low) mark(low, !state.pausedPopoutChannels?.has(low));
+  }
+
+  // 4) Direct main-window playback & main-window Superposer overlays (fallback)
+  if (state.activeStream?.channel_login && !state.popoutParkedChannel) {
+    const v = $('mainVideo');
+    const isPlaying = Boolean(!state.isChannelOffline && v && !v.paused && !v.ended);
+    mark(state.activeStream.channel_login, isPlaying);
+  }
+  for (const p of state.pipOverlays || []) {
+    if (p && !p.autoHidden && p.login) {
+      mark(p.login, Boolean(p.videoEl && !p.videoEl.paused && !p.videoEl.ended));
+    }
+  }
+
+  return map;
+}
+
+let _statsLiveClockTimer = null;
+
+function stopStatsLiveClock() {
+  if (_statsLiveClockTimer) {
+    clearInterval(_statsLiveClockTimer);
+    _statsLiveClockTimer = null;
+  }
+}
+
+function syncStatsLiveClock() {
+  if (
+    IS_POPOUT_WINDOW ||
+    state.view !== 'stats' ||
+    document.hidden ||
+    state.config?.ui?.watch_stats_enabled === false
+  ) {
+    stopStatsLiveClock();
+    return;
+  }
+  const wrap = $('statsContent');
+  if (!wrap) {
+    stopStatsLiveClock();
+    return;
+  }
+  const hasLiveNodes = Boolean(wrap.querySelector('[data-live-watch-login], [data-live-total-ms]'));
+  if (!hasLiveNodes) {
+    stopStatsLiveClock();
+    return;
+  }
+  if (_statsLiveClockTimer) return;
+  _statsLiveClockTimer = setInterval(() => {
+    if (state.view !== 'stats' || document.hidden || state.config?.ui?.watch_stats_enabled === false) {
+      stopStatsLiveClock();
+      return;
+    }
+    const content = $('statsContent');
+    if (!content) {
+      stopStatsLiveClock();
+      return;
+    }
+    const watchingMap = getActiveWatchingMap();
+    let playingCount = 0;
+    for (const info of watchingMap.values()) {
+      if (info.playing) playingCount += 1;
+    }
+    const perNodes = content.querySelectorAll('[data-live-watch-login]');
+    perNodes.forEach((el) => {
+      const login = el.dataset.liveWatchLogin;
+      if (!login) return;
+      const info = watchingMap.get(login);
+      if (info && info.playing) {
+        const nextMs = (Number(el.dataset.liveWatchMs) || 0) + 1000;
+        el.dataset.liveWatchMs = String(nextMs);
+        el.textContent = fmtDurationMsDetailed(nextMs);
+      }
+    });
+    const totalEl = content.querySelector('[data-live-total-ms]');
+    if (totalEl && playingCount > 0) {
+      const nextTotal = (Number(totalEl.dataset.liveTotalMs) || 0) + playingCount * 1000;
+      totalEl.dataset.liveTotalMs = String(nextTotal);
+      totalEl.textContent = fmtDurationMsDetailed(nextTotal);
+    }
+  }, 1000);
+}
+
 async function loadDashboard() {
   if (!getActiveAccount()) {
     state.dashboard = {
@@ -23436,7 +23662,14 @@ async function loadDashboard() {
     renderStatsContent();
     return;
   }
-  await flushWatchStatsTick();
+  const flushJobs = [flushAllWatchStatsTicks()];
+  for (const tb of state.streamTabs || []) {
+    try {
+      const p = tb.iframe?.contentWindow?.__xtraTabApi?.flushStats?.();
+      if (p && typeof p.then === 'function') flushJobs.push(p.catch(() => {}));
+    } catch (_) {}
+  }
+  await Promise.all(flushJobs);
   state.dashboard = await invoke('get_dashboard_snapshot');
   renderStatsContent();
 }
@@ -23738,7 +23971,7 @@ async function openStatsMessagesModal(login, displayName, totalCount = 0) {
 function renderStatsChannelsTable(d) {
   const wrap = $('statsChannelsTableWrap');
   if (!wrap) return;
-  const watchingLogin = (state.activeStream?.channel_login || '').toLowerCase();
+  const watchingMap = getActiveWatchingMap();
   const q = (state.statsChannelSearch || '').trim().toLowerCase();
   const sortBy = state.statsChannelSort || 'watch';
   const allStreamers = d.streamers || [];
@@ -23781,7 +24014,8 @@ function renderStatsChannelsTable(d) {
         ${rows
           .map((s, idx) => {
             const av = findKnownAvatar(s.channel_login);
-            const isNow = watchingLogin && s.channel_login.toLowerCase() === watchingLogin;
+            const lowLogin = (s.channel_login || '').toLowerCase();
+            const isNow = watchingMap.has(lowLogin);
             const watchMs = Number(s.watch_ms) || 0;
             const barW = Math.max(3, Math.round((watchMs / maxWatch) * 100));
             const sharePct = Math.round((watchMs / totalAllWatchMs) * 100);
@@ -23789,6 +24023,12 @@ function renderStatsChannelsTable(d) {
             const msgCellHtml = msgCount > 0
               ? `<button type="button" class="stats-msg-pill" data-login="${escapeHtml(s.channel_login)}" data-name="${escapeHtml(s.channel_name)}" data-count="${msgCount}" title="${escapeHtml(t('st_msg_view_tt'))}">${Icons.chat(12)}<span>${msgCount}</span></button>`
               : `<span style="color:var(--muted)">0</span>`;
+            const durHtml = isNow
+              ? `<span style="font-weight:700;color:var(--accent-light);font-variant-numeric:tabular-nums" data-live-watch-login="${escapeHtml(lowLogin)}" data-live-watch-ms="${watchMs}">${fmtDurationMsDetailed(watchMs)}</span>`
+              : `<span style="font-weight:650;font-variant-numeric:tabular-nums">${fmtDurationMs(watchMs)}</span>`;
+            const lastSeenHtml = isNow
+              ? `<span style="color:#4ade80;font-weight:700;font-size:11.5px">${escapeHtml(t('in_progress_pill'))}</span>`
+              : `<span style="color:var(--muted);font-size:12px;white-space:nowrap">${escapeHtml(fmtRelativeStatsTime(s.last_seen_ms, false))}</span>`;
             return `<tr class="stats-streamer-row">
               <td style="color:var(--muted);font-weight:700;font-variant-numeric:tabular-nums">${idx + 1}</td>
               <td>
@@ -23803,7 +24043,7 @@ function renderStatsChannelsTable(d) {
               <td>
                 <div class="tg-inline-bar-cell">
                   <div class="stats-watch-head">
-                    <span style="font-weight:650;font-variant-numeric:tabular-nums">${fmtDurationMs(watchMs)}</span>
+                    ${durHtml}
                     <span class="stats-watch-pct">${sharePct}%</span>
                   </div>
                   <div class="tg-bar-track"><div class="tg-bar-fill" style="width:${barW}%"></div></div>
@@ -23812,7 +24052,7 @@ function renderStatsChannelsTable(d) {
               <td style="font-variant-numeric:tabular-nums">${fmtBytes(s.bandwidth_bytes)}</td>
               <td style="font-variant-numeric:tabular-nums">${msgCellHtml}</td>
               <td style="color:var(--success);font-weight:650;font-variant-numeric:tabular-nums">${s.ad_pubs_blocked || 0}</td>
-              <td style="color:var(--muted);font-size:12px;white-space:nowrap">${escapeHtml(fmtRelativeStatsTime(s.last_seen_ms, isNow))}</td>
+              <td>${lastSeenHtml}</td>
               <td>${adShareMedalBadge(s.watch_ms, s.ads_blocked_ms)}</td>
             </tr>`;
           })
@@ -23826,6 +24066,7 @@ function renderStatsChannelsTable(d) {
   wrap.querySelectorAll('.stats-msg-pill').forEach((btn) => {
     btn.onclick = () => openStatsMessagesModal(btn.dataset.login, btn.dataset.name, Number(btn.dataset.count) || 0);
   });
+  syncStatsLiveClock();
 }
 
 function renderStatsContent() {
@@ -23897,6 +24138,8 @@ function renderStatsContent() {
     const chestsClaimed = Number(tot.channel_points_chests) || 0;
     const pointsClaimed = Number(tot.channel_points_claimed) || 0;
     const rhythm = computeViewingRhythm(d.heatmap);
+    const watchingMap = getActiveWatchingMap();
+    const hasActiveWatch = watchingMap.size > 0 && state.config?.ui?.watch_stats_enabled !== false;
 
     wrap.innerHTML = `
       <div class="tg-hero-grid">
@@ -23906,7 +24149,7 @@ function renderStatsContent() {
             <span class="tg-kpi-badge">${Icons.clock(14)}</span>
           </div>
           <div class="tg-kpi-val-row">
-            <div class="tg-kpi-value">${fmtDurationMs(pStats.watchMs)}</div>
+            <div class="tg-kpi-value" ${hasActiveWatch ? `data-live-total-ms="${pStats.watchMs}"` : ''}>${hasActiveWatch ? fmtDurationMsDetailed(pStats.watchMs) : fmtDurationMs(pStats.watchMs)}</div>
             ${trendHtml}
           </div>
           <div class="tg-kpi-sub">${pStats.avgPerDayMs > 0 ? escapeHtml(t('st_avg_per_day', { val: fmtDurationMs(pStats.avgPerDayMs) })) : escapeHtml(t('st_sub_watch'))}</div>
@@ -24011,8 +24254,11 @@ function renderStatsContent() {
                 ${topStreamers
                   .map((s, idx) => {
                     const av = findKnownAvatar(s.channel_login);
-                    const pct = Math.round(((Number(s.watch_ms) || 0) / totalStreamerMs) * 100);
-                    const widthPct = Math.max(4, Math.round(((Number(s.watch_ms) || 0) / maxStreamerMs) * 100));
+                    const lowLogin = (s.channel_login || '').toLowerCase();
+                    const isNow = watchingMap.has(lowLogin);
+                    const watchMs = Number(s.watch_ms) || 0;
+                    const pct = Math.round((watchMs / totalStreamerMs) * 100);
+                    const widthPct = Math.max(4, Math.round((watchMs / maxStreamerMs) * 100));
                     return `<div class="tg-bar-row">
                       <div class="tg-bar-head">
                         <div class="tg-bar-ident">
@@ -24021,9 +24267,10 @@ function renderStatsContent() {
                             ${av ? `<img class="follow-avatar" style="width:24px;height:24px" src="${escapeHtml(av)}" alt="" />` : `<span class="ms-tile-avatar-fallback" style="width:24px;height:24px;font-size:11px">${escapeHtml((s.channel_name || '?')[0].toUpperCase())}</span>`}
                             <span class="tg-bar-name">${escapeHtml(s.channel_name)}</span>
                           </button>
+                          ${isNow ? `<span class="tg-live-watching-pill">${escapeHtml(t('in_progress_pill'))}</span>` : ''}
                         </div>
                         <div class="tg-bar-meta">
-                          <span class="tg-bar-val">${fmtDurationMs(s.watch_ms)}</span>
+                          <span class="tg-bar-val" ${isNow ? `style="color:var(--accent-light)" data-live-watch-login="${escapeHtml(lowLogin)}" data-live-watch-ms="${watchMs}"` : ''}>${isNow ? fmtDurationMsDetailed(watchMs) : fmtDurationMs(watchMs)}</span>
                           <span class="tg-bar-pct">${escapeHtml(t('st_share_of_total', { pct }))}</span>
                         </div>
                       </div>
@@ -24343,7 +24590,7 @@ function renderStatsContent() {
     const avgSess = sessions.length ? sessions.reduce((a, s) => a + s.duration_ms, 0) / sessions.length : 0;
     const longest = d.longest_session;
     const maxCell = Math.max(1, ...hm.flat());
-    const watchingLogin = (state.activeStream?.channel_login || '').toLowerCase();
+    const watchingMap = getActiveWatchingMap();
     const rhythm = computeViewingRhythm(hm);
 
     let hmCells = '<div></div>';
@@ -24550,6 +24797,7 @@ function renderStatsContent() {
         hWrap.innerHTML = `<div style="color:var(--muted);font-size:12.5px">${escapeHtml(t('st_empty_history'))}</div>`;
         return;
       }
+      const seenLiveSessionLogins = new Set();
       hWrap.innerHTML = filteredSess
         .map((s) => {
           const st = new Date(s.start_ms);
@@ -24561,7 +24809,10 @@ function renderStatsContent() {
           const dayStr = st.toLocaleDateString(getAppLanguage() || undefined, { weekday: 'short', day: '2-digit', month: 'short', year: 'numeric' });
           const timeStr = `${st.toTimeString().slice(0, 5)} → ${en.toTimeString().slice(0, 5)}`;
           const av = findKnownAvatar(s.channel_login);
-          const isNow = watchingLogin && s.channel_login.toLowerCase() === watchingLogin;
+          const lowLogin = (s.channel_login || '').toLowerCase();
+          const isNow = watchingMap.has(lowLogin) && !seenLiveSessionLogins.has(lowLogin);
+          if (isNow) seenLiveSessionLogins.add(lowLogin);
+          const durMs = Number(s.duration_ms) || 0;
           return `<div class="tg-hist-sess-row">
             <div style="display:flex;align-items:center;gap:9px;min-width:0">
               ${av ? `<img class="follow-avatar" style="width:28px;height:28px" src="${escapeHtml(av)}" alt="" />` : `<span class="ms-tile-avatar-fallback" style="width:28px;height:28px">${escapeHtml((s.channel_login || '?')[0].toUpperCase())}</span>`}
@@ -24572,7 +24823,7 @@ function renderStatsContent() {
             </div>
             <span class="tg-hist-time" style="color:var(--muted);font-variant-numeric:tabular-nums">${timeStr}</span>
             <div class="tg-sess-track"><div class="tg-sess-bar" style="left:${leftPct}%;width:${widthPct}%"></div></div>
-            <span style="text-align:right;font-weight:700;color:var(--accent-light);font-variant-numeric:tabular-nums">${fmtDurationMs(s.duration_ms)}</span>
+            <span style="text-align:right;font-weight:700;color:var(--accent-light);font-variant-numeric:tabular-nums" ${isNow ? `data-live-watch-login="${escapeHtml(lowLogin)}" data-live-watch-ms="${durMs}"` : ''}>${isNow ? fmtDurationMsDetailed(durMs) : fmtDurationMs(durMs)}</span>
             <button type="button" class="btn secondary small btn-hist-open" data-login="${escapeHtml(s.channel_login)}">${escapeHtml(t('open_lbl'))}</button>
           </div>`;
         })
@@ -24580,6 +24831,7 @@ function renderStatsContent() {
       hWrap.querySelectorAll('.btn-hist-open').forEach((b) => {
         b.onclick = () => openByLogin(b.dataset.login, b.dataset.login, findKnownAvatar(b.dataset.login));
       });
+      syncStatsLiveClock();
     };
     renderHistoryRows();
     $('statsHistSearchInput')?.addEventListener('input', (e) => {
@@ -24587,6 +24839,7 @@ function renderStatsContent() {
       renderHistoryRows();
     });
   }
+  syncStatsLiveClock();
 }
 
 let _statsChartResizeObs = null;
@@ -25548,6 +25801,9 @@ async function onSecondTick() {
   if (!IS_POPOUT_WINDOW && state.inMiniPlayer && state.tabMiniPlayerTabId) {
     syncTabMiniPlayerUi();
   }
+  if (state.msActive && state.msTiles.length > 1) {
+    tickSecondaryWatchStatsList(state.msTiles, deltaMs, now, (tile) => Boolean(tile.isPrimary));
+  }
 
   if (state.activeStream) {
     // Live 1s countdown for active Poll/Prediction + lightweight safety-net sync ONLY when ACTIVE & PubSub quiet
@@ -25641,6 +25897,9 @@ async function onSecondTick() {
       }
     }
     if (state.inMiniPlayer) updateMiniPlayerMeta();
+    if (state.pipOverlays.length > 0) {
+      tickSecondaryWatchStatsList(state.pipOverlays, deltaMs, now, (p) => Boolean(p.autoHidden));
+    }
     if (!IS_POPOUT_WINDOW && state.config?.discord_rpc?.enabled) {
       const nowSec = Math.floor(Date.now() / 1000);
       if (nowSec - (state._drpcHeartbeatSec || 0) >= 15) {
@@ -26194,8 +26453,10 @@ function bindTauriEvents() {
     const login = String(ev.payload?.channel_login || '').trim().toLowerCase();
     if (!login) return;
     state.openPopoutChannels?.delete(login);
+    state.pausedPopoutChannels?.delete(login);
     renderSidebarFollows();
     renderSidebarRecommended();
+    if (state.view === 'stats') renderStatsContent();
     if (state.popoutParkedChannel && (state.popoutParkedChannel.channel_login || '').toLowerCase() === login) {
       state.popoutParkedChannel = null;
       if (!state.pendingReturnPopoutId) {
@@ -26203,6 +26464,14 @@ function bindTauriEvents() {
       }
     }
     stopProxyChannelIfUnused(login);
+  });
+
+  listen('popout-play-state', (ev) => {
+    if (IS_POPOUT_WINDOW) return;
+    const login = String(ev.payload?.channel_login || '').trim().toLowerCase();
+    if (!login) return;
+    if (ev.payload?.paused) state.pausedPopoutChannels?.add(login);
+    else state.pausedPopoutChannels?.delete(login);
   });
 
   listen('popout-return-to-main', (ev) => {
@@ -27644,7 +27913,16 @@ function bindEvents() {
   const syncAudioOnlyPaused = () => {
     $('audioOnlyOverlay')?.classList.toggle('is-paused', Boolean(video.paused));
   };
-  video.addEventListener('play', () => { syncMiniPlayPauseBtn(); syncAudioOnlyPaused(); syncDiscordRichPresence(true); notifyChatReplayPosition(); if (IS_TAB_WINDOW) notifyTabMetaToParent(); });
+  video.addEventListener('play', () => {
+    syncMiniPlayPauseBtn();
+    syncAudioOnlyPaused();
+    syncDiscordRichPresence(true);
+    notifyChatReplayPosition();
+    if (IS_TAB_WINDOW) notifyTabMetaToParent();
+    if (IS_POPOUT_ONLY && state.activeStream?.channel_login) {
+      invoke('popout_play_state', { channel_login: state.activeStream.channel_login, paused: false }).catch(() => {});
+    }
+  });
   video.addEventListener('playing', syncAudioOnlyPaused);
   video.addEventListener('playing', () => {
     if (IS_POPOUT_ONLY && state.popoutSession?.handoff_from_main && !state.popoutHandoffDone) {
@@ -27656,7 +27934,15 @@ function bindEvents() {
     if (IS_TAB_WINDOW) notifyTabMetaToParent(true);
     syncDiscordRichPresence();
   });
-  video.addEventListener('pause', () => { syncMiniPlayPauseBtn(); syncAudioOnlyPaused(); syncDiscordRichPresence(true); if (IS_TAB_WINDOW) notifyTabMetaToParent(); });
+  video.addEventListener('pause', () => {
+    syncMiniPlayPauseBtn();
+    syncAudioOnlyPaused();
+    syncDiscordRichPresence(true);
+    if (IS_TAB_WINDOW) notifyTabMetaToParent();
+    if (IS_POPOUT_ONLY && state.activeStream?.channel_login) {
+      invoke('popout_play_state', { channel_login: state.activeStream.channel_login, paused: true }).catch(() => {});
+    }
+  });
   video.addEventListener('seeked', () => { syncDiscordRichPresence(); notifyChatReplayPosition(); });
   video.addEventListener('ratechange', () => {
     const r = video.playbackRate || 1.0;
@@ -29467,6 +29753,9 @@ function bindEvents() {
         state.lastTickAt = Date.now();
       }
       flushHiddenChatRerenderIfNeeded();
+      if (state.view === 'stats') syncStatsLiveClock();
+    } else {
+      stopStatsLiveClock();
     }
   });
   resumePill.addEventListener('mouseleave', (e) => {
@@ -31968,6 +32257,12 @@ function notifyTabMetaToParent(isFirstFrame = false) {
     playing: Boolean(s && !state.isChannelOffline && !state.audioOnlyMode && v && !v.paused && !v.ended),
     ext_pip_active: Boolean(state.extPipActive || state.extPipOpening || state.docPipWindow),
     swap_backup_active: Boolean(state.swapBackupActive),
+    pip_overlays: (state.pipOverlays || [])
+      .filter((p) => p && !p.autoHidden && p.login)
+      .map((p) => ({
+        login: String(p.login).toLowerCase(),
+        playing: Boolean(p.videoEl && !p.videoEl.paused && !p.videoEl.ended),
+      })),
     firstFrame: Boolean(isFirstFrame),
   });
 }
@@ -32062,6 +32357,7 @@ function destroyAllStreamTabIframes() {
   renderMainNav();
   syncPowerSaveBlocker();
   syncDiscordRichPresence(true);
+  if (state.view === 'stats') renderStatsContent();
 }
 
 function initStreamTabsController() {
@@ -32117,6 +32413,9 @@ function initStreamTabsController() {
       if (typeof patch.ext_pip_active === 'boolean' && tb.ext_pip_active !== patch.ext_pip_active) {
         tb.ext_pip_active = patch.ext_pip_active;
         syncStreamTabVisibilityStates();
+      }
+      if (Array.isArray(patch.pip_overlays)) {
+        tb.pip_overlays = patch.pip_overlays;
       }
       if (patch.firstFrame && state.pendingReturnPopoutId) {
         completeReturnFromPopoutHandoff();
@@ -32812,6 +33111,7 @@ async function closeStreamTab(tabId, opts = {}) {
     state.lastActiveStreamTabId = state.streamTabs[Math.min(idx, state.streamTabs.length - 1)]?.id || '';
   }
 
+  try { tab.iframe?.contentWindow?.__xtraTabApi?.flushStats?.(); } catch (_) {}
   try { tab.iframe?.contentWindow?.__xtraTabApi?.cleanup?.(); } catch (_) {}
   try { tab.iframe?.remove(); } catch (_) {}
   invoke('popout_disconnect_chat', { session_id: tabId }).catch(() => {});
@@ -32844,6 +33144,7 @@ async function closeStreamTab(tabId, opts = {}) {
   }
   syncPowerSaveBlocker();
   syncDiscordRichPresence(true);
+  if (state.view === 'stats') renderStatsContent();
 }
 
 function toggleStreamTabMute(tabId) {
