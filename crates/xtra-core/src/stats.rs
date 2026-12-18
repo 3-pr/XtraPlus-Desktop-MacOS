@@ -146,6 +146,14 @@ pub struct AppLogEntry {
     pub message: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SentChatMessage {
+    pub id: i64,
+    pub channel_login: String,
+    pub message: String,
+    pub sent_at_ms: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct CategoryStats {
     pub game_name: String,

@@ -725,11 +725,15 @@ async fn dispatch_command(
         "claim_channel_points_bonus" => {
             let channel_id = req_str(&args, "channel_id")?;
             let claim_id = req_str(&args, "claim_id")?;
+            let bonus_points = opt_i64(&args, "bonus_points").unwrap_or(50).max(0) as u64;
             let twitch = state.twitch.read().clone();
             let res = twitch
                 .claim_channel_points_bonus(&channel_id, &claim_id)
                 .await
                 .map_err(|e| e.to_string())?;
+            if state.config.read().ui.watch_stats_enabled {
+                let _ = state.storage.record_channel_points_chest_claimed(bonus_points);
+            }
             to_val(res)
         }
 
@@ -1427,10 +1431,10 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
             let text = req_str(&args, "text")?;
             let reply_parent_msg_id = opt_str(&args, "reply_parent_msg_id");
             if let Some(ref handle) = *state.chat_handle.lock() {
-                handle.send_message(text, reply_parent_msg_id);
                 if state.config.read().ui.watch_stats_enabled {
-                    let _ = state.storage.record_chat_message_sent(&channel_login);
+                    let _ = state.storage.record_chat_message_sent(&channel_login, Some(&text));
                 }
+                handle.send_message(text, reply_parent_msg_id);
                 Ok(Value::Null)
             } else {
                 Err("Chat not connected".into())
@@ -1475,14 +1479,42 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
             let text = req_str(&args, "text")?;
             let reply_parent_msg_id = opt_str(&args, "reply_parent_msg_id");
             if let Some(handle) = state.popout_chats.lock().get(&session_id) {
-                handle.send_message(text, reply_parent_msg_id);
                 if state.config.read().ui.watch_stats_enabled {
-                    let _ = state.storage.record_chat_message_sent(&channel_login);
+                    let _ = state.storage.record_chat_message_sent(&channel_login, Some(&text));
                 }
+                handle.send_message(text, reply_parent_msg_id);
                 Ok(Value::Null)
             } else {
                 Err("Popout chat not connected".into())
             }
+        }
+
+        "get_channel_sent_messages" => {
+            let channel_login = req_str(&args, "channel_login")?;
+            let limit = opt_i64(&args, "limit").unwrap_or(2000).clamp(1, 5000) as usize;
+            let msgs = state
+                .storage
+                .list_sent_messages_for_channel(&channel_login, limit)
+                .map_err(|e| e.to_string())?;
+            to_val(msgs)
+        }
+
+        "clear_channel_sent_messages" => {
+            let channel_login = req_str(&args, "channel_login")?;
+            let deleted = state
+                .storage
+                .clear_sent_messages_for_channel(&channel_login)
+                .map_err(|e| e.to_string())?;
+            to_val(deleted)
+        }
+
+        "delete_sent_message" => {
+            let id = opt_i64(&args, "id").ok_or_else(|| "Missing id".to_string())?;
+            let deleted = state
+                .storage
+                .delete_sent_message_by_id(id)
+                .map_err(|e| e.to_string())?;
+            to_val(deleted)
         }
 
         "popout_disconnect_chat" => {

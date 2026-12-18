@@ -703,6 +703,12 @@ pub struct UiConfig {
     /// Record local watch statistics (watch time, bandwidth, top channels, ad breaks) in local SQLite (ON by default)
     #[serde(default = "default_true")]
     pub watch_stats_enabled: bool,
+    /// Install app updates silently via NSIS /S without walking through the wizard (OFF by default; ignored in portable mode)
+    #[serde(default)]
+    pub silent_updates: bool,
+    /// Automatically download & verify updates in the background without modal popups and install silently on restart/quit (OFF by default; ignored in portable mode)
+    #[serde(default)]
+    pub auto_update_background: bool,
 }
 
 fn default_custom_accent_hex() -> String {
@@ -755,6 +761,8 @@ impl Default for UiConfig {
             launch_on_startup: false,
             dnd_fullscreen_notifs: false,
             watch_stats_enabled: true,
+            silent_updates: false,
+            auto_update_background: false,
         }
     }
 }
@@ -1155,6 +1163,8 @@ mod tests {
         assert!(!cfg.ui.launch_on_startup);
         assert!(!cfg.ui.dnd_fullscreen_notifs);
         assert!(cfg.ui.watch_stats_enabled);
+        assert!(!cfg.ui.silent_updates);
+        assert!(!cfg.ui.auto_update_background);
         assert!(!cfg.discord_rpc.enabled);
         assert_eq!(cfg.discord_rpc.activity_type, 3);
     }
@@ -1169,6 +1179,8 @@ mod tests {
         ui.remove("launch_on_startup");
         ui.remove("dnd_fullscreen_notifs");
         ui.remove("watch_stats_enabled");
+        ui.remove("silent_updates");
+        ui.remove("auto_update_background");
         if let Some(p) = val.get_mut("player").and_then(|v| v.as_object_mut()) {
             p.remove("adaptive_live_speed");
             p.remove("adaptive_speed_max");
@@ -1193,6 +1205,8 @@ mod tests {
         assert!(!parsed.ui.launch_on_startup);
         assert!(!parsed.ui.dnd_fullscreen_notifs);
         assert!(parsed.ui.watch_stats_enabled);
+        assert!(!parsed.ui.silent_updates);
+        assert!(!parsed.ui.auto_update_background);
         assert!(!parsed.player.adaptive_live_speed);
         assert!((parsed.player.adaptive_speed_max - 1.03).abs() < 1e-6);
         assert!((parsed.player.adaptive_speed_min - 0.97).abs() < 1e-6);

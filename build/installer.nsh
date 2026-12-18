@@ -50,8 +50,24 @@
 
 !ifndef BUILD_UNINSTALLER
   !macro customInit
-    StrCpy $OptCreateDesktopShortcut "1"
-    StrCpy $OptCreateStartMenuShortcut "1"
+    ; On silent / automated updates, preserve whichever shortcuts the user actually kept
+    ; instead of recreating a Desktop or Start Menu shortcut they intentionally deleted.
+    ${if} ${Silent}
+    ${orIf} ${isUpdated}
+      ${if} ${FileExists} "$DESKTOP\${SHORTCUT_NAME}.lnk"
+        StrCpy $OptCreateDesktopShortcut "1"
+      ${else}
+        StrCpy $OptCreateDesktopShortcut "0"
+      ${endIf}
+      ${if} ${FileExists} "$SMPROGRAMS\${SHORTCUT_NAME}.lnk"
+        StrCpy $OptCreateStartMenuShortcut "1"
+      ${else}
+        StrCpy $OptCreateStartMenuShortcut "0"
+      ${endIf}
+    ${else}
+      StrCpy $OptCreateDesktopShortcut "1"
+      StrCpy $OptCreateStartMenuShortcut "1"
+    ${endIf}
   !macroend
 
   !macro customWelcomePage
@@ -148,6 +164,9 @@
       ClearErrors
       WinShell::SetLnkAUMI "$newStartMenuLink" "${APP_ID}"
       StrCpy $launchLink "$newStartMenuLink"
+    ${else}
+      ; Ensure --force-run silent updates can still relaunch the app when Start Menu shortcut is omitted
+      StrCpy $launchLink "$appExe"
     ${endIf}
 
     ${if} $OptCreateDesktopShortcut == "1"

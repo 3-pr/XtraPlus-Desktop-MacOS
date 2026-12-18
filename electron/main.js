@@ -367,6 +367,9 @@ let backendToken = crypto.randomBytes(24).toString('hex');
 let eventsReq = null;
 let shuttingDown = false;
 let activeUpdateDownload = null;
+let stagedUpdate = null; // { version, installerPath, sha256 }
+let stagedUpdateApplied = false;
+let isPortableApp = fs.existsSync(path.join(path.dirname(process.execPath), 'portable.txt'));
 const backendHttpAgent = new http.Agent({ keepAlive: true, maxSockets: 16 });
 
 const GITHUB_REPO = 'razeNFR/XtraPlus-Desktop';
@@ -776,6 +779,9 @@ function destroyTray() {
 }
 
 function handleSyncDesktopPrefs(args = {}) {
+  if (typeof args.is_portable === 'boolean') {
+    isPortableApp = args.is_portable;
+  }
   if (typeof args.minimize_to_tray === 'boolean') {
     minimizeToTray = args.minimize_to_tray;
   }
@@ -1249,11 +1255,18 @@ function createMainWindow() {
   return mainWindow;
 }
 
-async function handleOpenWebLogin() {
+async function handleOpenWebLogin(args = {}) {
   if (loginWindow && !loginWindow.isDestroyed()) {
     loginWindow.focus();
     return null;
   }
+
+  // Always clear prior Twitch cookies in persist:twitch-auth so "Add account" / "Reconnect"
+  // shows a fresh Twitch login form instead of silently re-capturing Account #1's cookie.
+  const authSession = session.fromPartition('persist:twitch-auth');
+  try {
+    await authSession.clearStorageData({ storages: ['cookies', 'localstorage', 'sessionstorage'] });
+  } catch (_) {}
 
   loginWindow = new BrowserWindow({
     title: `${windowTitles.login} — XtraPlus Desktop`,
@@ -1297,7 +1310,6 @@ async function handleOpenWebLogin() {
     } catch (_) {}
   };
 
-  const authSession = loginWindow.webContents.session;
   const pollTimer = setInterval(tryCaptureCookie, 1200);
   const cookieListener = (_ev, cookie, _cause, removed) => {
     if (!removed && cookie && cookie.name === 'auth-token' && cookie.domain.includes('twitch.tv')) {
@@ -1327,6 +1339,22 @@ async function handleStartCodeLogin() {
     if (activateWindow && !activateWindow.isDestroyed()) {
       activateWindow.close();
     }
+    // Keep persist:twitch-auth logged in ONLY if its auth-token matches the currently active
+    // account's web_token (1-click activation). Otherwise clear stale cookies so twitch.tv/activate
+    // never silently links the wrong account after switching accounts.
+    const authSession = session.fromPartition('persist:twitch-auth');
+    try {
+      const boot = await callRustRpc('get_bootstrap', {});
+      const activeId = boot?.config?.active_account_id || null;
+      const activeAcc = activeId ? (boot?.accounts || []).find((a) => a.user_id === activeId) : null;
+      const expectedWebTok = activeAcc?.web_token ? String(activeAcc.web_token).trim() : '';
+      const cookies = await authSession.cookies.get({ url: 'https://www.twitch.tv', name: 'auth-token' });
+      const currentCookieTok = cookies.find((c) => c.name === 'auth-token' && c.value)?.value?.trim() || '';
+      if (!expectedWebTok || currentCookieTok !== expectedWebTok) {
+        await authSession.clearStorageData({ storages: ['cookies', 'localstorage', 'sessionstorage'] });
+      }
+    } catch (_) {}
+
     activateWindow = new BrowserWindow({
       title: `${windowTitles.code}: ${sess.user_code} — XtraPlus Desktop`,
       width: 520,
@@ -2028,7 +2056,7 @@ function streamDownloadToFile(rawUrl, partPath, expectedSize, stateObj, redirect
             });
           }
           const now = Date.now();
-          if (now - lastEmitAt >= 120 || (total > 0 && downloaded >= total)) {
+          if (!stateObj.silentBg && (now - lastEmitAt >= 120 || (total > 0 && downloaded >= total))) {
             lastEmitAt = now;
             const pct = total > 0 ? Math.min(100, Math.round((downloaded / total) * 100)) : 0;
             emitToWindow(mainWindow, 'app-update-progress', {
@@ -2098,11 +2126,11 @@ async function renameInstallerWithRetry(partPath, destPath) {
   }
 }
 
-function spawnDetachedOnce(exePath) {
+function spawnDetachedOnce(exePath, args = []) {
   return new Promise((resolve, reject) => {
     let child;
     try {
-      child = spawn(exePath, [], {
+      child = spawn(exePath, Array.isArray(args) ? args : [], {
         detached: true,
         stdio: 'ignore',
       });
@@ -2126,14 +2154,15 @@ function spawnDetachedOnce(exePath) {
   });
 }
 
-async function launchInstallerWithRetry(exePath) {
+async function launchInstallerWithRetry(exePath, args = []) {
+  const safeArgs = Array.isArray(args) ? args : [];
   // Give Windows Defender / AV a brief moment to release its scan lock on the newly written .exe
   await new Promise((r) => setTimeout(r, 250));
   const retryDelays = [300, 450, 600, 800, 1000, 1200, 1500, 1500, 2000];
   let lastErr = null;
   for (let attempt = 0; attempt <= retryDelays.length; attempt++) {
     try {
-      await spawnDetachedOnce(exePath);
+      await spawnDetachedOnce(exePath, safeArgs);
       return;
     } catch (err) {
       lastErr = err;
@@ -2144,13 +2173,29 @@ async function launchInstallerWithRetry(exePath) {
       }
     }
   }
-  // Native Win32 ShellExecuteW fallback (handles AV locks and UAC elevation cleanly)
-  const openErr = await shell.openPath(exePath);
-  if (!openErr) return;
-  throw lastErr || new Error(openErr);
+  // Native Win32 ShellExecuteW fallback for interactive (no-arg) installer launches
+  if (safeArgs.length === 0) {
+    const openErr = await shell.openPath(exePath);
+    if (!openErr) return;
+    throw lastErr || new Error(openErr);
+  }
+  throw lastErr || new Error('Failed to launch silent updater');
 }
 
-async function handleDownloadAndInstallUpdate(args = {}) {
+function quitAppForUpdate() {
+  setTimeout(() => {
+    quittingApp = true;
+    setPowerSaveBlock(false);
+    destroyTray();
+    if (pipWindow && !pipWindow.isDestroyed()) {
+      try { pipWindow.destroy(); } catch (_) {}
+    }
+    stopBackend();
+    app.quit();
+  }, 350);
+}
+
+async function downloadAndVerifyUpdateInstaller(args = {}, { emitProgress = true } = {}) {
   if (activeUpdateDownload) {
     throw new Error('An update download is already in progress');
   }
@@ -2162,6 +2207,25 @@ async function handleDownloadAndInstallUpdate(args = {}) {
   const safeName = /^[a-zA-Z0-9._-]+\.exe$/i.test(rawName) ? rawName : 'XtraPlus-Desktop-Setup.exe';
   const expectedSize = Number(args.asset_size || args.assetSize || 0);
   const expectedSha256 = String(args.expected_sha256 || args.expectedSha256 || '').trim().toLowerCase();
+  const targetVersion = String(args.latest_version || args.version || '').trim();
+
+  // Reuse already-staged verified installer if exact match exists on disk
+  if (
+    stagedUpdate &&
+    stagedUpdate.installerPath &&
+    fs.existsSync(stagedUpdate.installerPath) &&
+    (!targetVersion || stagedUpdate.version === targetVersion) &&
+    (!/^[a-f0-9]{64}$/.test(expectedSha256) || stagedUpdate.sha256 === expectedSha256)
+  ) {
+    return {
+      path: stagedUpdate.installerPath,
+      sha256: stagedUpdate.sha256,
+      downloaded: expectedSize,
+      total: expectedSize,
+      version: stagedUpdate.version,
+      reused: true,
+    };
+  }
 
   const updateDir = path.join(os.tmpdir(), 'XtraPlus-Desktop-Update');
   fs.mkdirSync(updateDir, { recursive: true });
@@ -2169,28 +2233,32 @@ async function handleDownloadAndInstallUpdate(args = {}) {
   const partPath = `${destPath}.${Date.now()}.part`;
   try { fs.unlinkSync(destPath); } catch (_) {}
 
-  const dlState = { canceled: false, req: null, res: null, fileStream: null, partPath };
+  const dlState = { canceled: false, req: null, res: null, fileStream: null, partPath, silentBg: !emitProgress };
   activeUpdateDownload = dlState;
 
   try {
-    emitToWindow(mainWindow, 'app-update-progress', {
-      phase: 'downloading',
-      downloaded: 0,
-      total: expectedSize,
-      pct: 0,
-    });
+    if (emitProgress) {
+      emitToWindow(mainWindow, 'app-update-progress', {
+        phase: 'downloading',
+        downloaded: 0,
+        total: expectedSize,
+        pct: 0,
+      });
+    }
 
     const result = await streamDownloadToFile(assetUrl, partPath, expectedSize, dlState);
     if (dlState.canceled) {
       throw new Error('Download canceled');
     }
 
-    emitToWindow(mainWindow, 'app-update-progress', {
-      phase: 'verifying',
-      downloaded: result.downloaded,
-      total: result.total,
-      pct: 100,
-    });
+    if (emitProgress) {
+      emitToWindow(mainWindow, 'app-update-progress', {
+        phase: 'verifying',
+        downloaded: result.downloaded,
+        total: result.total,
+        pct: 100,
+      });
+    }
 
     if (result.downloaded < 1024 * 1024) {
       throw new Error('Downloaded installer appears incomplete');
@@ -2204,34 +2272,94 @@ async function handleDownloadAndInstallUpdate(args = {}) {
 
     const finalInstallerPath = await renameInstallerWithRetry(partPath, destPath);
     activeUpdateDownload = null;
-
-    emitToWindow(mainWindow, 'app-update-progress', {
-      phase: 'launching',
+    return {
+      path: finalInstallerPath,
+      sha256: result.sha256,
       downloaded: result.downloaded,
       total: result.total,
-      pct: 100,
-    });
-
-    await launchInstallerWithRetry(finalInstallerPath);
-
-    // Quit cleanly right after launching the NSIS installer so no files remain locked.
-    setTimeout(() => {
-      quittingApp = true;
-      setPowerSaveBlock(false);
-      destroyTray();
-      if (pipWindow && !pipWindow.isDestroyed()) {
-        try { pipWindow.destroy(); } catch (_) {}
-      }
-      stopBackend();
-      app.quit();
-    }, 350);
-
-    return { ok: true, path: finalInstallerPath, sha256: result.sha256 };
+      version: targetVersion,
+      reused: false,
+    };
   } catch (err) {
     activeUpdateDownload = null;
     try { fs.unlinkSync(partPath); } catch (_) {}
     throw err;
   }
+}
+
+async function handleDownloadUpdateBackground(args = {}) {
+  if (isPortableApp || SMOKE_TEST) {
+    return { skipped: true, reason: 'portable' };
+  }
+  const version = String(args.latest_version || args.version || '').trim();
+  if (stagedUpdate && stagedUpdate.version === version && fs.existsSync(stagedUpdate.installerPath)) {
+    return { ok: true, staged: true, version: stagedUpdate.version, sha256: stagedUpdate.sha256 };
+  }
+  if (activeUpdateDownload) {
+    return { skipped: true, reason: 'busy' };
+  }
+  const res = await downloadAndVerifyUpdateInstaller(args, { emitProgress: false });
+  stagedUpdate = {
+    version: version || res.version || '',
+    installerPath: res.path,
+    sha256: res.sha256,
+  };
+  stagedUpdateApplied = false;
+  emitToWindow(mainWindow, 'app-update-staged', {
+    version: stagedUpdate.version,
+    sha256: stagedUpdate.sha256,
+  });
+  return { ok: true, staged: true, version: stagedUpdate.version, sha256: stagedUpdate.sha256 };
+}
+
+async function handleApplyStagedUpdate(args = {}) {
+  if (isPortableApp) {
+    throw new Error('Automatic updates are disabled in portable mode');
+  }
+  if (!stagedUpdate || !stagedUpdate.installerPath || !fs.existsSync(stagedUpdate.installerPath)) {
+    throw new Error('No staged update available');
+  }
+  const relaunch = args.relaunch !== false;
+  const silent = args.silent !== false;
+  const launchArgs = silent
+    ? relaunch
+      ? ['/S', '--updated', '--force-run']
+      : ['/S', '--updated']
+    : [];
+  const exePath = stagedUpdate.installerPath;
+  stagedUpdateApplied = true;
+  stagedUpdate = null;
+
+  emitToWindow(mainWindow, 'app-update-progress', {
+    phase: 'launching',
+    downloaded: 0,
+    total: 0,
+    pct: 100,
+  });
+
+  await launchInstallerWithRetry(exePath, launchArgs);
+  quitAppForUpdate();
+  return { ok: true, path: exePath };
+}
+
+async function handleDownloadAndInstallUpdate(args = {}) {
+  const silent = Boolean(args.silent) && !isPortableApp;
+  const res = await downloadAndVerifyUpdateInstaller(args, { emitProgress: true });
+  // Mark any matching staged update as applied so before-quit won't spawn it a second time
+  stagedUpdateApplied = true;
+  stagedUpdate = null;
+
+  emitToWindow(mainWindow, 'app-update-progress', {
+    phase: 'launching',
+    downloaded: res.downloaded,
+    total: res.total,
+    pct: 100,
+  });
+
+  const launchArgs = silent ? ['/S', '--updated', '--force-run'] : [];
+  await launchInstallerWithRetry(res.path, launchArgs);
+  quitAppForUpdate();
+  return { ok: true, path: res.path, sha256: res.sha256 };
 }
 
 // ---------------------------------------------------------------------------
@@ -2240,7 +2368,7 @@ async function handleDownloadAndInstallUpdate(args = {}) {
 ipcMain.handle('xtra:invoke', async (ev, cmd, args = {}) => {
   switch (cmd) {
     case 'open_web_login':
-      return handleOpenWebLogin();
+      return handleOpenWebLogin(args);
     case 'start_code_login':
       return handleStartCodeLogin();
     case 'open_external_url':
@@ -2433,6 +2561,12 @@ ipcMain.handle('xtra:invoke', async (ev, cmd, args = {}) => {
       return handleCheckAppUpdate(args);
     case 'download_and_install_update':
       return handleDownloadAndInstallUpdate(args);
+    case 'download_update_background':
+      return handleDownloadUpdateBackground(args);
+    case 'apply_staged_update':
+      return handleApplyStagedUpdate(args);
+    case 'get_staged_update':
+      return stagedUpdate ? { version: stagedUpdate.version, sha256: stagedUpdate.sha256 } : null;
     case 'cancel_app_update_download':
       return handleCancelAppUpdateDownload();
     case 'set_power_save_block':
@@ -2489,6 +2623,26 @@ app.on('before-quit', () => {
     callRustRpc('discord_rpc_update', { enabled: false, client_id: '', activity: null }).catch(() => {});
   }
   stopBackend();
+  // If a verified background update is staged and not yet applied, silently install on exit (no relaunch)
+  if (
+    !SMOKE_TEST &&
+    !isPortableApp &&
+    !stagedUpdateApplied &&
+    stagedUpdate &&
+    stagedUpdate.installerPath &&
+    fs.existsSync(stagedUpdate.installerPath)
+  ) {
+    stagedUpdateApplied = true;
+    const exePath = stagedUpdate.installerPath;
+    stagedUpdate = null;
+    try {
+      const child = spawn(exePath, ['/S', '--updated'], {
+        detached: true,
+        stdio: 'ignore',
+      });
+      child.unref();
+    } catch (_) {}
+  }
 });
 
 app.on('window-all-closed', () => {

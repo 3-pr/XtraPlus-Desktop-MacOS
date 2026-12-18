@@ -232,6 +232,15 @@ impl Storage {
                 category TEXT NOT NULL,
                 message TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS stats_sent_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                channel_login TEXT NOT NULL,
+                message TEXT NOT NULL,
+                sent_at_ms INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_stats_sent_messages_ch_time
+                ON stats_sent_messages (channel_login, sent_at_ms ASC, id ASC);
             ",
         )?;
         Ok(())
@@ -599,7 +608,7 @@ impl Storage {
         Ok(())
     }
 
-    pub fn record_chat_message_sent(&self, channel_login: &str) -> Result<()> {
+    pub fn record_chat_message_sent(&self, channel_login: &str, message: Option<&str>) -> Result<()> {
         let now_ms = Utc::now().timestamp_millis();
         let login = channel_login.to_lowercase();
         let conn = self.conn.lock();
@@ -611,6 +620,75 @@ impl Storage {
             "INSERT INTO stats_streamers (channel_login, channel_name, messages_sent, last_seen_ms) VALUES (?1, ?1, 1, ?2)
              ON CONFLICT(channel_login) DO UPDATE SET messages_sent = stats_streamers.messages_sent + 1, last_seen_ms = excluded.last_seen_ms",
             params![login, now_ms],
+        )?;
+        if let Some(raw_msg) = message {
+            let trimmed = raw_msg.trim();
+            if !trimmed.is_empty() {
+                conn.execute(
+                    "INSERT INTO stats_sent_messages (channel_login, message, sent_at_ms) VALUES (?1, ?2, ?3)",
+                    params![login, trimmed, now_ms],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn list_sent_messages_for_channel(
+        &self,
+        channel_login: &str,
+        limit: usize,
+    ) -> Result<Vec<xtra_core::stats::SentChatMessage>> {
+        let login = channel_login.to_lowercase();
+        let capped = limit.clamp(1, 5000) as i64;
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, channel_login, message, sent_at_ms FROM (
+                SELECT id, channel_login, message, sent_at_ms
+                FROM stats_sent_messages
+                WHERE channel_login = ?1
+                ORDER BY sent_at_ms DESC, id DESC
+                LIMIT ?2
+             ) ORDER BY sent_at_ms ASC, id ASC",
+        )?;
+        let rows = stmt.query_map(params![login, capped], |r| {
+            Ok(xtra_core::stats::SentChatMessage {
+                id: r.get(0)?,
+                channel_login: r.get(1)?,
+                message: r.get(2)?,
+                sent_at_ms: r.get(3)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn clear_sent_messages_for_channel(&self, channel_login: &str) -> Result<usize> {
+        let login = channel_login.to_lowercase();
+        let conn = self.conn.lock();
+        let deleted = conn.execute(
+            "DELETE FROM stats_sent_messages WHERE channel_login = ?1",
+            params![login],
+        )?;
+        Ok(deleted)
+    }
+
+    pub fn delete_sent_message_by_id(&self, id: i64) -> Result<usize> {
+        let conn = self.conn.lock();
+        let deleted = conn.execute("DELETE FROM stats_sent_messages WHERE id = ?1", params![id])?;
+        Ok(deleted)
+    }
+
+    pub fn record_channel_points_chest_claimed(&self, points: u64) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE stats_totals
+             SET channel_points_chests = channel_points_chests + 1,
+                 channel_points_claimed = channel_points_claimed + ?1
+             WHERE id = 1",
+            params![points as i64],
         )?;
         Ok(())
     }
@@ -724,7 +802,7 @@ impl Storage {
         {
             let mut stmt = conn.prepare(
                 "SELECT timestamp_ms, channel_login, duration_ms, pubs_count, midroll, engine, quality
-                 FROM stats_ad_breaks ORDER BY timestamp_ms DESC LIMIT 25",
+                 FROM stats_ad_breaks ORDER BY timestamp_ms DESC LIMIT 40",
             )?;
             let rows = stmt.query_map([], |r| {
                 Ok(AdBreakRecord {
@@ -786,7 +864,7 @@ impl Storage {
         let mut recent_sessions = Vec::new();
         {
             let mut stmt = conn.prepare(
-                "SELECT start_ms, end_ms, duration_ms, channel_login FROM stats_sessions ORDER BY end_ms DESC LIMIT 12",
+                "SELECT start_ms, end_ms, duration_ms, channel_login FROM stats_sessions ORDER BY end_ms DESC LIMIT 45",
             )?;
             let rows = stmt.query_map([], |r| {
                 Ok(WatchSession {
@@ -872,6 +950,7 @@ impl Storage {
             DELETE FROM stats_heatmap;
             DELETE FROM stats_ad_breaks;
             DELETE FROM stats_sessions;
+            DELETE FROM stats_sent_messages;
             DELETE FROM app_logs;
             ",
         )?;
@@ -907,7 +986,9 @@ impl Storage {
                 ad_pubs_blocked = MAX(ad_pubs_blocked, ?4),
                 ads_blocked_ms = MAX(ads_blocked_ms, ?5),
                 chat_messages_sent = MAX(chat_messages_sent, ?6),
-                streams_opened = MAX(streams_opened, ?7)
+                streams_opened = MAX(streams_opened, ?7),
+                channel_points_claimed = MAX(channel_points_claimed, ?8),
+                channel_points_chests = MAX(channel_points_chests, ?9)
              WHERE id = 1",
             params![
                 snap.totals.watch_time_ms as i64,
@@ -917,6 +998,8 @@ impl Storage {
                 snap.totals.ads_blocked_ms as i64,
                 snap.totals.chat_messages_sent as i64,
                 snap.totals.streams_opened as i64,
+                snap.totals.channel_points_claimed as i64,
+                snap.totals.channel_points_chests as i64,
             ],
         )?;
         let mut merged = 0usize;
@@ -1016,17 +1099,28 @@ mod tests {
             quality: "1080p60".into(),
         })
         .unwrap();
-        st.record_chat_message_sent("kamet0").unwrap();
+        st.record_chat_message_sent("kamet0", Some("Premier message")).unwrap();
+        st.record_chat_message_sent("kamet0", Some("Deuxième message")).unwrap();
+        st.record_channel_points_chest_claimed(50).unwrap();
 
         let snap = st.load_dashboard_snapshot().unwrap();
         assert_eq!(snap.totals.watch_time_ms, 60_000);
         assert_eq!(snap.totals.bandwidth_bytes, 45_000_000);
         assert_eq!(snap.totals.ads_blocked_breaks, 1);
         assert_eq!(snap.totals.ad_pubs_blocked, 2);
-        assert_eq!(snap.totals.chat_messages_sent, 1);
+        assert_eq!(snap.totals.chat_messages_sent, 2);
+        assert_eq!(snap.totals.channel_points_chests, 1);
+        assert_eq!(snap.totals.channel_points_claimed, 50);
         assert_eq!(snap.current_streak_days, 1);
         assert_eq!(snap.streamers[0].channel_login, "kamet0");
         assert_eq!(snap.categories[0].game_name, "Just Chatting");
         assert_eq!(snap.categories[0].watch_ms, 60_000);
+
+        let msgs = st.list_sent_messages_for_channel("kamet0", 100).unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].message, "Premier message");
+        assert_eq!(msgs[1].message, "Deuxième message");
+        assert_eq!(st.clear_sent_messages_for_channel("kamet0").unwrap(), 2);
+        assert!(st.list_sent_messages_for_channel("kamet0", 100).unwrap().is_empty());
     }
 }

@@ -1049,6 +1049,39 @@
       </div>
     </div>
 
+    <!-- Sent Chat Messages History Modal (Stats → Streamers → Messages) -->
+    <div id="statsMsgModal" class="modal-backdrop hidden">
+      <div class="modal-card stats-msg-modal-card">
+        <div class="modal-header stats-msg-head">
+          <div class="stats-msg-head-l">
+            <span id="statsMsgAvatarWrap" class="stats-msg-avatar-wrap"></span>
+            <div class="stats-msg-head-txt">
+              <div class="stats-msg-title-row">
+                <h3 id="statsMsgTitle"></h3>
+                <span id="statsMsgCountPill" class="stats-msg-count-pill"></span>
+              </div>
+              <div id="statsMsgSub" class="ms-picker-sub"></div>
+            </div>
+          </div>
+          <button id="btnCloseStatsMsg" class="icon-btn small" type="button"></button>
+        </div>
+        <div class="stats-msg-toolbar">
+          <div class="tg-ch-search-wrap" style="max-width:none;flex:1">
+            <span id="statsMsgSearchIco" class="stats-msg-search-ico"></span>
+            <input id="statsMsgSearchInput" class="tg-ch-search-input" type="search" />
+          </div>
+          <span id="statsMsgMatchBadge" class="stats-msg-match-badge hidden"></span>
+        </div>
+        <div id="statsMsgFeed" class="stats-msg-feed"></div>
+        <div class="modal-footer stats-msg-footer">
+          <span id="statsMsgFootNote" class="stats-msg-foot-note"></span>
+          <div class="toolbar-group">
+            <button type="button" id="btnClearStatsMsg" class="btn secondary small stats-msg-clear-btn hidden"></button>
+          </div>
+        </div>
+      </div>
+    </div>
+
     <!-- Floating Sidebar Live Hover Preview Card -->
     <div id="sidebarHoverPreview" class="sidebar-hover-preview hidden"></div>
 

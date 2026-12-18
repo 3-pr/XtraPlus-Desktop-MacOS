@@ -401,6 +401,7 @@ const state = {
   updateChecking: false,
   updateDownloading: false,
   updatePromptedVer: '',
+  stagedUpdate: null,
   openPopoutChannels: new Set(),
   handoffMuted: false,
   pendingReturnPopoutId: '',
@@ -822,6 +823,9 @@ async function init() {
               }
             }
           }
+          if (state.activeStream?.channel_login) {
+            setSavedStreamerMuted(state.activeStream.channel_login, want);
+          }
           applyAudioSettings();
           notifyTabMetaToParent();
         },
@@ -1031,6 +1035,11 @@ async function init() {
     setTimeout(() => {
       checkForAppUpdates({ manual: false }).catch(() => {});
     }, 5000);
+    setInterval(() => {
+      if (state.config?.ui?.auto_check_updates !== false && !state.stagedUpdate) {
+        checkForAppUpdates({ manual: false }).catch(() => {});
+      }
+    }, 4 * 60 * 60 * 1000);
   }
 }
 
@@ -1457,7 +1466,48 @@ function renderSettingsNav() {
   });
 }
 
+const STREAMER_MUTED_STORAGE_KEY = 'xtraplus_streamer_muted_v1';
+
+function readStreamerMutedMap() {
+  try {
+    const raw = localStorage.getItem(STREAMER_MUTED_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch (_) {
+    return {};
+  }
+}
+
+function getSavedStreamerMuted(login) {
+  const key = String(login || '').trim().toLowerCase();
+  if (!key) return false;
+  return Boolean(readStreamerMutedMap()[key]);
+}
+
+function setSavedStreamerMuted(login, muted) {
+  const key = String(login || '').trim().toLowerCase();
+  if (!key || key.startsWith('__smoke')) return;
+  try {
+    const map = readStreamerMutedMap();
+    if (muted) {
+      map[key] = 1;
+      const keys = Object.keys(map);
+      if (keys.length > 500) {
+        delete map[keys[0]];
+      }
+    } else {
+      delete map[key];
+    }
+    localStorage.setItem(STREAMER_MUTED_STORAGE_KEY, JSON.stringify(map));
+  } catch (_) {}
+}
+
 function openSettingsAt(cat, sub = '') {
+  if (IS_TAB_WINDOW) {
+    getTabParentBridge()?.actionToMain?.(TAB_ID, { action: 'open_settings', cat, sub });
+    return;
+  }
   clearSettingsSearchUi();
   state.settingsFlashKey = '';
   state.settingsCat = cat;
@@ -1550,6 +1600,7 @@ function syncDesktopPrefs() {
   const ui = state.config?.ui || {};
   const compatMode = getEffectiveCompatRenderMode();
   invoke('sync_desktop_prefs', {
+    is_portable: Boolean(state.isPortable),
     minimize_to_tray: Boolean(ui.minimize_to_tray),
     launch_on_startup: Boolean(ui.launch_on_startup),
     compat_video_render: compatMode !== 'off',
@@ -6839,9 +6890,15 @@ async function openStream(stream, opts = {}) {
   if (state._openStreamGen !== openGen) return;
   startHlsPlayback(url, false);
 
-  // PRIORITY 2: Apply per-streamer volume non-blocking + record open + connect chat
-  const skipSavedVol = IS_POPOUT_WINDOW && typeof state.popoutSession?.initial_volume === 'number';
+  // PRIORITY 2: Apply per-streamer mute & volume non-blocking + record open + connect chat
+  const skipSavedVol = IS_POPOUT_ONLY && typeof state.popoutSession?.initial_volume === 'number';
+  const skipSavedMute = IS_POPOUT_ONLY && typeof state.popoutSession?.initial_muted === 'boolean';
+  if (!skipSavedMute) {
+    state.userMuted = getSavedStreamerMuted(loginSnap);
+  }
   if (state.config.player.per_streamer_volume && !skipSavedVol) {
+    applyAudioSettings();
+    if (IS_TAB_WINDOW) notifyTabMetaToParent();
     invoke('get_streamer_volume', { login: loginSnap })
       .then((savedVol) => {
         if (state._openStreamGen === openGen && typeof savedVol === 'number' && Number.isFinite(savedVol)) {
@@ -6849,11 +6906,13 @@ async function openStream(stream, opts = {}) {
           state.config.player.volume_percent = savedVol;
           if (savedVol === 0) state.userMuted = true;
           applyAudioSettings();
+          if (IS_TAB_WINDOW) notifyTabMetaToParent();
         }
       })
       .catch(() => {});
   } else {
     applyAudioSettings();
+    if (IS_TAB_WINDOW) notifyTabMetaToParent();
   }
 
   if (state.config?.ui?.watch_stats_enabled !== false) {
@@ -6992,6 +7051,11 @@ async function openVod(vod) {
   }
   $('btnGoLive').classList.remove('hidden');
   syncPipOverlaysForActiveStream();
+  if (vod.channel_login && !(IS_POPOUT_ONLY && typeof state.popoutSession?.initial_muted === 'boolean')) {
+    state.userMuted = getSavedStreamerMuted(vod.channel_login);
+    applyAudioSettings();
+    if (IS_TAB_WINDOW) notifyTabMetaToParent();
+  }
   showVideoLoader(t('loading_vod'), state.activeStream);
   navigate('watch');
   if (vod.channel_login) {
@@ -14277,6 +14341,7 @@ async function refreshActiveChannelInteractions(force = true) {
             invoke('claim_channel_points_bonus', {
               channelId: store.channel_id,
               claimId: cid,
+              bonusPoints: 50,
             })
               .then((ok) => {
                 if (state.chatChannelLogin !== login) return;
@@ -20034,6 +20099,8 @@ function buildSettingsSearchIndex() {
     { key: 'sys_tray', cat: 'system', sub: '', title: t('set_sys_tray'), desc: t('set_sys_tray_desc'), crumb: crumb('system') },
     { key: 'sys_startup', cat: 'system', sub: '', title: t('set_sys_startup'), desc: t('set_sys_startup_desc'), crumb: crumb('system') },
     { key: 'sys_update', cat: 'system', sub: '', title: t('set_sys_auto_update'), desc: t('set_sys_auto_update_desc'), crumb: crumb('system') },
+    { key: 'sys_silent_update', cat: 'system', sub: '', title: t('set_sys_silent_update'), desc: t('set_sys_silent_update_desc'), crumb: crumb('system') },
+    { key: 'sys_bg_update', cat: 'system', sub: '', title: t('set_sys_bg_update'), desc: t('set_sys_bg_update_desc'), crumb: crumb('system') },
     { key: 'sys_logs', cat: 'system', sub: '', title: t('set_sys_logs'), desc: t('set_sys_logs_desc'), crumb: crumb('system') },
     { key: 'sys_watch_stats', cat: 'system', sub: '', title: t('set_sys_watch_stats'), desc: t('set_sys_watch_stats_desc'), crumb: crumb('system') },
     { key: 'sys_backup', cat: 'system', sub: '', title: t('set_sys_backup'), desc: t('set_sys_backup_desc'), crumb: crumb('system') },
@@ -22013,8 +22080,17 @@ function renderSettingsPane() {
     const diagOn = Boolean(state.config.ui.debug_logs_enabled);
     const watchStatsOn = state.config.ui.watch_stats_enabled !== false;
     const autoUpdOn = state.config.ui.auto_check_updates !== false;
+    const silentUpdOn = !state.isPortable && Boolean(state.config.ui.silent_updates);
+    const bgUpdOn = !state.isPortable && Boolean(state.config.ui.auto_update_background);
     const trayOn = Boolean(state.config.ui.minimize_to_tray);
     const startupOn = Boolean(state.config.ui.launch_on_startup);
+    const portableDisabledAttr = state.isPortable ? 'disabled title="' + escapeHtml(t('set_sys_upd_portable_disabled')) + '"' : '';
+    const silentDesc = state.isPortable
+      ? `${t('set_sys_silent_update_desc')} (${t('set_sys_upd_portable_disabled')})`
+      : t('set_sys_silent_update_desc');
+    const bgDesc = state.isPortable
+      ? `${t('set_sys_bg_update_desc')} (${t('set_sys_upd_portable_disabled')})`
+      : t('set_sys_bg_update_desc');
     pane.innerHTML = `
       ${settingsHero(Icons.hardDrive(20), escapeHtml(t('set_sys_hero_title')), escapeHtml(t('set_sys_hero_sub')))}
 
@@ -22027,6 +22103,8 @@ function renderSettingsPane() {
       <div class="settings-group">
         ${settingsGroupHead(Icons.terminal(14), escapeHtml(t('set_sys_sec_diag')))}
         ${settingRow(Icons.download(15), 'tone-accent', escapeHtml(t('set_sys_auto_update')), escapeHtml(t('set_sys_auto_update_desc')), `<button id="toggleAutoUpdate" class="switch ${autoUpdOn ? 'on' : ''}"></button>`, 'sys_update')}
+        ${settingRow(Icons.zap(15), 'tone-green', escapeHtml(t('set_sys_silent_update')), escapeHtml(silentDesc), `<button id="toggleSilentUpdates" class="switch ${silentUpdOn ? 'on' : ''}" ${portableDisabledAttr}></button>`, 'sys_silent_update')}
+        ${settingRow(Icons.refresh(15), 'tone-purple', escapeHtml(t('set_sys_bg_update')), escapeHtml(bgDesc), `<button id="toggleAutoUpdateBg" class="switch ${bgUpdOn ? 'on' : ''}" ${portableDisabledAttr}></button>`, 'sys_bg_update')}
         ${settingRow(Icons.terminal(15), 'tone-accent', escapeHtml(t('set_sys_logs')), escapeHtml(t('set_sys_logs_desc')), `<button id="toggleDebugLogs" class="switch ${diagOn ? 'on' : ''}"></button>`, 'sys_logs')}
         ${settingRow(Icons.chart(15), 'tone-green', escapeHtml(t('set_sys_watch_stats')), escapeHtml(t('set_sys_watch_stats_desc')), `<button id="toggleWatchStats" class="switch ${watchStatsOn ? 'on' : ''}"></button>`, 'sys_watch_stats')}
         ${settingRow(Icons.hardDrive(15), 'tone-purple', escapeHtml(t('set_sys_storage')), escapeHtml(state.isPortable ? t('set_sys_portable') : t('set_sys_installed')), `<span style="font-size:12px;color:var(--muted)">${escapeHtml(state.dataDir)}</span>`)}
@@ -22065,9 +22143,31 @@ function renderSettingsPane() {
     };
     $('toggleAutoUpdate').onclick = async () => {
       state.config.ui.auto_check_updates = state.config.ui.auto_check_updates === false;
+      if (!state.config.ui.auto_check_updates) {
+        state.config.ui.auto_update_background = false;
+      }
       await persistConfig();
       renderSettingsPane();
     };
+    $('toggleSilentUpdates')?.addEventListener('click', async () => {
+      if (state.isPortable) return;
+      state.config.ui.silent_updates = !Boolean(state.config.ui.silent_updates);
+      await persistConfig();
+      renderSettingsPane();
+    });
+    $('toggleAutoUpdateBg')?.addEventListener('click', async () => {
+      if (state.isPortable) return;
+      const next = !Boolean(state.config.ui.auto_update_background);
+      state.config.ui.auto_update_background = next;
+      if (next) {
+        state.config.ui.auto_check_updates = true;
+      }
+      await persistConfig();
+      renderSettingsPane();
+      if (next && state.updateInfo?.has_update && !state.stagedUpdate) {
+        triggerBackgroundUpdateDownload(state.updateInfo);
+      }
+    });
     $('toggleDebugLogs').onclick = async () => {
       state.config.ui.debug_logs_enabled = !Boolean(state.config.ui.debug_logs_enabled);
       await persistConfig();
@@ -23341,13 +23441,309 @@ async function loadDashboard() {
   renderStatsContent();
 }
 
+function fmtRelativeStatsTime(tsMs, isNow = false) {
+  if (isNow) return t('in_progress_pill');
+  const ms = Number(tsMs) || 0;
+  if (ms <= 0) return '—';
+  const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  if (diffSec < 90) return t('st_last_just_now');
+  const mins = Math.floor(diffSec / 60);
+  if (mins < 60) return t('st_last_mins', { n: mins });
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 24) return t('st_last_hours', { n: hrs });
+  const days = Math.floor(hrs / 24);
+  if (days === 1) return t('st_day_yesterday');
+  if (days < 7) return t('st_last_days', { n: days });
+  const dt = new Date(ms);
+  return dt.toLocaleDateString(getAppLanguage() || undefined, {
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+  });
+}
+
+function computeViewingRhythm(hm) {
+  const grid = Array.isArray(hm) && hm.length === 7 ? hm : Array.from({ length: 7 }, () => Array(24).fill(0));
+  let morning = 0;   // 06..12
+  let afternoon = 0; // 12..18
+  let evening = 0;   // 18..24
+  let night = 0;     // 00..06
+  let weekdayMs = 0; // Mon..Fri (0..4)
+  let weekendMs = 0; // Sat..Sun (5..6)
+  for (let d = 0; d < 7; d++) {
+    const row = grid[d] || [];
+    for (let h = 0; h < 24; h++) {
+      const v = Number(row[h]) || 0;
+      if (!v) continue;
+      if (d < 5) weekdayMs += v;
+      else weekendMs += v;
+      if (h >= 6 && h < 12) morning += v;
+      else if (h >= 12 && h < 18) afternoon += v;
+      else if (h >= 18) evening += v;
+      else night += v;
+    }
+  }
+  const total = morning + afternoon + evening + night;
+  const slots = [
+    { id: 'morning', label: t('st_slot_morning'), hours: '06h–12h', ms: morning, color: '#f59e0b', profile: t('st_prof_morning') },
+    { id: 'afternoon', label: t('st_slot_afternoon'), hours: '12h–18h', ms: afternoon, color: '#06b6d4', profile: t('st_prof_afternoon') },
+    { id: 'evening', label: t('st_slot_evening'), hours: '18h–00h', ms: evening, color: 'var(--accent)', profile: t('st_prof_evening') },
+    { id: 'night', label: t('st_slot_night'), hours: '00h–06h', ms: night, color: '#ec4899', profile: t('st_prof_night') },
+  ];
+  let dominant = slots[2];
+  for (const sl of slots) {
+    if (sl.ms > dominant.ms) dominant = sl;
+  }
+  return { slots, total, dominant, weekdayMs, weekendMs };
+}
+
+function formatMessageDayHeader(tsMs) {
+  const dt = new Date(tsMs);
+  const now = new Date();
+  const keyOf = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  const todayKey = keyOf(now);
+  const yestDt = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+  const yestKey = keyOf(yestDt);
+  const msgKey = keyOf(dt);
+  const fullDate = dt.toLocaleDateString(getAppLanguage() || undefined, {
+    day: '2-digit',
+    month: 'long',
+    year: 'numeric',
+  });
+  if (msgKey === todayKey) return `${t('st_day_today')} — ${fullDate}`;
+  if (msgKey === yestKey) return `${t('st_day_yesterday')} — ${fullDate}`;
+  return fullDate;
+}
+
+function escapeHighlightHtml(text, query) {
+  const raw = String(text || '');
+  const q = String(query || '').trim();
+  if (!q) return escapeHtml(raw);
+  const lower = raw.toLowerCase();
+  const lq = q.toLowerCase();
+  let out = '';
+  let idx = 0;
+  let hit = lower.indexOf(lq, idx);
+  while (hit >= 0) {
+    out += escapeHtml(raw.slice(idx, hit));
+    out += `<mark>${escapeHtml(raw.slice(hit, hit + q.length))}</mark>`;
+    idx = hit + q.length;
+    hit = lower.indexOf(lq, idx);
+  }
+  out += escapeHtml(raw.slice(idx));
+  return out;
+}
+
+function closeStatsMessagesModal() {
+  $('statsMsgModal')?.classList.add('hidden');
+  state._statsMsgCtx = null;
+}
+
+async function openStatsMessagesModal(login, displayName, totalCount = 0) {
+  const modal = $('statsMsgModal');
+  const feed = $('statsMsgFeed');
+  if (!modal || !feed) return;
+  const cleanLogin = String(login || '').trim().toLowerCase();
+  const shownName = displayName || cleanLogin;
+  const av = findKnownAvatar(cleanLogin);
+
+  const ctx = {
+    login: cleanLogin,
+    name: shownName,
+    totalCount: Number(totalCount) || 0,
+    messages: [],
+    query: '',
+    confirmClear: false,
+  };
+  state._statsMsgCtx = ctx;
+
+  const avWrap = $('statsMsgAvatarWrap');
+  if (avWrap) {
+    avWrap.innerHTML = av
+      ? `<img src="${escapeHtml(av)}" alt="" />`
+      : escapeHtml((shownName || '?')[0].toUpperCase());
+  }
+  if ($('statsMsgTitle')) $('statsMsgTitle').textContent = t('st_msg_modal_title', { name: shownName });
+  if ($('statsMsgSub')) $('statsMsgSub').textContent = `@${cleanLogin}`;
+  if ($('btnCloseStatsMsg')) $('btnCloseStatsMsg').innerHTML = Icons.x(15);
+  if ($('statsMsgSearchIco')) $('statsMsgSearchIco').innerHTML = Icons.search(14);
+  const searchInput = $('statsMsgSearchInput');
+  if (searchInput) {
+    searchInput.value = '';
+    searchInput.placeholder = t('st_msg_search_ph');
+  }
+  const clearBtn = $('btnClearStatsMsg');
+  if (clearBtn) {
+    clearBtn.classList.remove('is-confirm');
+    clearBtn.classList.add('hidden');
+    clearBtn.innerHTML = `${Icons.trash(13)}<span>${escapeHtml(t('st_msg_clear'))}</span>`;
+  }
+  feed.innerHTML = `<div class="stats-msg-empty"><div class="stats-msg-empty-sub">${escapeHtml(t('st_msg_loading'))}</div></div>`;
+  modal.classList.remove('hidden');
+
+  const renderFeed = (scrollToBottom = false) => {
+    if (state._statsMsgCtx !== ctx) return;
+    const allMsgs = ctx.messages || [];
+    const q = (ctx.query || '').trim();
+    const lq = q.toLowerCase();
+    const filtered = lq
+      ? allMsgs.filter((m) => String(m.message || '').toLowerCase().includes(lq))
+      : allMsgs;
+
+    if ($('statsMsgCountPill')) {
+      $('statsMsgCountPill').textContent = t('st_msg_count_pill', { n: allMsgs.length });
+    }
+    const matchBadge = $('statsMsgMatchBadge');
+    if (matchBadge) {
+      if (q) {
+        matchBadge.textContent = `${filtered.length} / ${allMsgs.length}`;
+        matchBadge.classList.remove('hidden');
+      } else {
+        matchBadge.classList.add('hidden');
+      }
+    }
+    const footNote = $('statsMsgFootNote');
+    if (footNote) {
+      if (allMsgs.length > 0 && ctx.totalCount > allMsgs.length) {
+        footNote.textContent = t('st_msg_pre030_note', { stored: allMsgs.length, total: ctx.totalCount });
+      } else if (allMsgs.length > 0) {
+        footNote.textContent = t('st_msg_order_note');
+      } else {
+        footNote.textContent = '';
+      }
+    }
+    if (clearBtn) {
+      clearBtn.classList.toggle('hidden', allMsgs.length === 0);
+      if (!ctx.confirmClear) {
+        clearBtn.classList.remove('is-confirm');
+        clearBtn.innerHTML = `${Icons.trash(13)}<span>${escapeHtml(t('st_msg_clear'))}</span>`;
+      }
+    }
+
+    if (!allMsgs.length) {
+      feed.innerHTML = `<div class="stats-msg-empty">
+        <span class="stats-msg-empty-ico">${Icons.chat(22)}</span>
+        <div class="stats-msg-empty-title">${escapeHtml(t('st_msg_empty_title'))}</div>
+        <div class="stats-msg-empty-sub">${escapeHtml(
+          ctx.totalCount > 0
+            ? t('st_msg_empty_legacy', { n: ctx.totalCount })
+            : t('st_msg_empty_sub')
+        )}</div>
+      </div>`;
+      return;
+    }
+
+    if (!filtered.length) {
+      feed.innerHTML = `<div class="stats-msg-empty">
+        <span class="stats-msg-empty-ico">${Icons.search(20)}</span>
+        <div class="stats-msg-empty-title">${escapeHtml(t('st_msg_no_match'))}</div>
+      </div>`;
+      return;
+    }
+
+    // Group chronologically (oldest -> newest) by calendar day (YYYY-MM-DD)
+    let html = '';
+    let lastDayKey = '';
+    for (const m of filtered) {
+      const dt = new Date(Number(m.sent_at_ms) || 0);
+      const dayKey = `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
+      if (dayKey !== lastDayKey) {
+        lastDayKey = dayKey;
+        html += `<div class="stats-msg-day-sep"><span class="stats-msg-day-pill">${escapeHtml(formatMessageDayHeader(m.sent_at_ms))}</span></div>`;
+      }
+      const hhmm = `${String(dt.getHours()).padStart(2, '0')}:${String(dt.getMinutes()).padStart(2, '0')}`;
+      html += `<div class="stats-msg-item" data-msg-id="${m.id}">
+        <span class="stats-msg-time">${hhmm}</span>
+        <div class="stats-msg-text">${escapeHighlightHtml(m.message, q)}</div>
+        <div class="stats-msg-actions">
+          <button type="button" class="stats-msg-act-btn btn-copy-smsg" data-msg-id="${m.id}" title="${escapeHtml(t('logs_copy'))}">${Icons.copy(13)}</button>
+          <button type="button" class="stats-msg-act-btn is-del btn-del-smsg" data-msg-id="${m.id}" title="${escapeHtml(t('set_acc_delete'))}">${Icons.trash(13)}</button>
+        </div>
+      </div>`;
+    }
+    feed.innerHTML = html;
+
+    feed.querySelectorAll('.btn-copy-smsg').forEach((btn) => {
+      btn.onclick = async () => {
+        const msgObj = ctx.messages.find((x) => String(x.id) === btn.dataset.msgId);
+        if (!msgObj) return;
+        await invoke('copy_to_clipboard', { text: msgObj.message }).catch(() => {});
+        btn.classList.add('is-ok');
+        btn.innerHTML = Icons.check(13);
+        showToast(t('st_msg_copied'));
+        setTimeout(() => {
+          btn.classList.remove('is-ok');
+          btn.innerHTML = Icons.copy(13);
+        }, 1200);
+      };
+    });
+
+    feed.querySelectorAll('.btn-del-smsg').forEach((btn) => {
+      btn.onclick = async () => {
+        const idNum = Number(btn.dataset.msgId);
+        if (!Number.isFinite(idNum)) return;
+        try {
+          await invoke('delete_sent_message', { id: idNum });
+          ctx.messages = ctx.messages.filter((x) => x.id !== idNum);
+          renderFeed(false);
+        } catch (_) {}
+      };
+    });
+
+    if (scrollToBottom) {
+      requestAnimationFrame(() => {
+        feed.scrollTop = feed.scrollHeight;
+      });
+    }
+  };
+
+  if (searchInput) {
+    searchInput.oninput = (e) => {
+      ctx.query = e.target.value;
+      ctx.confirmClear = false;
+      renderFeed(false);
+    };
+  }
+
+  if (clearBtn) {
+    clearBtn.onclick = async () => {
+      if (!ctx.confirmClear) {
+        ctx.confirmClear = true;
+        clearBtn.classList.add('is-confirm');
+        clearBtn.innerHTML = `${Icons.trash(13)}<span>${escapeHtml(t('st_msg_clear_confirm'))}</span>`;
+        return;
+      }
+      try {
+        await invoke('clear_channel_sent_messages', { channel_login: cleanLogin });
+        ctx.messages = [];
+        ctx.confirmClear = false;
+        renderFeed(false);
+        showToast(t('st_msg_cleared'));
+      } catch (_) {}
+    };
+  }
+
+  try {
+    const msgs = await invoke('get_channel_sent_messages', { channel_login: cleanLogin, limit: 2000 });
+    if (state._statsMsgCtx !== ctx) return;
+    ctx.messages = Array.isArray(msgs) ? msgs : [];
+    renderFeed(true);
+  } catch (_) {
+    if (state._statsMsgCtx !== ctx) return;
+    ctx.messages = [];
+    renderFeed(false);
+  }
+}
+
 function renderStatsChannelsTable(d) {
   const wrap = $('statsChannelsTableWrap');
   if (!wrap) return;
   const watchingLogin = (state.activeStream?.channel_login || '').toLowerCase();
   const q = (state.statsChannelSearch || '').trim().toLowerCase();
   const sortBy = state.statsChannelSort || 'watch';
-  let rows = (d.streamers || []).slice();
+  const allStreamers = d.streamers || [];
+  const totalAllWatchMs = Math.max(1, allStreamers.reduce((acc, s) => acc + (Number(s.watch_ms) || 0), 0));
+  let rows = allStreamers.slice();
   if (q) {
     rows = rows.filter((s) =>
       (s.channel_name || '').toLowerCase().includes(q) ||
@@ -23377,6 +23773,7 @@ function renderStatsChannelsTable(d) {
           <th>${escapeHtml(t('st_col_bandwidth'))}</th>
           <th>${escapeHtml(t('st_col_messages'))}</th>
           <th>${escapeHtml(t('st_col_ads_blocked'))}</th>
+          <th>${escapeHtml(t('st_col_last_seen'))}</th>
           <th>${escapeHtml(t('st_col_medal'))}</th>
         </tr>
       </thead>
@@ -23385,25 +23782,37 @@ function renderStatsChannelsTable(d) {
           .map((s, idx) => {
             const av = findKnownAvatar(s.channel_login);
             const isNow = watchingLogin && s.channel_login.toLowerCase() === watchingLogin;
-            const barW = Math.max(3, Math.round(((Number(s.watch_ms) || 0) / maxWatch) * 100));
-            return `<tr class="stats-streamer-row" data-login="${escapeHtml(s.channel_login)}" data-name="${escapeHtml(s.channel_name)}" style="cursor:pointer">
+            const watchMs = Number(s.watch_ms) || 0;
+            const barW = Math.max(3, Math.round((watchMs / maxWatch) * 100));
+            const sharePct = Math.round((watchMs / totalAllWatchMs) * 100);
+            const msgCount = Number(s.messages_sent) || 0;
+            const msgCellHtml = msgCount > 0
+              ? `<button type="button" class="stats-msg-pill" data-login="${escapeHtml(s.channel_login)}" data-name="${escapeHtml(s.channel_name)}" data-count="${msgCount}" title="${escapeHtml(t('st_msg_view_tt'))}">${Icons.chat(12)}<span>${msgCount}</span></button>`
+              : `<span style="color:var(--muted)">0</span>`;
+            return `<tr class="stats-streamer-row">
               <td style="color:var(--muted);font-weight:700;font-variant-numeric:tabular-nums">${idx + 1}</td>
               <td>
-                <div style="display:flex;align-items:center;gap:9px">
-                  ${av ? `<img class="follow-avatar" style="width:28px;height:28px" src="${escapeHtml(av)}" alt="" />` : `<span class="ms-tile-avatar-fallback" style="width:28px;height:28px">${escapeHtml((s.channel_name || '?')[0].toUpperCase())}</span>`}
-                  <strong>${escapeHtml(s.channel_name)}</strong>
+                <div style="display:flex;align-items:center;gap:6px">
+                  <button type="button" class="stats-ch-link" data-login="${escapeHtml(s.channel_login)}" data-name="${escapeHtml(s.channel_name)}" title="${escapeHtml(t('open_lbl'))}">
+                    ${av ? `<img class="follow-avatar" style="width:28px;height:28px" src="${escapeHtml(av)}" alt="" />` : `<span class="ms-tile-avatar-fallback" style="width:28px;height:28px">${escapeHtml((s.channel_name || '?')[0].toUpperCase())}</span>`}
+                    <strong>${escapeHtml(s.channel_name)}</strong>
+                  </button>
                   ${isNow ? `<span class="tg-live-watching-pill">${escapeHtml(t('in_progress_pill'))}</span>` : ''}
                 </div>
               </td>
               <td>
                 <div class="tg-inline-bar-cell">
-                  <span style="font-weight:650;font-variant-numeric:tabular-nums">${fmtDurationMs(s.watch_ms)}</span>
+                  <div class="stats-watch-head">
+                    <span style="font-weight:650;font-variant-numeric:tabular-nums">${fmtDurationMs(watchMs)}</span>
+                    <span class="stats-watch-pct">${sharePct}%</span>
+                  </div>
                   <div class="tg-bar-track"><div class="tg-bar-fill" style="width:${barW}%"></div></div>
                 </div>
               </td>
               <td style="font-variant-numeric:tabular-nums">${fmtBytes(s.bandwidth_bytes)}</td>
-              <td style="font-variant-numeric:tabular-nums">${s.messages_sent || 0}</td>
+              <td style="font-variant-numeric:tabular-nums">${msgCellHtml}</td>
               <td style="color:var(--success);font-weight:650;font-variant-numeric:tabular-nums">${s.ad_pubs_blocked || 0}</td>
+              <td style="color:var(--muted);font-size:12px;white-space:nowrap">${escapeHtml(fmtRelativeStatsTime(s.last_seen_ms, isNow))}</td>
               <td>${adShareMedalBadge(s.watch_ms, s.ads_blocked_ms)}</td>
             </tr>`;
           })
@@ -23411,8 +23820,11 @@ function renderStatsChannelsTable(d) {
       </tbody>
     </table>
   </div>`;
-  wrap.querySelectorAll('.stats-streamer-row').forEach((tr) => {
-    tr.onclick = () => openByLogin(tr.dataset.login, tr.dataset.name, findKnownAvatar(tr.dataset.login));
+  wrap.querySelectorAll('.stats-ch-link').forEach((btn) => {
+    btn.onclick = () => openByLogin(btn.dataset.login, btn.dataset.name, findKnownAvatar(btn.dataset.login));
+  });
+  wrap.querySelectorAll('.stats-msg-pill').forEach((btn) => {
+    btn.onclick = () => openStatsMessagesModal(btn.dataset.login, btn.dataset.name, Number(btn.dataset.count) || 0);
   });
 }
 
@@ -23444,9 +23856,47 @@ function renderStatsContent() {
     const totalStreamerMs = Math.max(1, (d.streamers || []).reduce((acc, s) => acc + (Number(s.watch_ms) || 0), 0));
     const maxStreamerMs = Math.max(1, ...topStreamers.map((s) => Number(s.watch_ms) || 0));
 
-    const topCategories = (d.categories || []).slice(0, 5);
-    const totalCatMs = Math.max(1, (d.categories || []).reduce((acc, c) => acc + (Number(c.watch_ms) || 0), 0));
-    const maxCatMs = Math.max(1, ...topCategories.map((c) => Number(c.watch_ms) || 0));
+    const allCats = d.categories || [];
+    const topCategories = allCats.slice(0, 5);
+    const totalCatMs = Math.max(1, allCats.reduce((acc, c) => acc + (Number(c.watch_ms) || 0), 0));
+    const donutPalette = ['#9146ff', '#06b6d4', '#22c55e', '#f59e0b', '#ec4899', '#64748b'];
+    const top5CatSum = topCategories.reduce((acc, c) => acc + (Number(c.watch_ms) || 0), 0);
+    const otherCatMs = Math.max(0, totalCatMs - top5CatSum);
+    const donutEntries = topCategories.map((c, idx) => ({
+      name: c.game_name,
+      watchMs: Number(c.watch_ms) || 0,
+      pct: Math.round(((Number(c.watch_ms) || 0) / totalCatMs) * 100),
+      color: donutPalette[idx % donutPalette.length],
+      clickable: true,
+    }));
+    if (otherCatMs > 0 && allCats.length > 5) {
+      donutEntries.push({
+        name: t('st_cat_other'),
+        watchMs: otherCatMs,
+        pct: Math.max(1, Math.round((otherCatMs / totalCatMs) * 100)),
+        color: donutPalette[5],
+        clickable: false,
+      });
+    }
+    const donutR = 54;
+    const donutCirc = 2 * Math.PI * donutR;
+    let donutAccOffset = 0;
+    const donutSlicesSvg = donutEntries
+      .map((en, idx) => {
+        const frac = en.watchMs / totalCatMs;
+        const dash = Math.max(1.5, frac * donutCirc);
+        const gap = Math.max(0, donutCirc - dash);
+        const offset = -donutAccOffset;
+        donutAccOffset += frac * donutCirc;
+        return `<circle class="tg-donut-slice" data-didx="${idx}" cx="71" cy="71" r="${donutR}" stroke="${en.color}" stroke-dasharray="${dash.toFixed(2)} ${gap.toFixed(2)}" stroke-dashoffset="${offset.toFixed(2)}" />`;
+      })
+      .join('');
+
+    const longest = d.longest_session;
+    const uniqueChannels = (d.streamers || []).length;
+    const chestsClaimed = Number(tot.channel_points_chests) || 0;
+    const pointsClaimed = Number(tot.channel_points_claimed) || 0;
+    const rhythm = computeViewingRhythm(d.heatmap);
 
     wrap.innerHTML = `
       <div class="tg-hero-grid">
@@ -23490,6 +23940,41 @@ function renderStatsContent() {
         </div>
       </div>
 
+      <div class="tg-highlights-strip">
+        <div class="tg-highlight-item">
+          <span class="tg-highlight-ico" style="--hl-tone:#fbbf24">${Icons.flame(16)}</span>
+          <div class="tg-highlight-body">
+            <div class="tg-highlight-lbl">${escapeHtml(t('st_hab_streak'))}</div>
+            <div class="tg-highlight-val">${escapeHtml(t('unit_days', { n: d.current_streak_days || 0 }))}</div>
+            <div class="tg-highlight-sub">${escapeHtml(t('st_hab_consecutive'))}</div>
+          </div>
+        </div>
+        <div class="tg-highlight-item">
+          <span class="tg-highlight-ico" style="--hl-tone:#06b6d4">${Icons.tv(16)}</span>
+          <div class="tg-highlight-body">
+            <div class="tg-highlight-lbl">${escapeHtml(t('st_hl_unique_ch'))}</div>
+            <div class="tg-highlight-val">${uniqueChannels}</div>
+            <div class="tg-highlight-sub">${escapeHtml(t('st_hl_unique_ch_sub', { cats: allCats.length }))}</div>
+          </div>
+        </div>
+        <div class="tg-highlight-item">
+          <span class="tg-highlight-ico" style="--hl-tone:#ec4899">${Icons.award(16)}</span>
+          <div class="tg-highlight-body">
+            <div class="tg-highlight-lbl">${escapeHtml(t('st_hab_longest'))}</div>
+            <div class="tg-highlight-val">${longest ? fmtDurationMs(longest.duration_ms) : '—'}</div>
+            <div class="tg-highlight-sub">${longest ? escapeHtml(longest.channel_login) : escapeHtml(t('st_sub_no_data'))}</div>
+          </div>
+        </div>
+        <div class="tg-highlight-item">
+          <span class="tg-highlight-ico" style="--hl-tone:#22c55e">${Icons.gift(16)}</span>
+          <div class="tg-highlight-body">
+            <div class="tg-highlight-lbl">${escapeHtml(t('st_hl_chests'))}</div>
+            <div class="tg-highlight-val">${chestsClaimed}</div>
+            <div class="tg-highlight-sub">${pointsClaimed > 0 ? `+${pointsClaimed.toLocaleString()} pts` : escapeHtml(t('st_hl_chests_sub'))}</div>
+          </div>
+        </div>
+      </div>
+
       <div class="tg-card">
         <div class="tg-card-head">
           <div>
@@ -23509,7 +23994,7 @@ function renderStatsContent() {
             </div>
           </div>
         </div>
-        <div class="tg-chart-wrap tg-chart-interactive">
+        <div class="tg-chart-wrap tg-chart-interactive" id="tgActivityChartWrap">
           <canvas id="activityCanvas" height="210" style="width:100%;display:block;cursor:crosshair"></canvas>
           <div id="tgChartTooltip" class="tg-chart-tooltip hidden"></div>
         </div>
@@ -23528,12 +24013,14 @@ function renderStatsContent() {
                     const av = findKnownAvatar(s.channel_login);
                     const pct = Math.round(((Number(s.watch_ms) || 0) / totalStreamerMs) * 100);
                     const widthPct = Math.max(4, Math.round(((Number(s.watch_ms) || 0) / maxStreamerMs) * 100));
-                    return `<div class="tg-bar-row clickable stats-top-streamer" data-login="${escapeHtml(s.channel_login)}" data-name="${escapeHtml(s.channel_name)}">
+                    return `<div class="tg-bar-row">
                       <div class="tg-bar-head">
                         <div class="tg-bar-ident">
                           <span class="tg-bar-rank">#${idx + 1}</span>
-                          ${av ? `<img class="follow-avatar" style="width:24px;height:24px" src="${escapeHtml(av)}" alt="" />` : `<span class="ms-tile-avatar-fallback" style="width:24px;height:24px;font-size:11px">${escapeHtml((s.channel_name || '?')[0].toUpperCase())}</span>`}
-                          <span class="tg-bar-name">${escapeHtml(s.channel_name)}</span>
+                          <button type="button" class="stats-ch-link stats-top-streamer" data-login="${escapeHtml(s.channel_login)}" data-name="${escapeHtml(s.channel_name)}">
+                            ${av ? `<img class="follow-avatar" style="width:24px;height:24px" src="${escapeHtml(av)}" alt="" />` : `<span class="ms-tile-avatar-fallback" style="width:24px;height:24px;font-size:11px">${escapeHtml((s.channel_name || '?')[0].toUpperCase())}</span>`}
+                            <span class="tg-bar-name">${escapeHtml(s.channel_name)}</span>
+                          </button>
                         </div>
                         <div class="tg-bar-meta">
                           <span class="tg-bar-val">${fmtDurationMs(s.watch_ms)}</span>
@@ -23552,31 +24039,68 @@ function renderStatsContent() {
           <div class="tg-card-head">
             <div class="tg-card-title">${Icons.grid(15)}<span>${escapeHtml(t('st_top_categories_title'))}</span></div>
           </div>
-          ${topCategories.length
-            ? `<div class="tg-bar-list">
-                ${topCategories
-                  .map((c, idx) => {
-                    const pct = Math.round(((Number(c.watch_ms) || 0) / totalCatMs) * 100);
-                    const widthPct = Math.max(4, Math.round(((Number(c.watch_ms) || 0) / maxCatMs) * 100));
-                    return `<div class="tg-bar-row clickable stats-top-category" data-game="${escapeHtml(c.game_name)}">
-                      <div class="tg-bar-head">
-                        <div class="tg-bar-ident">
-                          <span class="tg-bar-rank">#${idx + 1}</span>
-                          <span class="tg-bar-name">${escapeHtml(c.game_name)}</span>
-                        </div>
-                        <div class="tg-bar-meta">
-                          <span class="tg-bar-val">${fmtDurationMs(c.watch_ms)}</span>
-                          <span class="tg-bar-pct">${escapeHtml(t('st_share_of_total', { pct }))}</span>
-                        </div>
+          ${donutEntries.length
+            ? `<div class="tg-donut-layout">
+                <div class="tg-donut-wrap">
+                  <svg class="tg-donut-svg" viewBox="0 0 142 142">
+                    <circle cx="71" cy="71" r="${donutR}" fill="none" stroke="rgba(255,255,255,0.06)" stroke-width="19" />
+                    ${donutSlicesSvg}
+                  </svg>
+                  <div class="tg-donut-center" id="tgCatDonutCenter">
+                    <div class="tg-donut-center-val">${fmtDurationMs(totalCatMs)}</div>
+                    <div class="tg-donut-center-lbl">${escapeHtml(t('st_cat_total_lbl', { n: allCats.length }))}</div>
+                  </div>
+                </div>
+                <div class="tg-donut-legend">
+                  ${donutEntries
+                    .map((en, idx) => `<div class="tg-donut-row ${en.clickable ? 'stats-top-category' : ''}" data-didx="${idx}" ${en.clickable ? `data-game="${escapeHtml(en.name)}"` : ''}>
+                      <div class="tg-donut-row-l">
+                        <span class="tg-donut-dot" style="background:${en.color}"></span>
+                        <span class="tg-donut-name">${escapeHtml(en.name)}</span>
                       </div>
-                      <div class="tg-bar-track"><div class="tg-bar-fill" style="width:${widthPct}%;--bar-c1:#06b6d4;--bar-c2:#22c55e"></div></div>
-                    </div>`;
-                  })
-                  .join('')}
+                      <div class="tg-donut-row-r">
+                        <span style="font-weight:700">${fmtDurationMs(en.watchMs)}</span>
+                        <span class="tg-donut-pct">${en.pct}%</span>
+                      </div>
+                    </div>`)
+                    .join('')}
+                </div>
               </div>`
             : `<div style="color:var(--muted);font-size:12.5px">${escapeHtml(t('st_empty_categories'))}</div>`}
         </div>
       </div>
+
+      ${rhythm.total > 0
+        ? `<div class="tg-card">
+            <div class="tg-card-head">
+              <div>
+                <div class="tg-card-title">${Icons.sparkles(15)}<span>${escapeHtml(t('st_rhythm_title'))}</span></div>
+                <div class="tg-card-sub">${escapeHtml(t('st_rhythm_sub'))}</div>
+              </div>
+              <span class="tg-profile-pill">${Icons.moon(12)}<span>${escapeHtml(rhythm.dominant.profile)}</span></span>
+            </div>
+            <div class="tg-rhythm-seg-bar">
+              ${rhythm.slots
+                .filter((sl) => sl.ms > 0)
+                .map((sl) => `<div class="tg-rhythm-seg" style="width:${((sl.ms / rhythm.total) * 100).toFixed(2)}%;background:${sl.color}"></div>`)
+                .join('')}
+            </div>
+            <div class="tg-rhythm-grid">
+              ${rhythm.slots
+                .map((sl) => {
+                  const pct = Math.round((sl.ms / rhythm.total) * 100);
+                  return `<div class="tg-rhythm-tile ${sl.id === rhythm.dominant.id ? 'is-dominant' : ''}">
+                    <div class="tg-rhythm-tile-top">
+                      <span style="display:inline-flex;align-items:center;gap:6px"><span class="tg-donut-dot" style="background:${sl.color}"></span>${escapeHtml(sl.label)}</span>
+                      <span class="tg-rhythm-tile-hrs">${sl.hours}</span>
+                    </div>
+                    <div class="tg-rhythm-tile-val">${fmtDurationMs(sl.ms)} <span style="font-size:11.5px;color:var(--muted);font-weight:600">(${pct}%)</span></div>
+                  </div>`;
+                })
+                .join('')}
+            </div>
+          </div>`
+        : ''}
 
       <div class="tg-info-strip">
         ${Icons.shield(15)}
@@ -23591,12 +24115,51 @@ function renderStatsContent() {
     wrap.querySelectorAll('.stats-top-streamer').forEach((el) => {
       el.onclick = () => openByLogin(el.dataset.login, el.dataset.name, findKnownAvatar(el.dataset.login));
     });
-    wrap.querySelectorAll('.stats-top-category').forEach((el) => {
-      el.onclick = () => {
-        if (!el.dataset.game) return;
-        navigate('browse');
-        openBrowseCategory(el.dataset.game, '');
-      };
+    // Interactive Donut hover + click
+    const donutCenter = $('tgCatDonutCenter');
+    const donutSlices = wrap.querySelectorAll('.tg-donut-slice');
+    const donutRows = wrap.querySelectorAll('.tg-donut-row');
+    const setDonutFocus = (idx) => {
+      donutSlices.forEach((sl) => {
+        const i = Number(sl.dataset.didx);
+        sl.classList.toggle('is-active', idx >= 0 && i === idx);
+        sl.classList.toggle('is-dim', idx >= 0 && i !== idx);
+      });
+      donutRows.forEach((rw) => {
+        const i = Number(rw.dataset.didx);
+        rw.classList.toggle('is-active', idx >= 0 && i === idx);
+      });
+      if (donutCenter) {
+        if (idx >= 0 && donutEntries[idx]) {
+          const en = donutEntries[idx];
+          donutCenter.innerHTML = `<div class="tg-donut-center-val">${en.pct}%</div><div class="tg-donut-center-lbl" title="${escapeHtml(en.name)}">${escapeHtml(en.name)}</div>`;
+        } else {
+          donutCenter.innerHTML = `<div class="tg-donut-center-val">${fmtDurationMs(totalCatMs)}</div><div class="tg-donut-center-lbl">${escapeHtml(t('st_cat_total_lbl', { n: allCats.length }))}</div>`;
+        }
+      }
+    };
+    donutSlices.forEach((sl) => {
+      const idx = Number(sl.dataset.didx);
+      sl.addEventListener('mouseenter', () => setDonutFocus(idx));
+      sl.addEventListener('mouseleave', () => setDonutFocus(-1));
+      sl.addEventListener('click', () => {
+        const en = donutEntries[idx];
+        if (en?.clickable && en.name) {
+          navigate('browse');
+          openBrowseCategory(en.name, '');
+        }
+      });
+    });
+    donutRows.forEach((rw) => {
+      const idx = Number(rw.dataset.didx);
+      rw.addEventListener('mouseenter', () => setDonutFocus(idx));
+      rw.addEventListener('mouseleave', () => setDonutFocus(-1));
+      if (rw.dataset.game) {
+        rw.addEventListener('click', () => {
+          navigate('browse');
+          openBrowseCategory(rw.dataset.game, '');
+        });
+      }
     });
     $('tgMetricSeg')?.querySelectorAll('.seg-btn').forEach((b) => {
       b.onclick = () => { state.statsChartMetric = b.dataset.metric; renderStatsContent(); };
@@ -23655,6 +24218,12 @@ function renderStatsContent() {
     }
     const engineEntries = Object.entries(engineCounts).sort((a, b) => b[1].breaks - a[1].breaks);
     const totalEngBreaks = Math.max(1, engineEntries.reduce((acc, [, v]) => acc + v.breaks, 0));
+    const avgBreakMs = pStats.adBreaksCount > 0 ? Math.round(pStats.adSavedMs / pStats.adBreaksCount) : 0;
+    const topAdStreamers = (d.streamers || [])
+      .filter((s) => (Number(s.ad_pubs_blocked) || 0) > 0)
+      .sort((a, b) => (Number(b.ad_pubs_blocked) || 0) - (Number(a.ad_pubs_blocked) || 0))
+      .slice(0, 5);
+    const maxAdPubs = Math.max(1, ...topAdStreamers.map((s) => Number(s.ad_pubs_blocked) || 0));
 
     wrap.innerHTML = `
       <div class="tg-hero-grid">
@@ -23666,7 +24235,7 @@ function renderStatsContent() {
         <div class="tg-kpi-card" style="--kpi-glow:var(--accent)">
           <div class="tg-kpi-top"><span class="tg-kpi-label">${escapeHtml(t('st_ab_breaks'))}</span><span class="tg-kpi-badge">${Icons.zap(14)}</span></div>
           <div class="tg-kpi-value">${pStats.adBreaksCount}</div>
-          <div class="tg-kpi-sub">${escapeHtml(t('st_ab_breaks_sub'))}</div>
+          <div class="tg-kpi-sub">${avgBreakMs > 0 ? escapeHtml(t('st_ab_avg_break', { dur: `${Math.round(avgBreakMs / 1000)} s` })) : escapeHtml(t('st_ab_breaks_sub'))}</div>
         </div>
         <div class="tg-kpi-card" style="--kpi-glow:#06b6d4">
           <div class="tg-kpi-top"><span class="tg-kpi-label">${escapeHtml(t('st_ab_saved'))}</span><span class="tg-kpi-badge">${Icons.clock(14)}</span></div>
@@ -23680,30 +24249,62 @@ function renderStatsContent() {
         </div>
       </div>
 
-      ${engineEntries.length
-        ? `<div class="tg-card">
-            <div class="tg-card-head">
-              <div class="tg-card-title">${Icons.zap(15)}<span>${escapeHtml(t('st_ab_by_engine'))}</span></div>
-            </div>
-            <div class="tg-bar-list">
-              ${engineEntries
-                .map(([eng, info]) => {
-                  const pct = Math.round((info.breaks / totalEngBreaks) * 100);
-                  return `<div class="tg-bar-row">
-                    <div class="tg-bar-head">
-                      <div class="tg-bar-ident">
-                        <span class="tg-bar-name">${escapeHtml(eng)}</span>
-                      </div>
-                      <div class="tg-bar-meta">
-                        <span class="tg-bar-val">${escapeHtml(t('st_sub_ads_breaks', { n: info.breaks, dur: fmtDurationMs(info.savedMs) }))}</span>
-                        <span class="tg-bar-pct">${pct}%</span>
-                      </div>
-                    </div>
-                    <div class="tg-bar-track"><div class="tg-bar-fill" style="width:${Math.max(4, pct)}%;--bar-c1:#22c55e;--bar-c2:#10b981"></div></div>
-                  </div>`;
-                })
-                .join('')}
-            </div>
+      ${engineEntries.length || topAdStreamers.length
+        ? `<div class="tg-two-col">
+            ${engineEntries.length
+              ? `<div class="tg-card">
+                  <div class="tg-card-head">
+                    <div class="tg-card-title">${Icons.zap(15)}<span>${escapeHtml(t('st_ab_by_engine'))}</span></div>
+                  </div>
+                  <div class="tg-bar-list">
+                    ${engineEntries
+                      .map(([eng, info]) => {
+                        const pct = Math.round((info.breaks / totalEngBreaks) * 100);
+                        return `<div class="tg-bar-row">
+                          <div class="tg-bar-head">
+                            <div class="tg-bar-ident"><span class="tg-bar-name">${escapeHtml(eng)}</span></div>
+                            <div class="tg-bar-meta">
+                              <span class="tg-bar-val">${escapeHtml(t('st_sub_ads_breaks', { n: info.breaks, dur: fmtDurationMs(info.savedMs) }))}</span>
+                              <span class="tg-bar-pct">${pct}%</span>
+                            </div>
+                          </div>
+                          <div class="tg-bar-track"><div class="tg-bar-fill" style="width:${Math.max(4, pct)}%;--bar-c1:#22c55e;--bar-c2:#10b981"></div></div>
+                        </div>`;
+                      })
+                      .join('')}
+                  </div>
+                </div>`
+              : ''}
+            ${topAdStreamers.length
+              ? `<div class="tg-card">
+                  <div class="tg-card-head">
+                    <div class="tg-card-title">${Icons.shield(15)}<span>${escapeHtml(t('st_ab_top_channels'))}</span></div>
+                  </div>
+                  <div class="tg-bar-list">
+                    ${topAdStreamers
+                      .map((s) => {
+                        const av = findKnownAvatar(s.channel_login);
+                        const wPct = Math.max(4, Math.round(((Number(s.ad_pubs_blocked) || 0) / maxAdPubs) * 100));
+                        return `<div class="tg-bar-row">
+                          <div class="tg-bar-head">
+                            <div class="tg-bar-ident">
+                              <button type="button" class="stats-ch-link" data-login="${escapeHtml(s.channel_login)}" data-name="${escapeHtml(s.channel_name)}">
+                                ${av ? `<img class="follow-avatar" style="width:22px;height:22px" src="${escapeHtml(av)}" alt="" />` : `<span class="ms-tile-avatar-fallback" style="width:22px;height:22px;font-size:10px">${escapeHtml((s.channel_name || '?')[0].toUpperCase())}</span>`}
+                                <span class="tg-bar-name">${escapeHtml(s.channel_name)}</span>
+                              </button>
+                            </div>
+                            <div class="tg-bar-meta">
+                              <span class="tg-bar-val" style="color:var(--success)">${escapeHtml(t('st_sub_ads_val', { n: s.ad_pubs_blocked }))}</span>
+                              <span class="tg-bar-pct">${fmtDurationMs(s.ads_blocked_ms)}</span>
+                            </div>
+                          </div>
+                          <div class="tg-bar-track"><div class="tg-bar-fill" style="width:${wPct}%;--bar-c1:#22c55e;--bar-c2:#10b981"></div></div>
+                        </div>`;
+                      })
+                      .join('')}
+                  </div>
+                </div>`
+              : ''}
           </div>`
         : ''}
 
@@ -23714,14 +24315,20 @@ function renderStatsContent() {
               <thead><tr><th>${escapeHtml(t('st_col_channel'))}</th><th>${escapeHtml(t('st_col_ads'))}</th><th>${escapeHtml(t('st_col_dur_saved'))}</th><th>${escapeHtml(t('st_col_engine_short'))}</th><th>${escapeHtml(t('st_col_quality'))}</th></tr></thead>
               <tbody>
                 ${pStats.adBreaks
-                  .map((a) => `<tr class="stats-ad-row" data-login="${escapeHtml(a.channel_login)}" style="cursor:pointer"><td><strong>${escapeHtml(a.channel_login)}</strong></td><td style="color:var(--success);font-weight:650">${a.pubs_count}</td><td>${Math.round(a.duration_ms / 1000)} s</td><td>${escapeHtml(a.engine)}</td><td>${escapeHtml(a.quality || '—')}</td></tr>`)
+                  .map((a) => `<tr>
+                    <td><button type="button" class="stats-ch-link" data-login="${escapeHtml(a.channel_login)}" data-name="${escapeHtml(a.channel_login)}"><strong>${escapeHtml(a.channel_login)}</strong></button></td>
+                    <td style="color:var(--success);font-weight:650">${a.pubs_count}</td>
+                    <td>${Math.round(a.duration_ms / 1000)} s</td>
+                    <td>${escapeHtml(a.engine)}</td>
+                    <td>${escapeHtml(a.quality || '—')}</td>
+                  </tr>`)
                   .join('')}
               </tbody>
             </table>`
           : `<div style="color:var(--muted);font-size:12.5px">${escapeHtml(t('st_empty_adbreaks'))}</div>`}
       </div>`;
-    wrap.querySelectorAll('.stats-ad-row').forEach((tr) => {
-      tr.onclick = () => openByLogin(tr.dataset.login, tr.dataset.login, findKnownAvatar(tr.dataset.login));
+    wrap.querySelectorAll('.stats-ch-link').forEach((btn) => {
+      btn.onclick = () => openByLogin(btn.dataset.login, btn.dataset.name, findKnownAvatar(btn.dataset.login));
     });
   } else if (state.statsTab === 'habits') {
     const daysFull = [t('day_mon'), t('day_tue'), t('day_wed'), t('day_thu'), t('day_fri'), t('day_sat'), t('day_sun')];
@@ -23731,20 +24338,22 @@ function renderStatsContent() {
     const totalMapped = dayTotals.reduce((a, b) => a + b, 0);
     const bestDayIdx = dayTotals.indexOf(Math.max(...dayTotals));
     const bestHourIdx = hourTotals.indexOf(Math.max(...hourTotals));
-    const sessions = pStats.sessions.slice().reverse();
+    // SQLite returns ORDER BY end_ms DESC (most recent first)
+    const sessions = (pStats.sessions || []).slice();
     const avgSess = sessions.length ? sessions.reduce((a, s) => a + s.duration_ms, 0) / sessions.length : 0;
     const longest = d.longest_session;
     const maxCell = Math.max(1, ...hm.flat());
     const watchingLogin = (state.activeStream?.channel_login || '').toLowerCase();
+    const rhythm = computeViewingRhythm(hm);
 
     let hmCells = '<div></div>';
     for (let h = 0; h < 24; h++) {
-      hmCells += `<div class="tg-hm-hour">${h % 3 === 0 ? String(h).padStart(2, '0') + 'h' : ''}</div>`;
+      hmCells += `<div class="tg-hm-hour" data-hm-h="${h}">${h % 3 === 0 ? String(h).padStart(2, '0') + 'h' : ''}</div>`;
     }
     hmCells += '<div></div>';
 
     for (let day = 0; day < 7; day++) {
-      hmCells += `<div class="tg-hm-day">${escapeHtml(daysFull[day])}</div>`;
+      hmCells += `<div class="tg-hm-day" data-hm-d="${day}">${escapeHtml(daysFull[day])}</div>`;
       for (let h = 0; h < 24; h++) {
         const val = hm[day][h] || 0;
         let lv = 0;
@@ -23752,11 +24361,14 @@ function renderStatsContent() {
           const r = val / maxCell;
           lv = r > 0.75 ? 4 : r > 0.45 ? 3 : r > 0.2 ? 2 : 1;
         }
-        const tip = `${daysFull[day]} ${String(h).padStart(2, '0')}h–${String((h + 1) % 24).padStart(2, '0')}h : ${fmtDurationMs(val)}`;
-        hmCells += `<div class="tg-hm-cell lv-${lv}" title="${escapeHtml(tip)}"></div>`;
+        hmCells += `<div class="tg-hm-cell lv-${lv}" data-day="${day}" data-hour="${h}" data-val="${val}"></div>`;
       }
       hmCells += `<div class="tg-hm-total">${dayTotals[day] > 0 ? fmtDurationMs(dayTotals[day]) : '—'}</div>`;
     }
+
+    const wkTotal = Math.max(1, rhythm.weekdayMs + rhythm.weekendMs);
+    const wdPct = Math.round((rhythm.weekdayMs / wkTotal) * 100);
+    const wePct = 100 - wdPct;
 
     wrap.innerHTML = `
       <div class="tg-kpi-grid">
@@ -23793,8 +24405,12 @@ function renderStatsContent() {
             <div class="tg-card-title">${Icons.flame(15)}<span>${escapeHtml(t('st_hab_heatmap_title'))}</span></div>
             <div class="tg-card-sub">${escapeHtml(t('st_hab_heatmap_sub'))}</div>
           </div>
+          ${rhythm.total > 0 ? `<span class="tg-profile-pill">${Icons.moon(12)}<span>${escapeHtml(rhythm.dominant.profile)}</span></span>` : ''}
         </div>
-        <div class="tg-heatmap-grid">${hmCells}</div>
+        <div class="tg-heatmap-wrap" id="tgHeatmapWrap">
+          <div class="tg-heatmap-grid" id="tgHeatmapGrid">${hmCells}</div>
+          <div id="tgHeatmapTooltip" class="tg-float-tooltip hidden"></div>
+        </div>
         <div class="tg-hm-legend">
           <span>${escapeHtml(t('st_hab_less'))}</span>
           <span class="tg-hm-swatch" style="background:rgba(255,255,255,0.05)"></span>
@@ -23806,51 +24422,174 @@ function renderStatsContent() {
         </div>
       </div>
 
+      ${rhythm.total > 0
+        ? `<div class="tg-two-col">
+            <div class="tg-card">
+              <div class="tg-card-head">
+                <div class="tg-card-title">${Icons.sun(15)}<span>${escapeHtml(t('st_rhythm_title'))}</span></div>
+              </div>
+              <div class="tg-bar-list">
+                ${rhythm.slots
+                  .map((sl) => {
+                    const pct = Math.round((sl.ms / rhythm.total) * 100);
+                    return `<div class="tg-bar-row">
+                      <div class="tg-bar-head">
+                        <div class="tg-bar-ident">
+                          <span class="tg-donut-dot" style="background:${sl.color}"></span>
+                          <span class="tg-bar-name">${escapeHtml(sl.label)}</span>
+                          <span style="font-size:11px;color:var(--muted)">${sl.hours}</span>
+                        </div>
+                        <div class="tg-bar-meta">
+                          <span class="tg-bar-val">${fmtDurationMs(sl.ms)}</span>
+                          <span class="tg-bar-pct">${pct}%</span>
+                        </div>
+                      </div>
+                      <div class="tg-bar-track"><div class="tg-bar-fill" style="width:${Math.max(sl.ms > 0 ? 3 : 0, pct)}%;background:${sl.color}"></div></div>
+                    </div>`;
+                  })
+                  .join('')}
+              </div>
+            </div>
+            <div class="tg-card">
+              <div class="tg-card-head">
+                <div class="tg-card-title">${Icons.chart(15)}<span>${escapeHtml(t('st_wk_compare_title'))}</span></div>
+              </div>
+              <div class="tg-week-compare">
+                <div class="tg-week-row">
+                  <div class="tg-week-row-head">
+                    <span><strong>${escapeHtml(t('st_wk_weekdays'))}</strong> <span style="color:var(--muted);font-size:11px">(${escapeHtml(t('st_wk_avg_day', { val: fmtDurationMs(Math.round(rhythm.weekdayMs / 5)) }))})</span></span>
+                    <span style="font-weight:700;font-variant-numeric:tabular-nums">${fmtDurationMs(rhythm.weekdayMs)} · ${wdPct}%</span>
+                  </div>
+                  <div class="tg-bar-track"><div class="tg-bar-fill" style="width:${Math.max(rhythm.weekdayMs > 0 ? 4 : 0, wdPct)}%"></div></div>
+                </div>
+                <div class="tg-week-row">
+                  <div class="tg-week-row-head">
+                    <span><strong>${escapeHtml(t('st_wk_weekend'))}</strong> <span style="color:var(--muted);font-size:11px">(${escapeHtml(t('st_wk_avg_day', { val: fmtDurationMs(Math.round(rhythm.weekendMs / 2)) }))})</span></span>
+                    <span style="font-weight:700;font-variant-numeric:tabular-nums">${fmtDurationMs(rhythm.weekendMs)} · ${wePct}%</span>
+                  </div>
+                  <div class="tg-bar-track"><div class="tg-bar-fill" style="width:${Math.max(rhythm.weekendMs > 0 ? 4 : 0, wePct)}%;--bar-c1:#06b6d4;--bar-c2:#22c55e"></div></div>
+                </div>
+              </div>
+            </div>
+          </div>`
+        : ''}
+
       <div class="tg-card">
         <div class="tg-card-head">
           <div>
             <div class="tg-card-title">${Icons.clock(15)}<span>${escapeHtml(t('st_hist_title', { n: sessions.length }))}</span></div>
             <div class="tg-card-sub">${escapeHtml(t('st_hist_sub'))}</div>
           </div>
+          ${sessions.length > 3
+            ? `<div class="tg-ch-search-wrap" style="max-width:230px">
+                ${Icons.search(14)}
+                <input id="statsHistSearchInput" class="tg-ch-search-input" type="search" value="${escapeHtml(state.statsHistSearch || '')}" placeholder="${escapeHtml(t('st_search_channels_ph'))}" />
+              </div>`
+            : ''}
         </div>
-        ${sessions.length
-          ? `<div>
-              ${sessions
-                .map((s) => {
-                  const st = new Date(s.start_ms);
-                  const en = new Date(s.end_ms);
-                  const startMins = st.getHours() * 60 + st.getMinutes();
-                  const endMins = Math.max(startMins + 5, en.getHours() * 60 + en.getMinutes());
-                  const leftPct = (startMins / 1440) * 100;
-                  const widthPct = Math.min(100 - leftPct, Math.max(1.2, ((endMins - startMins) / 1440) * 100));
-                  const dayStr = st.toLocaleDateString(getAppLanguage() || undefined, { weekday: 'short', day: '2-digit', month: 'short' });
-                  const timeStr = `${st.toTimeString().slice(0, 5)} → ${en.toTimeString().slice(0, 5)}`;
-                  const av = findKnownAvatar(s.channel_login);
-                  const isNow = watchingLogin && s.channel_login.toLowerCase() === watchingLogin;
-                  return `<div class="tg-hist-sess-row">
-                    <div style="display:flex;align-items:center;gap:9px;min-width:0">
-                      ${av ? `<img class="follow-avatar" style="width:28px;height:28px" src="${escapeHtml(av)}" alt="" />` : `<span class="ms-tile-avatar-fallback" style="width:28px;height:28px">${escapeHtml((s.channel_login || '?')[0].toUpperCase())}</span>`}
-                      <div style="min-width:0">
-                        <div style="font-weight:700;display:flex;align-items:center;gap:6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${escapeHtml(s.channel_login)}${isNow ? `<span class="tg-live-watching-pill">${escapeHtml(t('in_progress_pill'))}</span>` : ''}</div>
-                        <div style="font-size:11px;color:var(--muted)">${escapeHtml(dayStr)}</div>
-                      </div>
-                    </div>
-                    <span class="tg-hist-time" style="color:var(--muted);font-variant-numeric:tabular-nums">${timeStr}</span>
-                    <div class="tg-sess-track"><div class="tg-sess-bar" style="left:${leftPct}%;width:${widthPct}%"></div></div>
-                    <span style="text-align:right;font-weight:700;color:var(--accent-light);font-variant-numeric:tabular-nums">${fmtDurationMs(s.duration_ms)}</span>
-                    <button type="button" class="btn secondary small btn-hist-open" data-login="${escapeHtml(s.channel_login)}">${escapeHtml(t('open_lbl'))}</button>
-                  </div>`;
-                })
-                .join('')}
-            </div>`
-          : `<div style="color:var(--muted);font-size:12.5px">${escapeHtml(t('st_empty_history'))}</div>`}
+        <div id="statsHistSessionsWrap"></div>
       </div>`;
 
-    wrap.querySelectorAll('.btn-hist-open').forEach((b) => {
-      b.onclick = () => openByLogin(b.dataset.login, b.dataset.login, findKnownAvatar(b.dataset.login));
+    // Instant custom floating tooltip for 7x24 heatmap (0ms hover delay + row/col highlight)
+    const hmWrap = $('tgHeatmapWrap');
+    const hmGrid = $('tgHeatmapGrid');
+    const hmTip = $('tgHeatmapTooltip');
+    if (hmWrap && hmGrid && hmTip) {
+      let lastHlDay = null;
+      let lastHlHour = null;
+      const clearHmHighlight = () => {
+        if (lastHlDay) lastHlDay.classList.remove('is-hl');
+        if (lastHlHour) lastHlHour.classList.remove('is-hl');
+        lastHlDay = null;
+        lastHlHour = null;
+      };
+      hmGrid.addEventListener('mouseover', (ev) => {
+        const cell = ev.target.closest('.tg-hm-cell');
+        if (!cell) return;
+        const dayIdx = Number(cell.dataset.day);
+        const hIdx = Number(cell.dataset.hour);
+        const val = Number(cell.dataset.val) || 0;
+        clearHmHighlight();
+        lastHlDay = hmGrid.querySelector(`.tg-hm-day[data-hm-d="${dayIdx}"]`);
+        lastHlHour = hmGrid.querySelector(`.tg-hm-hour[data-hm-h="${hIdx}"]`);
+        lastHlDay?.classList.add('is-hl');
+        lastHlHour?.classList.add('is-hl');
+
+        const pctStr = totalMapped > 0 && val > 0 ? `${Math.max(1, Math.round((val / totalMapped) * 100))}%` : '';
+        const slotLbl = `${daysFull[dayIdx]} · ${String(hIdx).padStart(2, '0')}h–${String((hIdx + 1) % 24).padStart(2, '0')}h`;
+        hmTip.innerHTML = `<div class="tg-chart-tooltip-lbl">${escapeHtml(slotLbl)}</div><div class="tg-float-tooltip-row"><span class="tg-chart-tooltip-val">${val > 0 ? fmtDurationMs(val) : '0 min'}</span>${pctStr ? `<span class="tg-float-tooltip-pct">${pctStr}</span>` : ''}</div>`;
+        hmTip.classList.remove('hidden');
+
+        const wrapRect = hmWrap.getBoundingClientRect();
+        const cellRect = cell.getBoundingClientRect();
+        const tipW = hmTip.offsetWidth || 130;
+        const tipH = hmTip.offsetHeight || 44;
+        const cellCenterX = cellRect.left - wrapRect.left + cellRect.width / 2;
+        const rawLeft = cellCenterX - tipW / 2;
+        const clampedLeft = Math.max(4, Math.min(wrapRect.width - tipW - 4, rawLeft));
+        const aboveTop = cellRect.top - wrapRect.top - tipH - 9;
+        const belowTop = cellRect.bottom - wrapRect.top + 9;
+        const chosenTop = aboveTop >= 2 ? aboveTop : belowTop;
+        hmTip.style.left = `${Math.round(clampedLeft)}px`;
+        hmTip.style.top = `${Math.round(chosenTop)}px`;
+      });
+      hmGrid.addEventListener('mouseleave', () => {
+        clearHmHighlight();
+        hmTip.classList.add('hidden');
+      });
+    }
+
+    const renderHistoryRows = () => {
+      const hWrap = $('statsHistSessionsWrap');
+      if (!hWrap) return;
+      const hq = (state.statsHistSearch || '').trim().toLowerCase();
+      const filteredSess = hq
+        ? sessions.filter((s) => String(s.channel_login || '').toLowerCase().includes(hq))
+        : sessions;
+      if (!filteredSess.length) {
+        hWrap.innerHTML = `<div style="color:var(--muted);font-size:12.5px">${escapeHtml(t('st_empty_history'))}</div>`;
+        return;
+      }
+      hWrap.innerHTML = filteredSess
+        .map((s) => {
+          const st = new Date(s.start_ms);
+          const en = new Date(s.end_ms);
+          const startMins = st.getHours() * 60 + st.getMinutes();
+          const endMins = Math.max(startMins + 5, en.getHours() * 60 + en.getMinutes());
+          const leftPct = (startMins / 1440) * 100;
+          const widthPct = Math.min(100 - leftPct, Math.max(1.2, ((endMins - startMins) / 1440) * 100));
+          const dayStr = st.toLocaleDateString(getAppLanguage() || undefined, { weekday: 'short', day: '2-digit', month: 'short', year: 'numeric' });
+          const timeStr = `${st.toTimeString().slice(0, 5)} → ${en.toTimeString().slice(0, 5)}`;
+          const av = findKnownAvatar(s.channel_login);
+          const isNow = watchingLogin && s.channel_login.toLowerCase() === watchingLogin;
+          return `<div class="tg-hist-sess-row">
+            <div style="display:flex;align-items:center;gap:9px;min-width:0">
+              ${av ? `<img class="follow-avatar" style="width:28px;height:28px" src="${escapeHtml(av)}" alt="" />` : `<span class="ms-tile-avatar-fallback" style="width:28px;height:28px">${escapeHtml((s.channel_login || '?')[0].toUpperCase())}</span>`}
+              <div style="min-width:0">
+                <div style="font-weight:700;display:flex;align-items:center;gap:6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${escapeHtml(s.channel_login)}${isNow ? `<span class="tg-live-watching-pill">${escapeHtml(t('in_progress_pill'))}</span>` : ''}</div>
+                <div style="font-size:11px;color:var(--muted)">${escapeHtml(dayStr)}</div>
+              </div>
+            </div>
+            <span class="tg-hist-time" style="color:var(--muted);font-variant-numeric:tabular-nums">${timeStr}</span>
+            <div class="tg-sess-track"><div class="tg-sess-bar" style="left:${leftPct}%;width:${widthPct}%"></div></div>
+            <span style="text-align:right;font-weight:700;color:var(--accent-light);font-variant-numeric:tabular-nums">${fmtDurationMs(s.duration_ms)}</span>
+            <button type="button" class="btn secondary small btn-hist-open" data-login="${escapeHtml(s.channel_login)}">${escapeHtml(t('open_lbl'))}</button>
+          </div>`;
+        })
+        .join('');
+      hWrap.querySelectorAll('.btn-hist-open').forEach((b) => {
+        b.onclick = () => openByLogin(b.dataset.login, b.dataset.login, findKnownAvatar(b.dataset.login));
+      });
+    };
+    renderHistoryRows();
+    $('statsHistSearchInput')?.addEventListener('input', (e) => {
+      state.statsHistSearch = e.target.value;
+      renderHistoryRows();
     });
   }
 }
+
+let _statsChartResizeObs = null;
 
 function drawSmoothStatsChart(d) {
   const c = $('activityCanvas');
@@ -23891,147 +24630,218 @@ function drawSmoothStatsChart(d) {
   }
 
   const totalRaw = rawVals.reduce((a, b) => a + b, 0);
+  const nonZeroVals = rawVals.filter((v) => v > 0);
+  const avgRaw = nonZeroVals.length ? totalRaw / nonZeroVals.length : 0;
+  let peakIdx = -1;
+  let peakVal = 0;
+  rawVals.forEach((v, idx) => {
+    if (v > peakVal) { peakVal = v; peakIdx = idx; }
+  });
+  const fmtVal = (v) => (metric === 'time' ? fmtDurationMs(v) : fmtBytes(v));
   const subEl = $('tgChartPeriodTotal');
   if (subEl) {
-    subEl.textContent = t('st_period_total', { val: metric === 'time' ? fmtDurationMs(totalRaw) : fmtBytes(totalRaw) });
+    const baseTxt = t('st_period_total', { val: fmtVal(totalRaw) });
+    subEl.textContent = peakIdx >= 0 && peakVal > 0
+      ? `${baseTxt} · ${t('st_chart_peak', { val: fmtVal(peakVal), lbl: labels[peakIdx] })}`
+      : baseTxt;
   }
 
-  const dpr = window.devicePixelRatio || 1;
-  const w = c.clientWidth || 720;
-  const h = 210;
-  c.width = w * dpr;
-  c.height = h * dpr;
-  const ctx = c.getContext('2d');
-  ctx.scale(dpr, dpr);
+  const paintChart = () => {
+    const dpr = window.devicePixelRatio || 1;
+    const w = Math.max(260, c.clientWidth || c.parentElement?.clientWidth || 720);
+    const h = 210;
+    c.width = Math.round(w * dpr);
+    c.height = Math.round(h * dpr);
+    c.style.height = `${h}px`;
+    const ctx = c.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-  const padL = 48, padR = 16, padT = 16, padB = 28;
-  const plotW = w - padL - padR;
-  const plotH = h - padT - padB;
-  const maxVal = Math.max(...rawVals, metric === 'time' ? 600000 : 1024 * 1024);
+    const padL = 52, padR = 16, padT = 18, padB = 28;
+    const plotW = w - padL - padR;
+    const plotH = h - padT - padB;
+    const maxVal = Math.max(...rawVals, metric === 'time' ? 600000 : 1024 * 1024);
 
-  const accentHex = getComputedStyle(document.documentElement).getPropertyValue('--accent').trim() || '#9146ff';
-  const accentRgb = getComputedStyle(document.documentElement).getPropertyValue('--accent-rgb').trim() || '145, 70, 255';
-  const step = Math.max(1, Math.ceil(labels.length / 12));
-  const pts = rawVals.map((val, i) => ({
-    x: padL + (labels.length > 1 ? (plotW * i) / (labels.length - 1) : plotW / 2),
-    y: padT + plotH - (val / maxVal) * plotH,
-    val,
-    label: labels[i],
-  }));
+    const accentHex = getComputedStyle(document.documentElement).getPropertyValue('--accent').trim() || '#9146ff';
+    const accentRgb = getComputedStyle(document.documentElement).getPropertyValue('--accent-rgb').trim() || '145, 70, 255';
+    const step = Math.max(1, Math.ceil(labels.length / 12));
+    const pts = rawVals.map((val, i) => ({
+      x: padL + (labels.length > 1 ? (plotW * i) / (labels.length - 1) : plotW / 2),
+      y: padT + plotH - (val / maxVal) * plotH,
+      val,
+      label: labels[i],
+    }));
 
-  const buildCurve = () => {
-    if (!pts.length) return;
-    ctx.moveTo(pts[0].x, pts[0].y);
-    for (let i = 0; i < pts.length - 1; i++) {
-      const p0 = pts[Math.max(0, i - 1)];
-      const p1 = pts[i];
-      const p2 = pts[i + 1];
-      const p3 = pts[Math.min(pts.length - 1, i + 2)];
-      const cp1x = p1.x + (p2.x - p0.x) / 6;
-      const cp1y = Math.max(padT, Math.min(padT + plotH, p1.y + (p2.y - p0.y) / 6));
-      const cp2x = p2.x - (p3.x - p1.x) / 6;
-      const cp2y = Math.max(padT, Math.min(padT + plotH, p2.y - (p3.y - p1.y) / 6));
-      ctx.bezierCurveTo(cp1x, cp1y, cp2x, cp2y, p2.x, p2.y);
-    }
+    const buildCurve = () => {
+      if (!pts.length) return;
+      ctx.moveTo(pts[0].x, pts[0].y);
+      for (let i = 0; i < pts.length - 1; i++) {
+        const p0 = pts[Math.max(0, i - 1)];
+        const p1 = pts[i];
+        const p2 = pts[i + 1];
+        const p3 = pts[Math.min(pts.length - 1, i + 2)];
+        const cp1x = p1.x + (p2.x - p0.x) / 6;
+        const cp1y = Math.max(padT, Math.min(padT + plotH, p1.y + (p2.y - p0.y) / 6));
+        const cp2x = p2.x - (p3.x - p1.x) / 6;
+        const cp2y = Math.max(padT, Math.min(padT + plotH, p2.y - (p3.y - p1.y) / 6));
+        ctx.bezierCurveTo(cp1x, cp1y, cp2x, cp2y, p2.x, p2.y);
+      }
+    };
+
+    const renderFrame = (hoverIdx = -1) => {
+      ctx.clearRect(0, 0, w, h);
+      ctx.font = '10.5px Segoe UI, sans-serif';
+      ctx.fillStyle = 'rgba(160,160,180,0.75)';
+      ctx.strokeStyle = 'rgba(255,255,255,0.06)';
+      ctx.lineWidth = 1;
+      for (let i = 0; i <= 4; i++) {
+        const y = padT + (plotH * i) / 4;
+        ctx.beginPath();
+        ctx.moveTo(padL, y);
+        ctx.lineTo(w - padR, y);
+        ctx.stroke();
+        const tickVal = maxVal * (1 - i / 4);
+        const tickTxt = i === 4 ? '0' : fmtVal(tickVal);
+        ctx.fillText(tickTxt, 4, y + 3.5);
+      }
+
+      // Subtle dashed average reference line when active data exists
+      if (avgRaw > 0 && nonZeroVals.length > 1) {
+        const avgY = padT + plotH - (avgRaw / maxVal) * plotH;
+        ctx.save();
+        ctx.setLineDash([4, 4]);
+        ctx.strokeStyle = 'rgba(255,255,255,0.16)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(padL, avgY);
+        ctx.lineTo(w - padR, avgY);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      ctx.beginPath();
+      buildCurve();
+      ctx.lineTo(pts[pts.length - 1].x, padT + plotH);
+      ctx.lineTo(pts[0].x, padT + plotH);
+      ctx.closePath();
+      const grad = ctx.createLinearGradient(0, padT, 0, padT + plotH);
+      grad.addColorStop(0, `rgba(${accentRgb}, 0.42)`);
+      grad.addColorStop(1, `rgba(${accentRgb}, 0.02)`);
+      ctx.fillStyle = grad;
+      ctx.fill();
+
+      ctx.beginPath();
+      buildCurve();
+      ctx.strokeStyle = accentHex;
+      ctx.lineWidth = 2.4;
+      ctx.stroke();
+
+      // X labels
+      ctx.fillStyle = 'rgba(160,160,180,0.72)';
+      pts.forEach((p, i) => {
+        if (i % step === 0 || i === pts.length - 1) {
+          ctx.fillText(p.label, Math.max(padL, Math.min(w - padR - 26, p.x - 12)), h - 8);
+        }
+      });
+
+      // Interactive hover crosshair & glowing dot
+      if (hoverIdx >= 0 && pts[hoverIdx]) {
+        const hp = pts[hoverIdx];
+        ctx.save();
+        ctx.setLineDash([4, 4]);
+        ctx.strokeStyle = `rgba(${accentRgb}, 0.72)`;
+        ctx.lineWidth = 1.25;
+        ctx.beginPath();
+        ctx.moveTo(hp.x, padT);
+        ctx.lineTo(hp.x, padT + plotH);
+        ctx.stroke();
+        ctx.restore();
+
+        ctx.beginPath();
+        ctx.arc(hp.x, hp.y, 9, 0, Math.PI * 2);
+        ctx.fillStyle = `rgba(${accentRgb}, 0.28)`;
+        ctx.fill();
+
+        ctx.beginPath();
+        ctx.arc(hp.x, hp.y, 4.5, 0, Math.PI * 2);
+        ctx.fillStyle = '#fff';
+        ctx.fill();
+        ctx.strokeStyle = accentHex;
+        ctx.lineWidth = 2.2;
+        ctx.stroke();
+      }
+    };
+
+    renderFrame(-1);
+
+    // Smooth X+Y cursor-aware hover tooltip (never stuck at top, never overlaps the hovered point!)
+    c.onmousemove = (ev) => {
+      const rect = c.getBoundingClientRect();
+      const scaleX = w / Math.max(1, rect.width);
+      const mx = (ev.clientX - rect.left) * scaleX;
+      let bestIdx = 0;
+      let bestDist = Infinity;
+      for (let i = 0; i < pts.length; i++) {
+        const dist = Math.abs(pts[i].x - mx);
+        if (dist < bestDist) { bestDist = dist; bestIdx = i; }
+      }
+      const best = pts[bestIdx];
+      renderFrame(bestIdx);
+      const tip = $('tgChartTooltip');
+      if (tip && best) {
+        const pctOfPeriod = totalRaw > 0 && best.val > 0 ? Math.round((best.val / totalRaw) * 100) : 0;
+        tip.innerHTML = `<div class="tg-chart-tooltip-lbl">${escapeHtml(best.label)}</div><div class="tg-float-tooltip-row"><span class="tg-chart-tooltip-val">${fmtVal(best.val)}</span>${pctOfPeriod > 0 ? `<span class="tg-float-tooltip-pct">${pctOfPeriod}%</span>` : ''}</div>`;
+        tip.classList.remove('hidden');
+
+        const cssX = best.x / scaleX;
+        const cssY = best.y * (rect.height / h);
+        const tipW = tip.offsetWidth || 96;
+        const tipH = tip.offsetHeight || 44;
+
+        let left;
+        let top = cssY - tipH - 14;
+        if (top >= 4) {
+          // Fits comfortably above the curve point
+          left = cssX - tipW / 2;
+        } else {
+          // Near the peak: place cleanly beside the dot (right, or left if near right edge)
+          const preferRight = cssX + 16 + tipW <= rect.width - 8;
+          left = preferRight ? cssX + 16 : cssX - tipW - 16;
+          top = Math.max(4, Math.min(rect.height - tipH - 28, cssY - tipH / 2));
+        }
+        left = Math.max(padL / scaleX, Math.min(rect.width - tipW - 6, left));
+        top = Math.max(4, Math.min(rect.height - tipH - 26, top));
+        tip.style.left = `${Math.round(left)}px`;
+        tip.style.top = `${Math.round(top)}px`;
+      }
+    };
+    c.onmouseleave = () => {
+      renderFrame(-1);
+      $('tgChartTooltip')?.classList.add('hidden');
+    };
   };
 
-  const renderFrame = (hoverIdx = -1) => {
-    ctx.clearRect(0, 0, w, h);
-    // Grid lines & Y axis labels
-    ctx.font = '10.5px Segoe UI, sans-serif';
-    ctx.fillStyle = 'rgba(160,160,180,0.75)';
-    ctx.strokeStyle = 'rgba(255,255,255,0.06)';
-    ctx.lineWidth = 1;
-    for (let i = 0; i <= 4; i++) {
-      const y = padT + (plotH * i) / 4;
-      ctx.beginPath();
-      ctx.moveTo(padL, y);
-      ctx.lineTo(w - padR, y);
-      ctx.stroke();
-      const tickVal = maxVal * (1 - i / 4);
-      const tickTxt = i === 4 ? '0' : metric === 'time' ? fmtDurationMs(tickVal) : fmtBytes(tickVal);
-      ctx.fillText(tickTxt, 4, y + 3.5);
-    }
-
-    ctx.beginPath();
-    buildCurve();
-    ctx.lineTo(pts[pts.length - 1].x, padT + plotH);
-    ctx.lineTo(pts[0].x, padT + plotH);
-    ctx.closePath();
-    const grad = ctx.createLinearGradient(0, padT, 0, padT + plotH);
-    grad.addColorStop(0, `rgba(${accentRgb}, 0.42)`);
-    grad.addColorStop(1, `rgba(${accentRgb}, 0.02)`);
-    ctx.fillStyle = grad;
-    ctx.fill();
-
-    ctx.beginPath();
-    buildCurve();
-    ctx.strokeStyle = accentHex;
-    ctx.lineWidth = 2.4;
-    ctx.stroke();
-
-    // X labels
-    ctx.fillStyle = 'rgba(160,160,180,0.72)';
-    pts.forEach((p, i) => {
-      if (i % step === 0 || i === pts.length - 1) {
-        ctx.fillText(p.label, Math.max(padL, p.x - 12), h - 8);
+  paintChart();
+  if (_statsChartResizeObs) {
+    try { _statsChartResizeObs.disconnect(); } catch (_) {}
+    _statsChartResizeObs = null;
+  }
+  const wrapEl = $('tgActivityChartWrap');
+  if (wrapEl && typeof ResizeObserver !== 'undefined') {
+    let lastW = Math.round(wrapEl.clientWidth);
+    _statsChartResizeObs = new ResizeObserver(() => {
+      if (!document.body.contains(c)) {
+        _statsChartResizeObs?.disconnect();
+        _statsChartResizeObs = null;
+        return;
+      }
+      const nextW = Math.round(wrapEl.clientWidth);
+      if (nextW > 60 && Math.abs(nextW - lastW) >= 4) {
+        lastW = nextW;
+        paintChart();
       }
     });
-
-    // Interactive animated hover crosshair & glowing dot!
-    if (hoverIdx >= 0 && pts[hoverIdx]) {
-      const hp = pts[hoverIdx];
-      ctx.save();
-      ctx.setLineDash([4, 4]);
-      ctx.strokeStyle = `rgba(${accentRgb}, 0.72)`;
-      ctx.lineWidth = 1.25;
-      ctx.beginPath();
-      ctx.moveTo(hp.x, padT);
-      ctx.lineTo(hp.x, padT + plotH);
-      ctx.stroke();
-      ctx.restore();
-
-      ctx.beginPath();
-      ctx.arc(hp.x, hp.y, 9, 0, Math.PI * 2);
-      ctx.fillStyle = `rgba(${accentRgb}, 0.28)`;
-      ctx.fill();
-
-      ctx.beginPath();
-      ctx.arc(hp.x, hp.y, 4.5, 0, Math.PI * 2);
-      ctx.fillStyle = '#fff';
-      ctx.fill();
-      ctx.strokeStyle = accentHex;
-      ctx.lineWidth = 2.2;
-      ctx.stroke();
-    }
-  };
-
-  renderFrame(-1);
-
-  // Smooth interactive hover tooltip + vertical crosshair
-  c.onmousemove = (ev) => {
-    const rect = c.getBoundingClientRect();
-    const mx = ev.clientX - rect.left;
-    let bestIdx = 0;
-    let bestDist = Infinity;
-    for (let i = 0; i < pts.length; i++) {
-      const dist = Math.abs(pts[i].x - mx);
-      if (dist < bestDist) { bestDist = dist; bestIdx = i; }
-    }
-    const best = pts[bestIdx];
-    renderFrame(bestIdx);
-    const tip = $('tgChartTooltip');
-    if (tip && best) {
-      const clampedLeft = Math.max(66, Math.min(rect.width - 66, best.x));
-      tip.style.left = `${clampedLeft}px`;
-      tip.innerHTML = `<div class="tg-chart-tooltip-lbl">${escapeHtml(best.label)}</div><div class="tg-chart-tooltip-val">${metric === 'time' ? fmtDurationMs(best.val) : fmtBytes(best.val)}</div>`;
-      tip.classList.remove('hidden');
-    }
-  };
-  c.onmouseleave = () => {
-    renderFrame(-1);
-    $('tgChartTooltip')?.classList.add('hidden');
-  };
+    _statsChartResizeObs.observe(wrapEl);
+  }
 }
 
 // ==================== SMOOTH 100ms ADBLOCK PROGRESS BAR + 500ms SWAP SYNC ====================
@@ -25358,6 +26168,16 @@ function bindTauriEvents() {
 
   listen('app-update-progress', (ev) => {
     handleAppUpdateProgress(ev.payload);
+  });
+
+  listen('app-update-staged', (ev) => {
+    const p = ev.payload;
+    if (p && p.version) {
+      state.stagedUpdate = p;
+      updateTopbarUpdateButton();
+      updateAboutUpdateButton();
+      updateAppUpdateModalButtons();
+    }
   });
 
   listen('popout-handoff-complete', (ev) => {
@@ -26985,7 +27805,7 @@ function bindEvents() {
     state.dvrPreviewCleanupTimer = setTimeout(() => destroyDvrPreviewPlayer(), 4000);
   });
 
-  // Fixed Volume Mute + Custom Sleek Slider + Mouse Wheel OSD (remembers last non-zero volume!)
+  // Fixed Volume Mute + Custom Sleek Slider + Mouse Wheel OSD (remembers last non-zero volume & per-streamer mute!)
   const togglePlayerMuteWithRestore = () => {
     const curVol = safeVolume(state.config?.player?.volume_percent);
     const isEffectivelyMuted = Boolean(state.userMuted || curVol === 0);
@@ -27002,7 +27822,11 @@ function bindEvents() {
       if (curVol > 0) state.lastNonZeroVolume = curVol;
       state.userMuted = true;
     }
+    if (state.activeStream?.channel_login) {
+      setSavedStreamerMuted(state.activeStream.channel_login, state.userMuted);
+    }
     applyAudioSettings();
+    if (IS_TAB_WINDOW) notifyTabMetaToParent();
   };
 
   $('btnMute').onclick = () => {
@@ -27034,7 +27858,11 @@ function bindEvents() {
     }
     state.config.player.volume_percent = val;
     state.userMuted = val === 0;
+    if (state.activeStream?.channel_login) {
+      setSavedStreamerMuted(state.activeStream.channel_login, state.userMuted);
+    }
     applyAudioSettings();
+    if (IS_TAB_WINDOW) notifyTabMetaToParent();
     if (withOsd) {
       showMainVolumeOsd(val, state.userMuted);
       const vg = document.querySelector('.volume-group');
@@ -28829,6 +29657,7 @@ function bindEvents() {
       const ok = await invoke('claim_channel_points_bonus', {
         channelId: st.channel_id,
         claimId: st.available_claim_id,
+        bonusPoints: 50,
       });
       if (ok) {
         state.claimedBonusIds.add(st.available_claim_id);
@@ -29171,6 +30000,10 @@ function bindEvents() {
   $('shortcutsModal')?.addEventListener('click', (e) => {
     if (e.target === $('shortcutsModal')) closeShortcutsModal();
   });
+  $('btnCloseStatsMsg')?.addEventListener('click', () => closeStatsMessagesModal());
+  $('statsMsgModal')?.addEventListener('click', (e) => {
+    if (e.target === $('statsMsgModal')) closeStatsMessagesModal();
+  });
   $('mainVideo')?.addEventListener('play', () => {
     syncPowerSaveBlocker();
     syncMediaSession();
@@ -29183,6 +30016,11 @@ function bindEvents() {
   state._togglePlayFn = togglePlay;
 
   document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && !$('statsMsgModal')?.classList.contains('hidden')) {
+      e.preventDefault();
+      closeStatsMessagesModal();
+      return;
+    }
     if (e.key === 'Escape' && !$('shortcutsModal')?.classList.contains('hidden')) {
       e.preventDefault();
       closeShortcutsModal();
@@ -30407,11 +31245,19 @@ function updateTopbarUpdateButton() {
   const btn = $('btnTopUpdate');
   const lbl = $('topUpdateLabel');
   if (!btn || !lbl) return;
-  if (state.updateInfo?.has_update && state.updateInfo.latest_version) {
+  const stagedVer = state.stagedUpdate?.version || '';
+  if (stagedVer) {
+    lbl.textContent = `${t('upd_restart_pill')} · v${stagedVer}`;
+    btn.title = t('upd_staged_tooltip', { ver: stagedVer });
+    btn.classList.add('is-ready');
+    btn.classList.remove('hidden');
+  } else if (state.updateInfo?.has_update && state.updateInfo.latest_version) {
     lbl.textContent = `v${state.updateInfo.latest_version}`;
     btn.title = `${t('upd_available_title')} (v${state.updateInfo.latest_version})`;
+    btn.classList.remove('is-ready');
     btn.classList.remove('hidden');
   } else {
+    btn.classList.remove('is-ready');
     btn.classList.add('hidden');
   }
 }
@@ -30420,12 +31266,18 @@ function updateAboutUpdateButton() {
   const btn = $('btnAboutCheckUpdate');
   if (!btn) return;
   btn.classList.toggle('is-busy', Boolean(state.updateChecking));
-  const icon = state.updateInfo?.has_update ? Icons.download(14) : Icons.refresh(14);
+  const icon = state.stagedUpdate?.version
+    ? Icons.refresh(14)
+    : state.updateInfo?.has_update
+      ? Icons.download(14)
+      : Icons.refresh(14);
   const label = state.updateChecking
     ? t('about_checking_update')
-    : state.updateInfo?.has_update
-      ? t('about_update_avail', { ver: state.updateInfo.latest_version })
-      : t('about_check_update');
+    : state.stagedUpdate?.version
+      ? t('upd_restart_btn', { ver: state.stagedUpdate.version })
+      : state.updateInfo?.has_update
+        ? t('about_update_avail', { ver: state.updateInfo.latest_version })
+        : t('about_check_update');
   btn.innerHTML = `${icon}<span>${escapeHtml(label)}</span>`;
 }
 
@@ -30435,16 +31287,23 @@ function updateAppUpdateModalButtons() {
   const btnSkip = $('btnAppUpdateSkip');
   const btnGh = $('btnAppUpdateGithub');
   const btnClose = $('btnCloseAppUpdate');
+  const isStaged = Boolean(
+    state.stagedUpdate?.version &&
+      state.updateInfo?.latest_version &&
+      state.stagedUpdate.version === state.updateInfo.latest_version
+  );
   if (btnGh) btnGh.innerHTML = `${Icons.github(13)}<span>${escapeHtml(t('upd_view_github'))}</span>${Icons.externalLink(11)}`;
   if (btnNow) {
-    btnNow.innerHTML = `${Icons.download(13)}<span>${escapeHtml(t('upd_update_now'))}</span>`;
+    btnNow.innerHTML = isStaged
+      ? `${Icons.refresh(13)}<span>${escapeHtml(t('upd_restart_install'))}</span>`
+      : `${Icons.download(13)}<span>${escapeHtml(t('upd_update_now'))}</span>`;
     btnNow.disabled = Boolean(state.updateDownloading);
   }
   if (btnLater) {
     btnLater.textContent = state.updateDownloading ? t('upd_cancel') : t('upd_later');
   }
   if (btnSkip) {
-    btnSkip.classList.toggle('hidden', Boolean(state.updateDownloading));
+    btnSkip.classList.toggle('hidden', Boolean(state.updateDownloading || isStaged));
   }
   if (btnClose) {
     btnClose.disabled = Boolean(state.updateDownloading);
@@ -30512,22 +31371,49 @@ function handleAppUpdateProgress(p) {
   }
 }
 
+function triggerBackgroundUpdateDownload(info) {
+  if (!info?.has_update || !info.asset_url || state.isPortable || state.updateDownloading) return;
+  if (state.stagedUpdate?.version === info.latest_version) return;
+  invoke('download_update_background', {
+    asset_url: info.asset_url,
+    asset_name: info.asset_name,
+    asset_size: info.asset_size,
+    expected_sha256: info.expected_sha256,
+    latest_version: info.latest_version,
+  }).catch(() => {});
+}
+
 async function startAppUpdateInstall() {
   const info = state.updateInfo;
   if (!info?.has_update || !info.asset_url || state.updateDownloading) return;
   state.updateDownloading = true;
   const errBox = $('appUpdateError');
   if (errBox) { errBox.textContent = ''; errBox.classList.add('hidden'); }
+  const isStaged = Boolean(state.stagedUpdate?.version && state.stagedUpdate.version === info.latest_version);
   $('appUpdateProgressWrap')?.classList.remove('hidden');
-  handleAppUpdateProgress({ phase: 'downloading', downloaded: 0, total: info.asset_size || 0, pct: 0 });
+  handleAppUpdateProgress(
+    isStaged
+      ? { phase: 'launching', downloaded: info.asset_size || 0, total: info.asset_size || 0, pct: 100 }
+      : { phase: 'downloading', downloaded: 0, total: info.asset_size || 0, pct: 0 }
+  );
   updateAppUpdateModalButtons();
   try {
-    await invoke('download_and_install_update', {
-      asset_url: info.asset_url,
-      asset_name: info.asset_name,
-      asset_size: info.asset_size,
-      expected_sha256: info.expected_sha256,
-    });
+    if (isStaged && !state.isPortable) {
+      await invoke('apply_staged_update', { relaunch: true, silent: true });
+    } else {
+      const useSilent = Boolean(
+        !state.isPortable &&
+          (state.config?.ui?.silent_updates || state.config?.ui?.auto_update_background)
+      );
+      await invoke('download_and_install_update', {
+        asset_url: info.asset_url,
+        asset_name: info.asset_name,
+        asset_size: info.asset_size,
+        expected_sha256: info.expected_sha256,
+        latest_version: info.latest_version,
+        silent: useSilent,
+      });
+    }
   } catch (err) {
     state.updateDownloading = false;
     updateAppUpdateModalButtons();
@@ -30551,6 +31437,9 @@ async function checkForAppUpdates({ manual = false } = {}) {
     if (res?.has_update) {
       if (manual) {
         openAppUpdateModal(res);
+      } else if (!state.isPortable && state.config?.ui?.auto_update_background) {
+        // Silent background download without interrupting the user or showing popups
+        triggerBackgroundUpdateDownload(res);
       } else {
         let skipped = '';
         try { skipped = localStorage.getItem('xtraplus_skipped_update_ver') || ''; } catch (_) {}
@@ -30564,7 +31453,7 @@ async function checkForAppUpdates({ manual = false } = {}) {
         }
       }
     } else if (manual) {
-      showToast(t('upd_up_to_date_toast', { ver: res?.current_version || state.version || '0.2.1' }));
+      showToast(t('upd_up_to_date_toast', { ver: res?.current_version || state.version || '0.3.0' }));
     }
     return res;
   } catch (err) {
@@ -31725,6 +32614,7 @@ function replaceStreamTab(tabId, stream, { fastHandoff = false } = {}) {
   if (!tab) return false;
   const prevLogin = tab.channel_login;
   const login = String(stream.channel_login).trim().toLowerCase();
+  const savedMuted = getSavedStreamerMuted(login);
   tab.channel_login = login;
   tab.channel_name = stream.channel_name || login;
   tab.channel_id = stream.channel_id || '';
@@ -31734,6 +32624,7 @@ function replaceStreamTab(tabId, stream, { fastHandoff = false } = {}) {
   tab.viewer_count = Number(stream.viewer_count) || 0;
   tab.is_live = stream.is_live !== false;
   tab.is_vod = false;
+  tab.muted = savedMuted;
   tab.session = {
     id: tab.id,
     kind: 'live',
@@ -31747,6 +32638,7 @@ function replaceStreamTab(tabId, stream, { fastHandoff = false } = {}) {
     started_at: stream.started_at || null,
     is_live: tab.is_live,
     fast_handoff: Boolean(fastHandoff),
+    initial_muted: savedMuted,
     stream,
   };
   const api = tab.iframe?.contentWindow?.__xtraTabApi;
@@ -31768,6 +32660,7 @@ function replaceStreamTabWithVod(tabId, vod) {
   if (!tab) return false;
   const prevLogin = tab.channel_login;
   const login = String(vod.channel_login || '').trim().toLowerCase();
+  const savedMuted = getSavedStreamerMuted(login);
   tab.channel_login = login;
   tab.channel_name = vod.channel_name || login || 'VOD';
   tab.channel_id = vod.channel_id || '';
@@ -31776,11 +32669,13 @@ function replaceStreamTabWithVod(tabId, vod) {
   tab.avatar_url = vod.avatar_url || state.avatarCache?.[login] || findKnownAvatar(login) || '';
   tab.is_live = false;
   tab.is_vod = true;
+  tab.muted = savedMuted;
   tab.session = {
     id: tab.id,
     kind: 'vod',
     channel_login: login,
     channel_name: tab.channel_name,
+    initial_muted: savedMuted,
     vod,
   };
   const api = tab.iframe?.contentWindow?.__xtraTabApi;
@@ -31852,6 +32747,7 @@ function openStreamInNewTab(stream, { background = false, fastHandoff = false } 
   }
 
   const av = stream.avatar_url || state.avatarCache?.[login] || findKnownAvatar(login) || '';
+  const savedMuted = getSavedStreamerMuted(login);
   const tabId = createStreamTabIframeEntry(
     {
       kind: 'live',
@@ -31865,7 +32761,7 @@ function openStreamInNewTab(stream, { background = false, fastHandoff = false } 
       started_at: stream.started_at || null,
       is_live: stream.is_live !== false,
       fast_handoff: Boolean(fastHandoff),
-      initial_muted: false,
+      initial_muted: savedMuted,
       start_in_background: Boolean(background),
       stream,
     },
@@ -31881,6 +32777,7 @@ function openVodInNewTab(vod, { background = false } = {}) {
   if (IS_POPOUT_WINDOW || !vod) return '';
   const login = String(vod.channel_login || '').trim().toLowerCase();
   const av = vod.avatar_url || state.avatarCache?.[login] || findKnownAvatar(login) || '';
+  const savedMuted = getSavedStreamerMuted(login);
   return createStreamTabIframeEntry(
     {
       kind: 'vod',
@@ -31891,7 +32788,7 @@ function openVodInNewTab(vod, { background = false } = {}) {
       game_name: vod.game_name || '',
       avatar_url: av,
       is_live: false,
-      initial_muted: false,
+      initial_muted: savedMuted,
       vod,
     },
     { background }
@@ -31956,6 +32853,9 @@ function toggleStreamTabMute(tabId) {
   const nextMuted = !tab.muted;
   tab.muted = nextMuted;
   tab.session.initial_muted = nextMuted;
+  if (tab.channel_login) {
+    setSavedStreamerMuted(tab.channel_login, nextMuted);
+  }
   try {
     tab.iframe?.contentWindow?.__xtraTabApi?.setMuted?.(nextMuted);
   } catch (_) {}
@@ -31991,6 +32891,8 @@ function handleTabActionFromChild(payload = {}) {
   } else if (act === 'search_tag' && payload.tag) {
     hideStreamTabsStageForBackground();
     searchByStreamTag(String(payload.tag));
+  } else if (act === 'open_settings') {
+    openSettingsAt(String(payload.cat || 'accounts'), String(payload.sub || ''));
   } else if (act === 'open_channel' && payload.login) {
     hideStreamTabsStageForBackground();
     openChannelProfile({
