@@ -2016,19 +2016,24 @@ const UI_FONT_STACKS = {
   jetbrains: '"JetBrains Mono", "Cascadia Mono", Consolas, monospace',
 };
 
-function buildFontSelectOptionsHtml(curVal, includeInherit = false) {
-  const val = curVal || (includeInherit ? 'inherit' : 'system');
-  const opts = [];
-  if (includeInherit) {
-    opts.push({ id: 'inherit', label: t('font_inherit_app') });
-  }
-  opts.push(
-    { id: 'system', label: includeInherit ? 'Segoe UI Variable' : t('font_system_default') },
-    { id: 'inter', label: 'Inter' },
-    { id: 'jakarta', label: 'Plus Jakarta Sans' },
-    { id: 'dmsans', label: 'DM Sans' },
-    { id: 'jetbrains', label: 'JetBrains Mono' }
-  );
+function buildFontSelectOptionsHtml(curVal, isChat = false) {
+  const val = curVal || (isChat ? 'system' : 'inter');
+  const opts = isChat
+    ? [
+        { id: 'system', label: t('font_system_default') },
+        { id: 'inherit', label: t('font_inherit_app') },
+        { id: 'inter', label: 'Inter' },
+        { id: 'jakarta', label: 'Plus Jakarta Sans' },
+        { id: 'dmsans', label: 'DM Sans' },
+        { id: 'jetbrains', label: 'JetBrains Mono' },
+      ]
+    : [
+        { id: 'inter', label: t('font_inter_default') },
+        { id: 'system', label: 'Segoe UI Variable' },
+        { id: 'jakarta', label: 'Plus Jakarta Sans' },
+        { id: 'dmsans', label: 'DM Sans' },
+        { id: 'jetbrains', label: 'JetBrains Mono' },
+      ];
   return opts
     .map((o) => `<option value="${o.id}" ${val === o.id ? 'selected' : ''}>${escapeHtml(o.label)}</option>`)
     .join('');
@@ -2048,7 +2053,7 @@ function applyThemeFromConfig() {
   document.documentElement.setAttribute('data-density', ui.card_density || 'normal');
   document.documentElement.setAttribute('data-radius', ui.ui_radius || 'modern');
   document.documentElement.setAttribute('data-reduced-motion', ui.reduced_motion ? 'true' : 'false');
-  const appFontKey = UI_FONT_STACKS[ui.ui_font] ? ui.ui_font : 'system';
+  const appFontKey = UI_FONT_STACKS[ui.ui_font] ? ui.ui_font : 'inter';
   document.documentElement.style.setProperty('--app-font', UI_FONT_STACKS[appFontKey]);
 
   const rawHex = ui.accent === 'Custom'
@@ -16984,10 +16989,10 @@ function applyChatVisualOptions() {
   if (box) box.classList.toggle('reversed', Boolean(cc.reverse_order));
   const fs = Math.max(11, Math.min(18, Number(cc.font_size) || 13));
   const em = Number(cc.emote_size) >= 32 ? 34 : 26;
-  const chatFontKey = cc.font_family || 'inherit';
-  const chatFontCss = chatFontKey !== 'inherit' && UI_FONT_STACKS[chatFontKey]
-    ? UI_FONT_STACKS[chatFontKey]
-    : 'var(--app-font)';
+  const chatFontKey = cc.font_family || 'system';
+  const chatFontCss = chatFontKey === 'inherit'
+    ? 'var(--app-font)'
+    : (UI_FONT_STACKS[chatFontKey] || UI_FONT_STACKS.system);
   document.documentElement.style.setProperty('--chat-font', chatFontCss);
   document.documentElement.style.setProperty('--chat-font-size', `${fs}px`);
   document.documentElement.style.setProperty('--chat-emote-h', `${em}px`);
@@ -19086,7 +19091,7 @@ function renderChatSettingsDrawer(preserveScroll = true) {
           <div class="cs-lbl">${escapeHtml(t('set_ch_font_family'))}</div>
         </div>
         <select id="csChatFontSelect" class="pro-select small" style="max-width:160px">
-          ${buildFontSelectOptionsHtml(cc.font_family || 'inherit', true)}
+          ${buildFontSelectOptionsHtml(cc.font_family || 'system', true)}
         </select>
       </div>
       <div class="cs-row-col">
@@ -19275,7 +19280,7 @@ function renderChatSettingsDrawer(preserveScroll = true) {
   });
   $('csChatFontSelect')?.addEventListener('change', async (e) => {
     e.stopPropagation();
-    cc.font_family = e.target.value || 'inherit';
+    cc.font_family = e.target.value || 'system';
     applyChatVisualOptions();
     await persistConfig();
   });
@@ -20883,7 +20888,7 @@ function renderSettingsPane() {
           escapeHtml(t('set_ui_font')),
           escapeHtml(t('set_ui_font_desc')),
           `<select id="setUiFont" class="pro-select small">
-            ${buildFontSelectOptionsHtml(c.ui.ui_font || 'system', false)}
+            ${buildFontSelectOptionsHtml(c.ui.ui_font || 'inter', false)}
           </select>`,
           'ui_font'
         )}
@@ -21125,7 +21130,7 @@ function renderSettingsPane() {
       b.onclick = async () => { c.ui.ui_radius = b.dataset.setRadius; await persistConfig(); renderSettingsPane(); };
     });
     $('setUiFont')?.addEventListener('change', async (e) => {
-      c.ui.ui_font = e.target.value || 'system';
+      c.ui.ui_font = e.target.value || 'inter';
       applyThemeFromConfig();
       await persistConfig();
     });
@@ -22318,7 +22323,7 @@ function renderSettingsPane() {
           escapeHtml(t('set_ch_font_family')),
           escapeHtml(t('set_ch_font_family_desc')),
           `<select id="setChatFont" class="pro-select small">
-            ${buildFontSelectOptionsHtml(c.chat.font_family || 'inherit', true)}
+            ${buildFontSelectOptionsHtml(c.chat.font_family || 'system', true)}
           </select>`,
           'ch_font_family'
         )}
@@ -22523,7 +22528,7 @@ function renderSettingsPane() {
       showToast(t('cov_pos_reset_toast'));
     });
     $('setChatFont')?.addEventListener('change', async (e) => {
-      c.chat.font_family = e.target.value || 'inherit';
+      c.chat.font_family = e.target.value || 'system';
       applyChatVisualOptions();
       await persistConfig();
     });
@@ -33422,142 +33427,124 @@ function attachStreamTabDragReorder(bar, pill, tabId) {
     if (e.button !== 0) return;
     if (e.target.closest('[data-tab-mute], [data-tab-close]')) return;
     if ((state.streamTabs || []).length < 2) return;
+    if (bar.classList.contains('is-reordering')) return;
 
     const pointerId = e.pointerId;
     const startClientX = e.clientX;
-    let originLeft = pill.getBoundingClientRect().left;
-    const grabOffsetInPill = startClientX - originLeft;
+    let latestClientX = e.clientX;
     let dragging = false;
-    let currentDx = 0;
-    let autoScrollRaf = 0;
-    let lastClientX = e.clientX;
+    let moveRaf = 0;
 
-    const applyTransform = () => {
-      const barRect = bar.getBoundingClientRect();
-      const baseLeft = originLeft;
-      const w = pill.offsetWidth;
-      const minDx = barRect.left - baseLeft;
-      const maxDx = barRect.right - (baseLeft + w);
-      const clamped = Math.max(minDx, Math.min(maxDx, currentDx));
-      pill.style.transform = `translateX(${Math.round(clamped)}px)`;
-    };
+    // Geometry snapshotted ONCE at drag start — ZERO DOM reads/reflows during pointermove!
+    let slots = [];
+    let origIdx = -1;
+    let targetIdx = -1;
+    let barRect = null;
+    let barClientWidth = 0;
+    let maxScrollLeft = 0;
+    let startScrollLeft = 0;
+    let currentScrollLeft = 0;
+    let dragW = 0;
+    let shiftDist = 0;
+    let lastClampedDx = 0;
 
-    const maybeSwapWithSiblings = () => {
-      const pills = Array.from(bar.querySelectorAll('.stream-tab-pill'));
-      const curIdx = pills.indexOf(pill);
-      if (curIdx < 0) return;
-      const dragRect = pill.getBoundingClientRect();
-      const dragCenter = dragRect.left + dragRect.width / 2;
-
-      let targetIdx = curIdx;
-      for (let i = 0; i < pills.length; i++) {
-        if (i === curIdx) continue;
-        const r = pills[i].getBoundingClientRect();
-        const mid = r.left + r.width / 2;
-        if (i < curIdx && dragCenter < mid) {
-          targetIdx = i;
-          break;
-        }
-        if (i > curIdx && dragCenter > mid) {
-          targetIdx = i;
-        }
-      }
-      if (targetIdx === curIdx) return;
-
-      // FLIP: snapshot sibling positions BEFORE DOM reorder
-      const beforeLefts = new Map();
-      for (const sib of pills) {
-        if (sib !== pill) beforeLefts.set(sib, sib.getBoundingClientRect().left);
-      }
-
-      const oldLayoutLeft = originLeft;
-      if (targetIdx < curIdx) {
-        bar.insertBefore(pill, pills[targetIdx]);
-      } else {
-        bar.insertBefore(pill, pills[targetIdx].nextSibling);
-      }
-
-      // Sync state.streamTabs array order cleanly
-      const arrIdx = state.streamTabs.findIndex((t) => t.id === tabId);
-      if (arrIdx >= 0 && arrIdx !== targetIdx) {
-        const [moved] = state.streamTabs.splice(arrIdx, 1);
-        state.streamTabs.splice(targetIdx, 0, moved);
-      }
-
-      // Recompute dragged pill's new natural layout origin so it stays glued under cursor with 0 jump
-      const savedTf = pill.style.transform;
-      pill.style.transform = 'none';
-      const newLayoutLeft = pill.getBoundingClientRect().left;
-      pill.style.transform = savedTf;
-      const layoutShift = newLayoutLeft - oldLayoutLeft;
-      originLeft = newLayoutLeft;
-      currentDx -= layoutShift;
-      applyTransform();
-
-      // FLIP animate moved siblings smoothly into their new slots!
-      for (const [sib, beforeL] of beforeLefts.entries()) {
-        const afterL = sib.getBoundingClientRect().left;
-        const delta = beforeL - afterL;
-        if (Math.abs(delta) < 1) continue;
-        sib.style.transition = 'none';
-        sib.style.transform = `translateX(${Math.round(delta)}px)`;
-        void sib.offsetWidth;
-        sib.style.transition = 'transform 190ms cubic-bezier(0.2, 0.85, 0.25, 1)';
-        sib.style.transform = '';
-        const clearSib = () => {
-          sib.style.transition = '';
-          sib.removeEventListener('transitionend', clearSib);
-        };
-        sib.addEventListener('transitionend', clearSib);
-      }
-    };
-
-    const tickEdgeAutoScroll = () => {
-      autoScrollRaf = 0;
+    const renderDragFrame = () => {
+      moveRaf = 0;
       if (!dragging) return;
-      const barRect = bar.getBoundingClientRect();
-      const edgeZone = 28;
-      let scrollDelta = 0;
-      if (lastClientX < barRect.left + edgeZone && bar.scrollLeft > 0) {
-        scrollDelta = -7;
-      } else if (lastClientX > barRect.right - edgeZone && bar.scrollLeft + bar.clientWidth < bar.scrollWidth) {
-        scrollDelta = 7;
-      }
-      if (scrollDelta !== 0) {
-        const prevScroll = bar.scrollLeft;
-        bar.scrollLeft += scrollDelta;
-        const actual = bar.scrollLeft - prevScroll;
-        if (actual !== 0) {
-          originLeft -= actual;
-          currentDx += actual;
-          applyTransform();
-          maybeSwapWithSiblings();
+
+      let keepScrolling = false;
+      if (maxScrollLeft > 0) {
+        const edgeZone = 28;
+        let scrollDelta = 0;
+        if (latestClientX < barRect.left + edgeZone && currentScrollLeft > 0) {
+          scrollDelta = -7;
+        } else if (latestClientX > barRect.right - edgeZone && currentScrollLeft < maxScrollLeft) {
+          scrollDelta = 7;
         }
-        autoScrollRaf = requestAnimationFrame(tickEdgeAutoScroll);
+        if (scrollDelta !== 0) {
+          const nextScroll = Math.max(0, Math.min(maxScrollLeft, currentScrollLeft + scrollDelta));
+          if (nextScroll !== currentScrollLeft) {
+            currentScrollLeft = nextScroll;
+            bar.scrollLeft = nextScroll;
+            keepScrolling = true;
+          }
+        }
+      }
+
+      const rawDx = (latestClientX - startClientX) + (currentScrollLeft - startScrollLeft);
+      const minDx = currentScrollLeft - slots[origIdx].left;
+      const maxDx = (currentScrollLeft + barClientWidth - dragW) - slots[origIdx].left;
+      lastClampedDx = Math.max(minDx, Math.min(maxDx, rawDx));
+      pill.style.transform = `translate3d(${lastClampedDx}px, 0, 0)`;
+
+      const dragCenter = slots[origIdx].left + lastClampedDx + dragW / 2;
+      let nextTarget = origIdx;
+      if (dragCenter < slots[origIdx].center) {
+        for (let i = 0; i < origIdx; i++) {
+          if (dragCenter < slots[i].center) {
+            nextTarget = i;
+            break;
+          }
+        }
+      } else if (dragCenter > slots[origIdx].center) {
+        for (let i = slots.length - 1; i > origIdx; i--) {
+          if (dragCenter > slots[i].center) {
+            nextTarget = i;
+            break;
+          }
+        }
+      }
+
+      if (nextTarget !== targetIdx) {
+        targetIdx = nextTarget;
+        for (let i = 0; i < slots.length; i++) {
+          if (i === origIdx) continue;
+          let offset = 0;
+          if (targetIdx > origIdx && i > origIdx && i <= targetIdx) {
+            offset = -shiftDist;
+          } else if (targetIdx < origIdx && i >= targetIdx && i < origIdx) {
+            offset = shiftDist;
+          }
+          slots[i].el.style.transform = offset ? `translate3d(${offset}px, 0, 0)` : '';
+        }
+      }
+
+      if (keepScrolling) {
+        moveRaf = requestAnimationFrame(renderDragFrame);
       }
     };
 
     const onMove = (ev) => {
       if (ev.pointerId !== pointerId) return;
-      lastClientX = ev.clientX;
-      const rawDx = ev.clientX - startClientX;
+      latestClientX = ev.clientX;
       if (!dragging) {
-        if (Math.abs(rawDx) < 5) return;
+        if (Math.abs(latestClientX - startClientX) < 5) return;
+        const pills = Array.from(bar.querySelectorAll('.stream-tab-pill'));
+        origIdx = pills.indexOf(pill);
+        if (origIdx < 0 || pills.length < 2) return;
+        targetIdx = origIdx;
+        barRect = bar.getBoundingClientRect();
+        barClientWidth = bar.clientWidth;
+        maxScrollLeft = Math.max(0, bar.scrollWidth - barClientWidth);
+        startScrollLeft = bar.scrollLeft;
+        currentScrollLeft = startScrollLeft;
+        slots = pills.map((p) => {
+          const r = p.getBoundingClientRect();
+          const left = r.left - barRect.left + startScrollLeft;
+          return { el: p, left, width: r.width, center: left + r.width / 2 };
+        });
+        const gap = slots.length > 1 ? Math.max(0, slots[1].left - (slots[0].left + slots[0].width)) : 6;
+        dragW = slots[origIdx].width;
+        shiftDist = dragW + gap;
         dragging = true;
         pill._suppressNextClick = true;
-        originLeft = pill.getBoundingClientRect().left;
         try { pill.setPointerCapture(pointerId); } catch (_) {}
         bar.classList.add('is-reordering');
+        document.body.classList.add('is-reordering-tabs');
         pill.classList.add('is-dragging-tab');
       }
-      currentDx = (ev.clientX - grabOffsetInPill) - originLeft;
-      applyTransform();
-      maybeSwapWithSiblings();
-      if (!autoScrollRaf) {
-        const barRect = bar.getBoundingClientRect();
-        if (ev.clientX < barRect.left + 28 || ev.clientX > barRect.right - 28) {
-          autoScrollRaf = requestAnimationFrame(tickEdgeAutoScroll);
-        }
+      if (!moveRaf) {
+        moveRaf = requestAnimationFrame(renderDragFrame);
       }
     };
 
@@ -33566,28 +33553,54 @@ function attachStreamTabDragReorder(bar, pill, tabId) {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', cleanupDrag);
       window.removeEventListener('pointercancel', cleanupDrag);
-      if (autoScrollRaf) {
-        cancelAnimationFrame(autoScrollRaf);
-        autoScrollRaf = 0;
+      if (moveRaf) {
+        cancelAnimationFrame(moveRaf);
+        moveRaf = 0;
       }
       if (!dragging) return;
       dragging = false;
       try { pill.releasePointerCapture(pointerId); } catch (_) {}
 
-      // Smoothly glide dragged tab into its final resting slot
-      pill.style.transition = 'transform 165ms cubic-bezier(0.2, 0.85, 0.25, 1)';
-      pill.style.transform = 'translateX(0px)';
-      setTimeout(() => {
-        pill.style.transition = '';
-        pill.style.transform = '';
-        pill.classList.remove('is-dragging-tab');
+      let restDx = 0;
+      if (targetIdx < origIdx) {
+        restDx = slots[targetIdx].left - slots[origIdx].left;
+      } else if (targetIdx > origIdx) {
+        restDx = (slots[targetIdx].left + slots[targetIdx].width - dragW) - slots[origIdx].left;
+      }
+
+      const finish = () => {
         bar.classList.remove('is-reordering');
-        renderMainNav();
+        document.body.classList.remove('is-reordering-tabs');
+        pill.classList.remove('is-dragging-tab', 'is-settling-tab');
+        for (let i = 0; i < slots.length; i++) {
+          slots[i].el.style.transform = '';
+        }
+        if (targetIdx !== origIdx && targetIdx >= 0) {
+          if (targetIdx < origIdx) {
+            bar.insertBefore(pill, slots[targetIdx].el);
+          } else {
+            bar.insertBefore(pill, slots[targetIdx].el.nextSibling);
+          }
+          const arrIdx = state.streamTabs.findIndex((t) => t.id === tabId);
+          if (arrIdx >= 0 && arrIdx !== targetIdx) {
+            const [moved] = state.streamTabs.splice(arrIdx, 1);
+            state.streamTabs.splice(targetIdx, 0, moved);
+          }
+          renderMainNav();
+        }
         setTimeout(() => { pill._suppressNextClick = false; }, 30);
-      }, 170);
+      };
+
+      if (Math.abs(restDx - lastClampedDx) < 1) {
+        finish();
+      } else {
+        pill.classList.add('is-settling-tab');
+        pill.style.transform = `translate3d(${restDx}px, 0, 0)`;
+        setTimeout(finish, 160);
+      }
     };
 
-    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointermove', onMove, { passive: true });
     window.addEventListener('pointerup', cleanupDrag);
     window.addEventListener('pointercancel', cleanupDrag);
   });

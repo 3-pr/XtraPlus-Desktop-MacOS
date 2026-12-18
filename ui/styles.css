@@ -13803,6 +13803,11 @@ html[data-theme="light"] .stream-tab-pill.active {
 }
 .topbar-stream-tabs.is-reordering .stream-tab-pill:not(.is-dragging-tab) {
   pointer-events: none;
+  will-change: transform;
+  transition: transform 175ms cubic-bezier(0.2, 0.85, 0.25, 1) !important;
+}
+body.is-reordering-tabs .stream-tabs-stage iframe {
+  pointer-events: none !important;
 }
 .stream-tab-pill.is-dragging-tab {
   z-index: 15;
@@ -13810,13 +13815,18 @@ html[data-theme="light"] .stream-tab-pill.active {
   background: var(--surface-2) !important;
   border-color: rgba(var(--accent-rgb), 0.78) !important;
   color: var(--text) !important;
-  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.48), 0 0 0 1px rgba(var(--accent-rgb), 0.35) !important;
-  transition: none !important;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.28), 0 0 0 1px rgba(var(--accent-rgb), 0.42) !important;
   will-change: transform;
+}
+.stream-tab-pill.is-dragging-tab:not(.is-settling-tab) {
+  transition: none !important;
+}
+.stream-tab-pill.is-settling-tab {
+  transition: transform 155ms cubic-bezier(0.2, 0.85, 0.25, 1) !important;
 }
 html[data-theme="light"] .stream-tab-pill.is-dragging-tab {
   background: #ffffff !important;
-  box-shadow: 0 8px 20px rgba(15, 23, 42, 0.16), 0 0 0 1px rgba(var(--accent-rgb), 0.35) !important;
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.14), 0 0 0 1px rgba(var(--accent-rgb), 0.4) !important;
 }
 
 .stream-tab-avatar-wrap {
@@ -14031,7 +14041,7 @@ html[data-theme="light"] {
 }
 
 html, body {
-  font-family: var(--app-font, "Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif);
+  font-family: var(--app-font, "Inter", "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif);
   font-feature-settings: "cv02", "cv03", "cv04", "cv11";
 }
 .chat-panel,
@@ -14039,7 +14049,8 @@ html, body {
 .chat-row,
 .chat-input,
 .chat-input-box textarea {
-  font-family: var(--chat-font, var(--app-font, "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif));
+  font-family: var(--chat-font, "Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif);
+  font-feature-settings: normal;
 }
 h1, h2, h3, .page-title, .section-title, .channel-name {
   letter-spacing: -0.018em;
