@@ -1545,4 +1545,8 @@ export default {
   chat_mod_act_banned: "{user} telah diblokir permanen.",
   chat_mod_act_timeout: "{user} diberi timeout ({dur}).",
   chat_mod_act_clear_all: "Obrolan dibersihkan oleh moderator.",
+  ctx_add_to_dict: "Tambahkan ke kamus",
+  ctx_no_suggestions: "Tidak ada saran",
+  set_ch_spellcheck: "Pemeriksa ejaan",
+  set_ch_spellcheck_desc: "Garis bawahi salah ketik di obrolan dan tampilkan saran perbaikan saat klik kanan.",
 };

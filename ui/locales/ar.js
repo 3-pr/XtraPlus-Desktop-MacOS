@@ -1529,4 +1529,8 @@ export default {
   chat_mod_act_banned: "تم حظر {user} نهائياً.",
   chat_mod_act_timeout: "تم إسكات {user} مؤقتاً ({dur}).",
   chat_mod_act_clear_all: "تم مسح الدردشة بواسطة مشرف.",
+  ctx_add_to_dict: "إضافة إلى القاموس",
+  ctx_no_suggestions: "لا توجد اقتراحات",
+  set_ch_spellcheck: "المدقق الإملائي",
+  set_ch_spellcheck_desc: "تسطير الأخطاء الإملائية في الدردشة واقتراح التصحيحات عند النقر بالزر الأيمن.",
 };

@@ -1174,4 +1174,8 @@ export default {
   chat_mod_act_banned: "{user} was permanently banned.",
   chat_mod_act_timeout: "{user} was timed out ({dur}).",
   chat_mod_act_clear_all: "Chat was cleared by a moderator.",
+  ctx_add_to_dict: "Add to dictionary",
+  ctx_no_suggestions: "No suggestions",
+  set_ch_spellcheck: "Spell checker",
+  set_ch_spellcheck_desc: "Underline misspelled words in chat and suggest corrections on right-click.",
 };

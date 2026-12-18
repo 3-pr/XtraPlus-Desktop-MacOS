@@ -1530,4 +1530,8 @@ export default {
   chat_mod_act_banned: "{user} został zbanowany na stałe.",
   chat_mod_act_timeout: "{user} otrzymał wykluczenie ({dur}).",
   chat_mod_act_clear_all: "Czat został wyczyszczony przez moderatora.",
+  ctx_add_to_dict: "Dodaj do słownika",
+  ctx_no_suggestions: "Brak sugestii",
+  set_ch_spellcheck: "Sprawdzanie pisowni",
+  set_ch_spellcheck_desc: "Podkreśla błędy na czacie i podpowiada poprawki po kliknięciu prawym przyciskiem.",
 };

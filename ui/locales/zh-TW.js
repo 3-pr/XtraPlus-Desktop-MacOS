@@ -1520,4 +1520,8 @@ export default {
   chat_mod_act_banned: "{user} 已被永久封鎖。",
   chat_mod_act_timeout: "{user} 已被禁言 ({dur})。",
   chat_mod_act_clear_all: "聊天室已被版主清除。",
+  ctx_add_to_dict: "新增至字典",
+  ctx_no_suggestions: "沒有建議",
+  set_ch_spellcheck: "拼字檢查",
+  set_ch_spellcheck_desc: "在聊天輸入框中標示拼字錯誤，並於右鍵選單提供修正建議。",
 };

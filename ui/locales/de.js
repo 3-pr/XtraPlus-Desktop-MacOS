@@ -1451,4 +1451,8 @@ export default {
   chat_mod_act_banned: "{user} wurde dauerhaft gebannt.",
   chat_mod_act_timeout: "{user} hat ein Timeout erhalten ({dur}).",
   chat_mod_act_clear_all: "Der Chat wurde von einem Moderator geleert.",
+  ctx_add_to_dict: "Zum Wörterbuch hinzufügen",
+  ctx_no_suggestions: "Keine Vorschläge",
+  set_ch_spellcheck: "Rechtschreibprüfung",
+  set_ch_spellcheck_desc: "Unterstreicht Tippfehler im Chat und schlägt per Rechtsklick Korrekturen vor.",
 };

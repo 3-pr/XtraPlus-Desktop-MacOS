@@ -1530,4 +1530,8 @@ export default {
   chat_mod_act_banned: "{user} kalıcı olarak yasaklandı.",
   chat_mod_act_timeout: "{user} zaman aşımına uğratıldı ({dur}).",
   chat_mod_act_clear_all: "Sohbet bir moderatör tarafından temizlendi.",
+  ctx_add_to_dict: "Sözlüğe ekle",
+  ctx_no_suggestions: "Öneri yok",
+  set_ch_spellcheck: "Yazım denetleyici",
+  set_ch_spellcheck_desc: "Sohbette yazım hatalarının altını çizer ve sağ tıkta düzeltme önerir.",
 };

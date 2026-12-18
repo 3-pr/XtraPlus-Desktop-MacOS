@@ -1520,4 +1520,8 @@ export default {
   chat_mod_act_banned: "{user} が永久BANされました。",
   chat_mod_act_timeout: "{user} がタイムアウトされました ({dur})。",
   chat_mod_act_clear_all: "モデレーターによってチャットが消去されました。",
+  ctx_add_to_dict: "辞書に追加",
+  ctx_no_suggestions: "候補なし",
+  set_ch_spellcheck: "スペルチェック",
+  set_ch_spellcheck_desc: "チャット入力のスペルミスに下線を引き、右クリックで修正候補を表示します。",
 };

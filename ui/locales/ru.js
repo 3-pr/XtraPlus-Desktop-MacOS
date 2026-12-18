@@ -1518,4 +1518,8 @@ export default {
   chat_mod_act_banned: "{user} был забанен навсегда.",
   chat_mod_act_timeout: "{user} получил таймаут ({dur}).",
   chat_mod_act_clear_all: "Чат был очищен модератором.",
+  ctx_add_to_dict: "Добавить в словарь",
+  ctx_no_suggestions: "Нет вариантов",
+  set_ch_spellcheck: "Проверка орфографии",
+  set_ch_spellcheck_desc: "Подчёркивает ошибки в чате и предлагает исправления по правому клику.",
 };

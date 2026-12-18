@@ -130,9 +130,67 @@ let powerSaveId = null;
 let minimizeToTray = false;
 let quittingApp = false;
 let trayLabels = { open: 'Open XtraPlus Desktop', quit: 'Quit' };
-let contextMenuLabels = { cut: 'Cut', copy: 'Copy', paste: 'Paste', selectAll: 'Select All' };
+let contextMenuLabels = {
+  cut: 'Cut',
+  copy: 'Copy',
+  paste: 'Paste',
+  selectAll: 'Select All',
+  addToDict: 'Add to dictionary',
+  noSuggestions: 'No suggestions',
+};
+let spellcheckEnabled = true;
+let spellcheckAppLang = '';
 let windowTitles = { login: 'Twitch Sign In', code: 'Twitch Code' };
 let windowStateSaveTimer = null;
+
+function resolveSpellCheckerLang(code, available) {
+  if (!code || !Array.isArray(available) || !available.length) return null;
+  const clean = String(code).trim().replace(/_/g, '-');
+  if (!clean) return null;
+  const low = clean.toLowerCase();
+  const exact = available.find((a) => a.toLowerCase() === low);
+  if (exact) return exact;
+  if (low === 'en') {
+    return available.find((a) => a === 'en-US') || available.find((a) => a.toLowerCase().startsWith('en-')) || null;
+  }
+  if (low === 'pt') {
+    return available.find((a) => a === 'pt-BR') || available.find((a) => a.toLowerCase().startsWith('pt')) || null;
+  }
+  const base = low.split('-')[0];
+  const baseExact = available.find((a) => a.toLowerCase() === base);
+  if (baseExact) return baseExact;
+  return available.find((a) => a.toLowerCase().startsWith(`${base}-`)) || null;
+}
+
+function applySpellCheckerSettings(appLang, enabled) {
+  if (typeof enabled === 'boolean') spellcheckEnabled = enabled;
+  if (typeof appLang === 'string' && appLang.trim()) spellcheckAppLang = appLang.trim();
+  const sess = session.defaultSession;
+  if (!sess) return;
+  try {
+    if (typeof sess.setSpellCheckerEnabled === 'function') {
+      sess.setSpellCheckerEnabled(spellcheckEnabled);
+    }
+    if (!spellcheckEnabled || typeof sess.setSpellCheckerLanguages !== 'function') return;
+    const available = Array.isArray(sess.availableSpellCheckerLanguages)
+      ? sess.availableSpellCheckerLanguages
+      : [];
+    if (!available.length) return;
+    const wanted = [];
+    const pushIfValid = (raw) => {
+      const m = resolveSpellCheckerLang(raw, available);
+      if (m && !wanted.includes(m)) wanted.push(m);
+    };
+    pushIfValid(spellcheckAppLang);
+    try { pushIfValid(app.getLocale()); } catch (_) {}
+    pushIfValid('en-US');
+    if (wanted.length) {
+      sess.setSpellCheckerLanguages(wanted.slice(0, 3));
+    }
+  } catch (err) {
+    console.error('[electron] spellcheck config failed:', err?.message || err);
+  }
+}
 
 function attachInputContextMenuForWebContents(wc, hostWin) {
   if (!wc || wc.isDestroyed()) return;
@@ -144,6 +202,32 @@ function attachInputContextMenuForWebContents(wc, hostWin) {
     const flags = params.editFlags || {};
     const tpl = [];
     if (isEditable) {
+      const misspelled = String(params?.misspelledWord || '').trim();
+      const suggestions = Array.isArray(params?.dictionarySuggestions)
+        ? params.dictionarySuggestions.slice(0, 6)
+        : [];
+      if (spellcheckEnabled && misspelled) {
+        if (suggestions.length > 0) {
+          for (const word of suggestions) {
+            tpl.push({
+              label: word,
+              click: () => {
+                try { wc.replaceMisspelling(word); } catch (_) {}
+              },
+            });
+          }
+        } else {
+          tpl.push({ label: contextMenuLabels.noSuggestions, enabled: false });
+        }
+        tpl.push({ type: 'separator' });
+        tpl.push({
+          label: contextMenuLabels.addToDict,
+          click: () => {
+            try { wc.session.addWordToSpellCheckerDictionary(misspelled); } catch (_) {}
+          },
+        });
+        tpl.push({ type: 'separator' });
+      }
       tpl.push({ role: 'cut', label: contextMenuLabels.cut, enabled: Boolean(flags.canCut) });
       tpl.push({ role: 'copy', label: contextMenuLabels.copy, enabled: Boolean(flags.canCopy) });
       tpl.push({ role: 'paste', label: contextMenuLabels.paste, enabled: Boolean(flags.canPaste) });
@@ -808,6 +892,18 @@ function handleSyncDesktopPrefs(args = {}) {
   }
   if (typeof args.ctx_select_all_label === 'string' && args.ctx_select_all_label.trim()) {
     contextMenuLabels.selectAll = args.ctx_select_all_label.trim();
+  }
+  if (typeof args.ctx_add_to_dict_label === 'string' && args.ctx_add_to_dict_label.trim()) {
+    contextMenuLabels.addToDict = args.ctx_add_to_dict_label.trim();
+  }
+  if (typeof args.ctx_no_suggestions_label === 'string' && args.ctx_no_suggestions_label.trim()) {
+    contextMenuLabels.noSuggestions = args.ctx_no_suggestions_label.trim();
+  }
+  if (typeof args.app_lang === 'string' || typeof args.spellcheck_enabled === 'boolean') {
+    applySpellCheckerSettings(
+      typeof args.app_lang === 'string' ? args.app_lang : spellcheckAppLang,
+      typeof args.spellcheck_enabled === 'boolean' ? args.spellcheck_enabled : spellcheckEnabled
+    );
   }
   if (typeof args.login_window_title === 'string' && args.login_window_title.trim()) {
     windowTitles.login = args.login_window_title.trim();
@@ -2806,6 +2902,7 @@ app.whenReady().then(async () => {
     return;
   }
 
+  applySpellCheckerSettings('', true);
   const win = createMainWindow();
 
   if (SMOKE_TEST) {

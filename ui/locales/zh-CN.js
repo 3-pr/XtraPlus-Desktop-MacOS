@@ -1520,4 +1520,8 @@ export default {
   chat_mod_act_banned: "{user} 已被永久封禁。",
   chat_mod_act_timeout: "{user} 已被禁言 ({dur})。",
   chat_mod_act_clear_all: "聊天室已被版主清空。",
+  ctx_add_to_dict: "添加到词典",
+  ctx_no_suggestions: "无拼写建议",
+  set_ch_spellcheck: "拼写检查",
+  set_ch_spellcheck_desc: "在聊天输入框中标记拼写错误，并在右键菜单中提供更正建议。",
 };

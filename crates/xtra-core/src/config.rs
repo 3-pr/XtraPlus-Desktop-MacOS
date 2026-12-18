@@ -514,6 +514,9 @@ pub struct ChatConfig {
     /// Chat-only font family preset: "system" (default) | "inherit" | "inter" | "jakarta" | "dmsans" | "jetbrains"
     #[serde(default = "default_chat_font_family")]
     pub font_family: String,
+    /// Native Chromium spellchecker & right-click suggestions in chat input
+    #[serde(default = "default_true")]
+    pub spellcheck: bool,
 }
 
 fn default_chat_font_family() -> String {
@@ -625,6 +628,7 @@ impl Default for ChatConfig {
             overlay_font_size: 0.0,
             overlay_per_channel: false,
             font_family: default_chat_font_family(),
+            spellcheck: true,
         }
     }
 }

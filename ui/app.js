@@ -1708,6 +1708,7 @@ function cacheAvatarUrl(login, url) {
 function syncDesktopPrefs() {
   if (IS_POPOUT_WINDOW) return;
   const ui = state.config?.ui || {};
+  const cc = state.config?.chat || {};
   const compatMode = getEffectiveCompatRenderMode();
   invoke('sync_desktop_prefs', {
     is_portable: Boolean(state.isPortable),
@@ -1721,6 +1722,10 @@ function syncDesktopPrefs() {
     ctx_copy_label: t('ctx_copy'),
     ctx_paste_label: t('ctx_paste'),
     ctx_select_all_label: t('ctx_select_all'),
+    ctx_add_to_dict_label: t('ctx_add_to_dict'),
+    ctx_no_suggestions_label: t('ctx_no_suggestions'),
+    app_lang: getAppLanguage(),
+    spellcheck_enabled: cc.spellcheck !== false,
     login_window_title: t('win_twitch_login'),
     code_window_title: t('win_twitch_code'),
   }).catch(() => {});
@@ -17059,6 +17064,9 @@ function applyChatVisualOptions() {
   document.documentElement.style.setProperty('--chat-font-size', `${fs}px`);
   document.documentElement.style.setProperty('--chat-emote-h', `${em}px`);
   document.documentElement.setAttribute('data-chat-density', cc.message_density || 'normal');
+  const spVal = cc.spellcheck !== false ? 'true' : 'false';
+  $('chatInput')?.setAttribute('spellcheck', spVal);
+  $('whisperInput')?.setAttribute('spellcheck', spVal);
 }
 
 function isChatOverlayEffective() {
@@ -19045,6 +19053,9 @@ function applyAllChatOptionsLive(changedKey = null) {
   if (changedKey === 'anonymous_mode' && state.chatChannelLogin) {
     chatConnectRpc(state.chatChannelLogin, state.chatChannelId || '');
   }
+  if (changedKey === 'spellcheck') {
+    syncDesktopPrefs();
+  }
 }
 
 function flushChatQueue() {
@@ -20764,6 +20775,7 @@ function buildSettingsSearchIndex() {
     { key: 'ch_hype_train', cat: 'chat', sub: 'behavior', title: t('set_ch_hype_train'), desc: t('set_ch_hype_train_desc'), crumb: crumb('chat', 'set_sub_chat_behavior') },
     { key: 'ch_7tv', cat: 'chat', sub: 'behavior', title: `${t('set_ch_7tv')} / ${t('set_ch_bttv')} / ${t('set_ch_ffz')}`, desc: t('set_ch_emotes_desc'), crumb: crumb('chat', 'set_sub_chat_behavior') },
     { key: 'ch_sound', cat: 'chat', sub: 'behavior', title: t('set_ch_sound'), desc: t('set_ch_mentions_desc'), crumb: crumb('chat', 'set_sub_chat_behavior') },
+    { key: 'ch_spellcheck', cat: 'chat', sub: 'behavior', title: t('set_ch_spellcheck'), desc: t('set_ch_spellcheck_desc'), crumb: crumb('chat', 'set_sub_chat_behavior') },
     { key: 'ch_anon', cat: 'chat', sub: 'behavior', title: t('set_ch_anon'), desc: t('set_ch_anon_desc'), crumb: crumb('chat', 'set_sub_chat_behavior') },
     // Chat - Filters
     { key: 'ch_deleted', cat: 'chat', sub: 'filters', title: t('set_ch_deleted'), desc: t('set_ch_deleted_desc'), crumb: crumb('chat', 'set_sub_chat_filters') },
@@ -22510,6 +22522,7 @@ function renderSettingsPane() {
         ${settingRow(Icons.volume(15), '', escapeHtml(t('set_ch_sound')), '', `<button class="switch ${c.chat.sound_on_mention ? 'on' : ''}" data-ct="sound_on_mention"></button>`, 'ch_sound')}
         ${settingRow(Icons.reply(15), '', escapeHtml(t('set_ch_dbl_reply')), '', `<button class="switch ${c.chat.double_click_reply ? 'on' : ''}" data-ct="double_click_reply"></button>`)}
         ${settingRow(Icons.reply(15), '', escapeHtml(t('set_ch_reply_threads')), escapeHtml(t('set_ch_reply_threads_desc')), `<button class="switch ${c.chat.show_reply_threads !== false ? 'on' : ''}" data-ct="show_reply_threads"></button>`)}
+        ${settingRow(Icons.fileText(15), 'tone-accent', escapeHtml(t('set_ch_spellcheck')), escapeHtml(t('set_ch_spellcheck_desc')), `<button class="switch ${c.chat.spellcheck !== false ? 'on' : ''}" data-ct="spellcheck"></button>`, 'ch_spellcheck')}
         ${settingRow(Icons.eyeOff(15), '', escapeHtml(t('set_ch_anon')), escapeHtml(t('set_ch_anon_desc')), `<button class="switch ${c.chat.anonymous_mode ? 'on' : ''}" data-ct="anonymous_mode"></button>`, 'ch_anon')}
       </div>`;
     } else {
