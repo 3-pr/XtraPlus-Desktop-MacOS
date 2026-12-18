@@ -151,12 +151,27 @@ pub struct ThirdPartyEmote {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeleteMessageInfo {
+    pub msg_id: String,
+    #[serde(default)]
+    pub login: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClearUserInfo {
+    pub login: String,
+    #[serde(default)]
+    pub duration_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "data")]
 pub enum ChatEvent {
     Connected(String),
     Message(ChatMessage),
-    DeleteMessage(String),
-    ClearUser(String),
+    DeleteMessage(DeleteMessageInfo),
+    ClearUser(ClearUserInfo),
+    ClearChatAll,
     EmotesLoaded(HashMap<String, ThirdPartyEmote>),
     BadgesLoaded(HashMap<String, BadgeAsset>),
     CheermotesLoaded(HashMap<String, CheermoteAsset>),
@@ -419,9 +434,9 @@ pub fn spawn_chat_session(
                                     } else if let Some(us) = parse_irc_userstate(line) {
                                         let _ = event_tx.send(ChatEvent::UserState(us));
                                     } else if let Some(ev) = parse_irc_moderation(line) {
-                                        if !read_only_anon && !line.contains("ban-duration=") {
-                                            if let (ChatEvent::ClearUser(ref u), Some(ref me)) = (&ev, &my_nick_lower) {
-                                                if u == me {
+                                        if !read_only_anon {
+                                            if let (ChatEvent::ClearUser(ref info), Some(ref me)) = (&ev, &my_nick_lower) {
+                                                if info.duration_secs.is_none() && &info.login == me {
                                                     banned_read_only = true;
                                                     switch_to_anon = true;
                                                 }
@@ -1419,7 +1434,7 @@ fn ingest_7tv_array(map: &mut HashMap<String, ThirdPartyEmote>, val: &serde_json
     }
 }
 
-/// Parses IRC `CLEARMSG` (single message deleted) and `CLEARCHAT` (user timed out / banned).
+/// Parses IRC `CLEARMSG` (single message deleted) and `CLEARCHAT` (user timed out / banned / chat cleared).
 pub fn parse_irc_moderation(line: &str) -> Option<ChatEvent> {
     let mut rest = line;
     let mut tags: HashMap<&str, &str> = HashMap::new();
@@ -1435,15 +1450,33 @@ pub fn parse_irc_moderation(line: &str) -> Option<ChatEvent> {
     if rest.contains(" CLEARMSG #") {
         let target_id = tags.get("target-msg-id").copied().unwrap_or("");
         if !target_id.is_empty() {
-            return Some(ChatEvent::DeleteMessage(target_id.to_string()));
+            let login = tags
+                .get("login")
+                .copied()
+                .map(|s| s.trim().to_lowercase())
+                .filter(|s| !s.is_empty());
+            return Some(ChatEvent::DeleteMessage(DeleteMessageInfo {
+                msg_id: target_id.to_string(),
+                login,
+            }));
         }
     } else if rest.contains(" CLEARCHAT #") {
         if let Some((_, tail)) = rest.split_once(" CLEARCHAT #") {
             if let Some((_, user)) = tail.split_once(" :") {
                 let u = user.trim().to_lowercase();
                 if !u.is_empty() {
-                    return Some(ChatEvent::ClearUser(u));
+                    let duration_secs = tags
+                        .get("ban-duration")
+                        .copied()
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                        .filter(|&d| d > 0);
+                    return Some(ChatEvent::ClearUser(ClearUserInfo {
+                        login: u,
+                        duration_secs,
+                    }));
                 }
+            } else {
+                return Some(ChatEvent::ClearChatAll);
             }
         }
     }

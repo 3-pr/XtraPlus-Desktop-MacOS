@@ -14031,8 +14031,15 @@ html[data-theme="light"] {
 }
 
 html, body {
-  font-family: "Inter", "Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
+  font-family: var(--app-font, "Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif);
   font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+}
+.chat-panel,
+.chat-messages,
+.chat-row,
+.chat-input,
+.chat-input-box textarea {
+  font-family: var(--chat-font, var(--app-font, "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif));
 }
 h1, h2, h3, .page-title, .section-title, .channel-name {
   letter-spacing: -0.018em;
@@ -14241,13 +14248,14 @@ html[data-theme="light"] .local-follow-pill {
   border-bottom-color: var(--border);
 }
 
-/* Borderless Modern Video Cards (Home / Popular / Following / Browse / VODs / Clips) */
+/* Borderless Modern Video Cards — Zero GPU shadow blur / zero hover scale overhead */
 .stream-card {
   background: transparent !important;
   border: none !important;
   border-radius: 0 !important;
   overflow: visible !important;
   transition: none !important;
+  contain: layout style;
 }
 .stream-card:hover,
 .stream-card.ctx-open {
@@ -14256,18 +14264,37 @@ html[data-theme="light"] .local-follow-pill {
 }
 .stream-card .thumb-wrap {
   border-radius: 11px;
-  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.24);
-  transition: box-shadow 0.18s ease, transform 0.18s cubic-bezier(0.22, 1, 0.36, 1);
+  border: 1px solid var(--border);
+  box-shadow: none !important;
+  transition: border-color 0.14s ease, outline-color 0.14s ease;
 }
 .stream-card:hover .thumb-wrap,
 .stream-card.ctx-open .thumb-wrap {
-  box-shadow: 0 0 0 2px var(--accent), 0 10px 24px rgba(0, 0, 0, 0.36);
+  border-color: var(--accent);
+  outline: 1.5px solid var(--accent);
+  outline-offset: -1px;
+  box-shadow: none !important;
 }
 .stream-card .thumb-img {
-  transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+  transition: none !important;
 }
 .stream-card:hover .thumb-img {
-  transform: scale(1.035);
+  transform: none !important;
+}
+/* Keep LIVE, viewer count & uptime ALWAYS visible even while video hover preview plays */
+.stream-card.preview-ready .thumb-badge-tl,
+.stream-card.preview-ready .thumb-badge-bl,
+.stream-card.preview-ready .thumb-badge-br {
+  opacity: 1 !important;
+  z-index: 5;
+}
+.thumb-badge-tl,
+.thumb-badge-bl,
+.thumb-badge-br {
+  z-index: 5;
+}
+.thumb-badge-bl .badge-dark svg {
+  color: var(--accent-light);
 }
 .stream-card .card-body {
   padding: 9px 2px 2px !important;
@@ -14281,7 +14308,7 @@ html[data-theme="light"] .local-follow-pill {
   color: var(--text);
 }
 .stream-card .badge-dark {
-  background: rgba(10, 10, 16, 0.8);
+  background: rgba(10, 10, 16, 0.84);
   border: 1px solid rgba(255, 255, 255, 0.1);
   border-radius: 6px;
 }
@@ -14292,13 +14319,87 @@ html[data-theme="light"] .local-follow-pill {
   background: rgba(12, 12, 18, 0.86);
   border: 1px solid rgba(255, 255, 255, 0.15);
   border-radius: 7px;
-  transition: background 0.12s ease, transform 0.12s ease, border-color 0.12s ease;
+  transition: background 0.12s ease, border-color 0.12s ease;
 }
 .stream-card .thumb-action-btn:hover {
   background: var(--accent);
   border-color: var(--accent);
   color: #fff;
-  transform: translateY(-1px);
+}
+
+/* Channel Bar Avatar (60x60 vertically centered opposite the 3 info lines) */
+.channel-bar {
+  align-items: center;
+}
+.channel-avatar-wrap {
+  width: 60px;
+  height: 60px;
+  margin-top: 0;
+  align-self: center;
+}
+.channel-avatar {
+  width: 60px;
+  height: 60px;
+}
+
+/* Balanced Player HUD seekbar spacing (closer to HUD buttons, generous top click area) */
+.player-hud {
+  padding: 40px 12px 7px;
+}
+.dvr-bar-wrap {
+  padding: 10px 0 4px;
+}
+.hud-controls {
+  margin-top: 0;
+}
+
+/* Chat First-Time Message header (distinct purple tint, never confused with mod green) & Moderation Actions */
+.chat-row.first-msg {
+  background: rgba(168, 85, 247, 0.11) !important;
+  border-left: 3px solid #a855f7 !important;
+  padding-top: 6px;
+  padding-bottom: 6px;
+  padding-left: 9px;
+}
+html[data-theme="light"] .chat-row.first-msg {
+  background: rgba(147, 51, 234, 0.08) !important;
+  border-left-color: #9333ea !important;
+}
+.chat-first-msg-hdr {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 700;
+  color: #c084fc;
+  margin-bottom: 3px;
+  line-height: 1.2;
+  letter-spacing: 0.01em;
+}
+html[data-theme="light"] .chat-first-msg-hdr {
+  color: #7e22ce;
+}
+.chat-first-msg-ico {
+  font-size: 11px;
+  line-height: 1;
+}
+.chat-deleted-tag {
+  font-size: 11.5px;
+  font-style: italic;
+  font-weight: 500;
+  color: var(--muted);
+  background: transparent;
+  padding: 0;
+  border-radius: 0;
+  margin-left: 5px;
+}
+.chat-row.chat-mod-action {
+  font-size: 12px;
+  font-style: italic;
+  color: var(--muted);
+  padding: 3px 12px;
+  line-height: 1.35;
+  opacity: 0.9;
 }
 
 /* Lightweight GPU-only Entrance Micro-Animations for Menus & Modals */
@@ -14410,9 +14511,13 @@ html[data-theme="light"] .ms-mode-btn.active {
 }
 .ms-drawer-tabs .seg-btn {
   flex: 1 1 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
   white-space: nowrap;
-  font-size: 12px;
-  padding: 5px 8px;
+  font-size: 11.8px;
+  padding: 5px 7px;
 }
 .ms-drawer-panel .ms-picker-context-bar {
   flex-shrink: 0;
@@ -14714,11 +14819,26 @@ html[data-theme="light"] .ms-bc-btn { color: var(--accent); }
   color: var(--accent-light);
 }
 html[data-theme="light"] .ms-dl-btn.active { color: var(--accent); }
-.ms-drawer-footer-actions {
+.ms-drawer-sel-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+}
+.ms-drawer-sel-row .ms-picker-sel-count {
+  font-size: 11.5px;
+  color: var(--text-2);
+  font-weight: 600;
+}
+.ms-drawer-footer-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: nowrap;
+}
+.ms-drawer-footer-actions .btn {
+  flex: 1 1 0;
+  justify-content: center;
+  white-space: nowrap;
 }
 
 /* Sidebar -> Player Drag & Drop Overlay (Superposer | Multi-Stream) */

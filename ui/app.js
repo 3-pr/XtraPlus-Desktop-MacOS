@@ -798,6 +798,13 @@ async function init() {
         try { stopMainPlayer(); } catch (_) {}
       };
       window.addEventListener('beforeunload', cleanupTab);
+      document.addEventListener(
+        'pointerdown',
+        () => {
+          try { getTabParentBridge()?.dismissPopovers?.(); } catch (_) {}
+        },
+        true
+      );
       window.__xtraTabApi = {
         loadStream: async (nextStream, opts = {}) => {
           if (!nextStream || !nextStream.channel_login) return;
@@ -870,6 +877,22 @@ async function init() {
         },
         enterMultiStream: (nextStream) => {
           if (nextStream?.channel_login) enterMultiStreamWith(nextStream, true);
+        },
+        parkInPopout: (nextStream) => {
+          const target = nextStream || state.activeStream;
+          if (target?.channel_login && !state.popoutParkedChannel) {
+            parkCurrentMainStreamInPopout({ ...target });
+          }
+        },
+        onPopoutClosed: (closedLogin) => {
+          const low = String(closedLogin || '').trim().toLowerCase();
+          if (state.popoutParkedChannel && (state.popoutParkedChannel.channel_login || '').toLowerCase() === low) {
+            state.popoutParkedChannel = null;
+            renderPopoutClosedPlaceholder(low);
+          }
+        },
+        resumeFromPopout: async (nextStream, popoutId = '') => {
+          await returnPopoutStreamToMain(nextStream, popoutId);
         },
         getActiveVideoElement: () => {
           return state.swapBackupActive && $('backupVideo') ? $('backupVideo') : $('mainVideo');
@@ -1985,6 +2008,32 @@ function formatMsCapLabel(capCode) {
   return `${capCode}p`;
 }
 
+const UI_FONT_STACKS = {
+  system: '"Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif',
+  inter: '"Inter", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif',
+  jakarta: '"Plus Jakarta Sans", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif',
+  dmsans: '"DM Sans", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif',
+  jetbrains: '"JetBrains Mono", "Cascadia Mono", Consolas, monospace',
+};
+
+function buildFontSelectOptionsHtml(curVal, includeInherit = false) {
+  const val = curVal || (includeInherit ? 'inherit' : 'system');
+  const opts = [];
+  if (includeInherit) {
+    opts.push({ id: 'inherit', label: t('font_inherit_app') });
+  }
+  opts.push(
+    { id: 'system', label: includeInherit ? 'Segoe UI Variable' : t('font_system_default') },
+    { id: 'inter', label: 'Inter' },
+    { id: 'jakarta', label: 'Plus Jakarta Sans' },
+    { id: 'dmsans', label: 'DM Sans' },
+    { id: 'jetbrains', label: 'JetBrains Mono' }
+  );
+  return opts
+    .map((o) => `<option value="${o.id}" ${val === o.id ? 'selected' : ''}>${escapeHtml(o.label)}</option>`)
+    .join('');
+}
+
 function applyThemeFromConfig() {
   const ui = state.config.ui;
   const themeKey =
@@ -1999,6 +2048,8 @@ function applyThemeFromConfig() {
   document.documentElement.setAttribute('data-density', ui.card_density || 'normal');
   document.documentElement.setAttribute('data-radius', ui.ui_radius || 'modern');
   document.documentElement.setAttribute('data-reduced-motion', ui.reduced_motion ? 'true' : 'false');
+  const appFontKey = UI_FONT_STACKS[ui.ui_font] ? ui.ui_font : 'system';
+  document.documentElement.style.setProperty('--app-font', UI_FONT_STACKS[appFontKey]);
 
   const rawHex = ui.accent === 'Custom'
     ? (ui.custom_accent_hex || '#9146ff')
@@ -4316,9 +4367,6 @@ function buildStreamCardElement(s, container, streamsRef) {
       ${s.is_live ? `<div class="thumb-badge-bl"><span class="badge-dark">${Icons.user(11)}${fmtCompact(s.viewer_count)}</span></div>` : ''}
       <div class="thumb-hover-actions">
         <button class="thumb-action-btn act-follow" title="${escapeHtml(t('tt_follow'))}">${Icons.heart(12, followed)}</button>
-        ${s.is_live ? `<button class="thumb-action-btn act-pip" title="${escapeHtml(t('ctx_overlay_active'))}">${Icons.pipOverlay(12)}</button>` : ''}
-        ${s.is_live ? `<button class="thumb-action-btn act-popout" title="${escapeHtml(t('tt_popout_window'))}">${Icons.externalLink(12)}</button>` : ''}
-        <button class="thumb-action-btn act-multi" title="${escapeHtml(t('ms_picker_title'))}">${Icons.plus(12)} Multi</button>
         <button type="button" class="thumb-action-btn act-more" title="${escapeHtml(t('tt_card_more'))}">${Icons.moreVertical(13)}</button>
       </div>
       ${uptime ? `<div class="thumb-badge-br"><span class="badge-dark">${uptime}</span></div>` : ''}
@@ -12289,7 +12337,19 @@ async function refreshActiveCoStreamInfo() {
   } catch (_) {}
 }
 
+function syncMsPickerTabsIcons() {
+  const fBtn = $('msPickerTabFollowed');
+  if (fBtn) fBtn.innerHTML = `${Icons.heart(12)}<span data-i18n="nav_following">${escapeHtml(t('nav_following'))}</span>`;
+  const rBtn = $('msPickerTabRecommended');
+  if (rBtn) rBtn.innerHTML = `${Icons.flame(12)}<span data-i18n="sort_relevance">${escapeHtml(t('sort_relevance'))}</span>`;
+  const bBtn = $('msPickerTabBrowse');
+  if (bBtn) bBtn.innerHTML = `${Icons.compass(12)}<span data-i18n="nav_browse">${escapeHtml(t('nav_browse'))}</span>`;
+  const gBtn = $('msPickerTabGroups');
+  if (gBtn) gBtn.innerHTML = `${Icons.users(12)}<span data-i18n="ms_groups_short">${escapeHtml(t('ms_groups_short'))}</span>`;
+}
+
 function syncMsPickerModeSwitchUi() {
+  syncMsPickerTabsIcons();
   const sw = $('msPickerModeSwitch');
   if (!sw) return;
   const hideSwitch = state.msReplaceIdx !== null || state.msActive;
@@ -12344,7 +12404,8 @@ function openPipOverlayPicker() {
 }
 
 function removePipOverlay(id) {
-  const idx = state.pipOverlays.findIndex((p) => p.id === id);
+  const targetId = String(id);
+  const idx = state.pipOverlays.findIndex((p) => String(p.id) === targetId);
   if (idx < 0) return;
   const p = state.pipOverlays[idx];
   flushSecondaryWatchStatsForItem(p);
@@ -12446,7 +12507,8 @@ function syncPipOverlaysForActiveStream() {
 
 async function swapPipWithMain(id) {
   if (state.pipSwapping) return;
-  const p = state.pipOverlays.find((x) => x.id === id);
+  const targetId = String(id);
+  const p = state.pipOverlays.find((x) => String(x.id) === targetId);
   if (!p || !state.activeStream) return;
   state.pipSwapping = true;
   try {
@@ -12766,7 +12828,7 @@ function renderMsPickerContextBar() {
     bar.querySelectorAll('[data-ctx-swap-pip]').forEach((btn) => {
       btn.onclick = async (e) => {
         e.stopPropagation();
-        await swapPipWithMain(btn.dataset.ctxSwapPip);
+        await swapPipWithMain(Number(btn.dataset.ctxSwapPip));
         renderMsPickerContextBar();
         renderMsPickerTabContent();
       };
@@ -12774,7 +12836,8 @@ function renderMsPickerContextBar() {
     bar.querySelectorAll('[data-ctx-mute-pip]').forEach((btn) => {
       btn.onclick = (e) => {
         e.stopPropagation();
-        const p = state.pipOverlays.find((x) => x.id === btn.dataset.ctxMutePip);
+        const tid = String(btn.dataset.ctxMutePip);
+        const p = state.pipOverlays.find((x) => String(x.id) === tid);
         if (p) {
           p.toggleMute?.();
           renderMsPickerContextBar();
@@ -12784,7 +12847,7 @@ function renderMsPickerContextBar() {
     bar.querySelectorAll('[data-ctx-rm-pip]').forEach((btn) => {
       btn.onclick = (e) => {
         e.stopPropagation();
-        removePipOverlay(btn.dataset.ctxRmPip);
+        removePipOverlay(Number(btn.dataset.ctxRmPip));
         if ($('msPickerSlotsPill')) $('msPickerSlotsPill').textContent = `${state.pipOverlays.length}/2`;
         if ($('msPickerSubtitle')) {
           $('msPickerSubtitle').textContent =
@@ -16921,6 +16984,11 @@ function applyChatVisualOptions() {
   if (box) box.classList.toggle('reversed', Boolean(cc.reverse_order));
   const fs = Math.max(11, Math.min(18, Number(cc.font_size) || 13));
   const em = Number(cc.emote_size) >= 32 ? 34 : 26;
+  const chatFontKey = cc.font_family || 'inherit';
+  const chatFontCss = chatFontKey !== 'inherit' && UI_FONT_STACKS[chatFontKey]
+    ? UI_FONT_STACKS[chatFontKey]
+    : 'var(--app-font)';
+  document.documentElement.style.setProperty('--chat-font', chatFontCss);
   document.documentElement.style.setProperty('--chat-font-size', `${fs}px`);
   document.documentElement.style.setProperty('--chat-emote-h', `${em}px`);
   document.documentElement.setAttribute('data-chat-density', cc.message_density || 'normal');
@@ -17710,47 +17778,130 @@ function applyChatPlacement() {
   }
 }
 
-function handleChatDeleteMessage(msgId) {
-  if (msgId && state.chatRecentMsgs?.length) {
-    for (const m of state.chatRecentMsgs) {
-      if (m.id === msgId) m._deleted = true;
-    }
+function formatModDuration(secs) {
+  const s = Math.max(1, Math.round(Number(secs) || 0));
+  if (s < 60) return `${s}s`;
+  if (s % 3600 === 0) return `${s / 3600}h`;
+  if (s < 3600 && s % 60 === 0) return `${s / 60} min`;
+  if (s >= 3600) {
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    return m > 0 ? `${h}h ${m}m` : `${h}h`;
   }
-  const row = $('chatMessages').querySelector(`.chat-row[data-msgid="${CSS.escape(msgId)}"]`);
-  if (!row) return;
-  if (state.config.chat.show_deleted_messages) {
-    row.classList.add('deleted');
-    if (!row.querySelector('.chat-deleted-tag')) {
-      const tag = document.createElement('span');
-      tag.className = 'chat-deleted-tag';
-      tag.textContent = t('chat_deleted_tag');
-      row.appendChild(tag);
-    }
-  } else {
-    row.remove();
+  return `${s}s`;
+}
+
+function appendChatModActionRow(text) {
+  if (!text || state.config?.chat?.hide_system_notices) return;
+  const container = $('chatMessages');
+  if (!container) return;
+  const nearBottom = container.scrollHeight - container.scrollTop - container.clientHeight < 64;
+  const row = document.createElement('div');
+  row.className = 'chat-row chat-mod-action';
+  row.textContent = text;
+  container.appendChild(row);
+  if (nearBottom && !state.chatPaused) {
+    container.scrollTop = container.scrollHeight;
   }
 }
 
-function handleChatClearUser(login) {
-  const low = (login || '').toLowerCase();
-  if (low && state.chatRecentMsgs?.length) {
+function handleChatDeleteMessage(payload) {
+  const msgId = typeof payload === 'string' ? payload : String(payload?.msg_id || '');
+  const login = typeof payload === 'object' && payload?.login ? String(payload.login).trim() : '';
+  if (!msgId) return;
+  const tagText = t('chat_mod_tag_deleted');
+  let resolvedName = login;
+  if (state.chatRecentMsgs?.length) {
     for (const m of state.chatRecentMsgs) {
-      if ((m.sender_login || '').toLowerCase() === low) m._modded = true;
+      if (m.id === msgId) {
+        m._deleted = true;
+        m._modTag = tagText;
+        if (!resolvedName && (m.sender_display || m.sender_login)) {
+          resolvedName = m.sender_display || m.sender_login;
+        }
+      }
     }
   }
-  $('chatMessages').querySelectorAll(`.chat-row[data-user="${CSS.escape(low)}"]`).forEach((row) => {
+  const row = $('chatMessages')?.querySelector(`.chat-row[data-msgid="${CSS.escape(msgId)}"]`);
+  if (row) {
     if (state.config.chat.show_deleted_messages) {
       row.classList.add('deleted');
-      if (!row.querySelector('.chat-deleted-tag')) {
-        const tag = document.createElement('span');
+      let tag = row.querySelector('.chat-deleted-tag');
+      if (!tag) {
+        tag = document.createElement('span');
         tag.className = 'chat-deleted-tag';
-        tag.textContent = t('chat_modded_tag');
         row.appendChild(tag);
       }
+      tag.textContent = `— ${tagText}`;
+    } else {
+      row.remove();
+    }
+  }
+  appendChatModActionRow(
+    resolvedName ? t('chat_mod_act_deleted_user', { user: resolvedName }) : t('chat_mod_act_deleted')
+  );
+}
+
+function handleChatClearUser(payload) {
+  const rawLogin = typeof payload === 'string' ? payload : String(payload?.login || '');
+  const durSecs =
+    typeof payload === 'object' && payload?.duration_secs != null && Number(payload.duration_secs) > 0
+      ? Number(payload.duration_secs)
+      : null;
+  const low = rawLogin.trim().toLowerCase();
+  if (!low) return;
+  const durLabel = durSecs ? formatModDuration(durSecs) : '';
+  const tagText = durSecs
+    ? t('chat_mod_tag_timeout', { dur: durLabel })
+    : t('chat_mod_tag_banned');
+  let displayUser = rawLogin.trim() || low;
+  if (state.chatRecentMsgs?.length) {
+    for (const m of state.chatRecentMsgs) {
+      if ((m.sender_login || '').toLowerCase() === low) {
+        m._modded = true;
+        m._modTag = tagText;
+        if (m.sender_display) displayUser = m.sender_display;
+      }
+    }
+  }
+  $('chatMessages')?.querySelectorAll(`.chat-row[data-user="${CSS.escape(low)}"]`).forEach((row) => {
+    if (state.config.chat.show_deleted_messages) {
+      row.classList.add('deleted');
+      let tag = row.querySelector('.chat-deleted-tag');
+      if (!tag) {
+        tag = document.createElement('span');
+        tag.className = 'chat-deleted-tag';
+        row.appendChild(tag);
+      }
+      tag.textContent = `— ${tagText}`;
     } else {
       row.remove();
     }
   });
+  appendChatModActionRow(
+    durSecs
+      ? t('chat_mod_act_timeout', { user: displayUser, dur: durLabel })
+      : t('chat_mod_act_banned', { user: displayUser })
+  );
+}
+
+function handleChatClearAll() {
+  const tagText = t('chat_mod_tag_cleared');
+  if (state.chatRecentMsgs?.length) {
+    for (const m of state.chatRecentMsgs) {
+      m._modded = true;
+      if (!m._modTag) m._modTag = tagText;
+    }
+  }
+  const container = $('chatMessages');
+  if (container) {
+    if (state.config.chat.show_deleted_messages) {
+      container.querySelectorAll('.chat-row[data-user]').forEach((row) => row.classList.add('deleted'));
+    } else {
+      container.innerHTML = '';
+    }
+  }
+  appendChatModActionRow(t('chat_mod_act_clear_all'));
 }
 
 const BUILTIN_CHEERMOTE_FALLBACK = {
@@ -18371,6 +18522,9 @@ function renderChatMessageBatch(batch, opts = {}) {
       }
 
       let prefix = '';
+      if (m.is_first_msg && cc.highlight_roles !== false) {
+        prefix += `<div class="chat-first-msg-hdr"><span class="chat-first-msg-ico">✦</span><span>${escapeHtml(t('chat_first_msg_lbl'))}</span></div>`;
+      }
       if (m.reply_parent_user && cc.show_reply_threads !== false) {
         const snippet = m.reply_parent_msg_body
           ? ` : ${renderReplySnippetWithEmotes(m.reply_parent_msg_id, m.reply_parent_msg_body, 80)}`
@@ -18420,11 +18574,10 @@ function renderChatMessageBatch(batch, opts = {}) {
       }
       const [r, g, b] = resolveChatUserRgb(m, cc);
       prefix += `<span class="chat-author-group${sharedSourceTipAttr ? ' is-shared-author' : ''}"${sharedSourceTipAttr}>${sharedSourceImgHtml}${badgesHtml}<span class="chat-user" style="color:rgb(${r},${g},${b})">${escapeHtml(m.sender_display)}</span></span><span class="chat-colon">:</span>`;
-      const delTag = m._deleted
-        ? `<span class="chat-deleted-tag">${escapeHtml(t('chat_deleted_tag'))}</span>`
-        : m._modded
-          ? `<span class="chat-deleted-tag">${escapeHtml(t('chat_modded_tag'))}</span>`
-          : '';
+      const delLabel = m._modTag || (m._deleted ? t('chat_mod_tag_deleted') : m._modded ? t('chat_modded_tag') : '');
+      const delTag = (m._deleted || m._modded)
+        ? `<span class="chat-deleted-tag">— ${escapeHtml(delLabel)}</span>`
+        : '';
       const isOwnMsg = Boolean(selfLogin && lowUser === selfLogin);
       row.innerHTML = `${prefix}<span class="chat-text-body">${renderMessageTextWithEmotes(m)}</span>${delTag}`;
       row._chatMsg = m;
@@ -18927,6 +19080,15 @@ function renderChatSettingsDrawer(preserveScroll = true) {
         </div>
         <input id="csCovOpacityRange" type="range" min="0" max="95" value="${Math.round((typeof cc.overlay_opacity === 'number' ? cc.overlay_opacity : 0.58) * 100)}" style="width:110px" />
       </div>
+      <div class="cs-row">
+        <div class="cs-row-main">
+          <span class="cs-row-ico">${Icons.fileText(13)}</span>
+          <div class="cs-lbl">${escapeHtml(t('set_ch_font_family'))}</div>
+        </div>
+        <select id="csChatFontSelect" class="pro-select small" style="max-width:160px">
+          ${buildFontSelectOptionsHtml(cc.font_family || 'inherit', true)}
+        </select>
+      </div>
       <div class="cs-row-col">
         <div class="cs-row-main">
           <span class="cs-row-ico">${Icons.sliders(13)}</span>
@@ -19110,6 +19272,12 @@ function renderChatSettingsDrawer(preserveScroll = true) {
       await persistConfig();
       applyChatPlacement();
     };
+  });
+  $('csChatFontSelect')?.addEventListener('change', async (e) => {
+    e.stopPropagation();
+    cc.font_family = e.target.value || 'inherit';
+    applyChatVisualOptions();
+    await persistConfig();
   });
   drawer.querySelectorAll('[data-cs-fs]').forEach((b) => {
     b.onclick = async (e) => {
@@ -20453,6 +20621,7 @@ function buildSettingsSearchIndex() {
     { key: 'accent', cat: 'general', sub: 'appearance', title: t('set_accent'), desc: t('set_accent_desc'), crumb: crumb('general', 'set_sub_appearance') },
     { key: 'card_density', cat: 'general', sub: 'appearance', title: t('set_card_density'), desc: t('set_card_density_desc'), crumb: crumb('general', 'set_sub_appearance') },
     { key: 'ui_radius', cat: 'general', sub: 'appearance', title: t('set_ui_radius'), desc: t('set_ui_radius_desc'), crumb: crumb('general', 'set_sub_appearance') },
+    { key: 'ui_font', cat: 'general', sub: 'appearance', title: t('set_ui_font'), desc: t('set_ui_font_desc'), crumb: crumb('general', 'set_sub_appearance') },
     { key: 'startup_page', cat: 'general', sub: 'appearance', title: t('set_startup_page'), desc: t('set_startup_page_desc'), crumb: crumb('general', 'set_sub_appearance') },
     { key: 'reduced_motion', cat: 'general', sub: 'appearance', title: t('set_reduced_motion'), desc: t('set_reduced_motion_desc'), crumb: crumb('general', 'set_sub_appearance') },
     { key: 'stream_lang', cat: 'general', sub: 'appearance', title: t('set_stream_lang'), desc: t('set_stream_lang_desc'), crumb: crumb('general', 'set_sub_appearance') },
@@ -20510,6 +20679,7 @@ function buildSettingsSearchIndex() {
     { key: 'ch_font_size', cat: 'chat', sub: 'display', title: t('set_ch_font_size'), desc: t('set_ch_font_size_desc'), crumb: crumb('chat', 'set_sub_chat_display') },
     { key: 'ch_emote_size', cat: 'chat', sub: 'display', title: t('set_ch_emote_size'), desc: t('set_ch_emote_size_desc'), crumb: crumb('chat', 'set_sub_chat_display') },
     { key: 'ch_msg_density', cat: 'chat', sub: 'display', title: t('set_ch_msg_density'), desc: t('set_ch_msg_density_desc'), crumb: crumb('chat', 'set_sub_chat_display') },
+    { key: 'ch_font_family', cat: 'chat', sub: 'display', title: t('set_ch_font_family'), desc: t('set_ch_font_family_desc'), crumb: crumb('chat', 'set_sub_chat_display') },
     { key: 'ch_split', cat: 'chat', sub: 'display', title: t('set_ch_split'), desc: t('set_ch_split_desc'), crumb: crumb('chat', 'set_sub_chat_display') },
     { key: 'ch_colors', cat: 'chat', sub: 'display', title: t('set_ch_colors'), desc: t('set_ch_colors_desc'), crumb: crumb('chat', 'set_sub_chat_display') },
     { key: 'ch_rev', cat: 'chat', sub: 'display', title: t('set_ch_rev'), desc: t('set_ch_rev_desc'), crumb: crumb('chat', 'set_sub_chat_display') },
@@ -20706,6 +20876,16 @@ function renderSettingsPane() {
             <button class="seg-btn ${(c.ui.ui_radius || 'modern') === 'round' ? 'active' : ''}" data-set-radius="round">${escapeHtml(t('radius_round'))}</button>
           </div>`,
           'ui_radius'
+        )}
+        ${settingRow(
+          Icons.fileText(15),
+          'tone-accent',
+          escapeHtml(t('set_ui_font')),
+          escapeHtml(t('set_ui_font_desc')),
+          `<select id="setUiFont" class="pro-select small">
+            ${buildFontSelectOptionsHtml(c.ui.ui_font || 'system', false)}
+          </select>`,
+          'ui_font'
         )}
         ${settingRow(
           Icons.home(15),
@@ -20943,6 +21123,11 @@ function renderSettingsPane() {
     });
     pane.querySelectorAll('[data-set-radius]').forEach((b) => {
       b.onclick = async () => { c.ui.ui_radius = b.dataset.setRadius; await persistConfig(); renderSettingsPane(); };
+    });
+    $('setUiFont')?.addEventListener('change', async (e) => {
+      c.ui.ui_font = e.target.value || 'system';
+      applyThemeFromConfig();
+      await persistConfig();
     });
     $('setStartupPage')?.addEventListener('change', async (e) => {
       c.ui.startup_page = e.target.value;
@@ -22128,6 +22313,16 @@ function renderSettingsPane() {
           'ch_pos'
         )}
         ${settingRow(
+          Icons.fileText(15),
+          'tone-accent',
+          escapeHtml(t('set_ch_font_family')),
+          escapeHtml(t('set_ch_font_family_desc')),
+          `<select id="setChatFont" class="pro-select small">
+            ${buildFontSelectOptionsHtml(c.chat.font_family || 'inherit', true)}
+          </select>`,
+          'ch_font_family'
+        )}
+        ${settingRow(
           Icons.sliders(15),
           'tone-purple',
           escapeHtml(t('set_ch_font_size')),
@@ -22326,6 +22521,11 @@ function renderSettingsPane() {
     $('btnSetChatOvReset')?.addEventListener('click', () => {
       resetChatOverlayPosition();
       showToast(t('cov_pos_reset_toast'));
+    });
+    $('setChatFont')?.addEventListener('change', async (e) => {
+      c.chat.font_family = e.target.value || 'inherit';
+      applyChatVisualOptions();
+      await persistConfig();
     });
     pane.querySelectorAll('[data-chat-pos]').forEach((b) => {
       b.onclick = async () => { c.chat.placement = b.dataset.chatPos; await persistConfig(); applyChatPlacement(); renderSettingsPane(); };
@@ -26581,6 +26781,8 @@ function bindTauriEvents() {
       handleChatDeleteMessage(payload.data);
     } else if (payload.kind === 'ClearUser') {
       handleChatClearUser(payload.data);
+    } else if (payload.kind === 'ClearChatAll') {
+      handleChatClearAll();
     } else if (payload.kind === 'RaidUpdate') {
       showActiveRaidBanner(payload.data, false);
     } else if (payload.kind === 'RaidGo') {
@@ -26800,6 +27002,13 @@ function bindTauriEvents() {
     if (state.activeStream && (state.activeStream.channel_login || '').toLowerCase() === login) {
       parkCurrentMainStreamInPopout({ ...state.activeStream });
     }
+    for (const tb of state.streamTabs || []) {
+      if ((tb.channel_login || '').toLowerCase() === login) {
+        try {
+          tb.iframe?.contentWindow?.__xtraTabApi?.parkInPopout?.(tb.session?.stream || { channel_login: login });
+        } catch (_) {}
+      }
+    }
   });
 
   listen('popout-closed', (ev) => {
@@ -26817,6 +27026,13 @@ function bindTauriEvents() {
         renderPopoutClosedPlaceholder(login);
       }
     }
+    for (const tb of state.streamTabs || []) {
+      if ((tb.channel_login || '').toLowerCase() === login) {
+        try {
+          tb.iframe?.contentWindow?.__xtraTabApi?.onPopoutClosed?.(login);
+        } catch (_) {}
+      }
+    }
     stopProxyChannelIfUnused(login);
   });
 
@@ -26832,6 +27048,16 @@ function bindTauriEvents() {
     if (IS_POPOUT_WINDOW) return;
     const s = ev.payload;
     if (!s || !s.channel_login) return;
+    const low = String(s.channel_login).trim().toLowerCase();
+    const existingTab = (state.streamTabs || []).find((tb) => (tb.channel_login || '').toLowerCase() === low);
+    if (existingTab?.iframe?.contentWindow?.__xtraTabApi?.resumeFromPopout) {
+      state.openPopoutChannels?.delete(low);
+      renderSidebarFollows();
+      renderSidebarRecommended();
+      activateStreamTab(existingTab.id);
+      existingTab.iframe.contentWindow.__xtraTabApi.resumeFromPopout(s, s.id || '');
+      return;
+    }
     if (s.fast_handoff) state._fastHandoffNext = true;
     returnPopoutStreamToMain(s, s.id || '');
   });
@@ -28282,7 +28508,7 @@ function bindEvents() {
     if (IS_POPOUT_ONLY && state.popoutSession?.handoff_from_main && !state.popoutHandoffDone) {
       completePopoutInitialHandoff();
     }
-    if (!IS_POPOUT_WINDOW && state.pendingReturnPopoutId) {
+    if (!IS_POPOUT_ONLY && state.pendingReturnPopoutId) {
       completeReturnFromPopoutHandoff();
     }
     if (IS_TAB_WINDOW) notifyTabMetaToParent(true);
@@ -28657,12 +28883,23 @@ function bindEvents() {
       const targetLogin = (target.channel_login || '').toLowerCase();
       const wasAudioOnly = Boolean(state.audioOnlyMode);
       if (IS_TAB_WINDOW) {
-        getTabParentBridge()?.detachToPopout(TAB_ID, target, {
+        const okTabPop = await getTabParentBridge()?.detachToPopout(TAB_ID, target, {
           withChat: state.popoutChatPlacement !== 'Hidden',
           audioOnly: wasAudioOnly,
           volumePercent: safeVolume(state.config?.player?.volume_percent),
           muted: Boolean(state.userMuted),
         });
+        if (okTabPop !== false) {
+          setTimeout(() => {
+            if (
+              state.activeStream &&
+              (state.activeStream.channel_login || '').toLowerCase() === targetLogin &&
+              !state.popoutParkedChannel
+            ) {
+              parkCurrentMainStreamInPopout(target);
+            }
+          }, 2600);
+        }
         return;
       }
       const ok = await openStreamInNewWindow(target, {
@@ -32417,7 +32654,7 @@ function hidePopoutStagePlaceholder() {
     el.classList.add('hidden');
     el.innerHTML = '';
   }
-  if (wasParked && !IS_POPOUT_WINDOW) {
+  if (wasParked && !IS_POPOUT_ONLY) {
     applyChatPlacement();
   }
 }
@@ -32467,7 +32704,7 @@ function renderPopoutClosedPlaceholder(login) {
     </div>`;
   $('btnPhResumeClosedPopout').onclick = () => {
     hidePopoutStagePlaceholder();
-    openStream(s, { bypassPopoutCheck: true });
+    openStream(s, { bypassPopoutCheck: true, bypassTabCheck: IS_TAB_WINDOW });
   };
 }
 
@@ -32494,6 +32731,7 @@ function parkCurrentMainStreamInPopout(stream) {
   $('watchLayout')?.classList.add('chat-hidden');
   $('btnChatExpandFloat')?.classList.add('hidden');
   renderPopoutStagePlaceholder(stream);
+  if (IS_TAB_WINDOW) notifyTabMetaToParent();
 }
 
 function showStreamParkedInPopout(stream) {
@@ -32587,8 +32825,16 @@ async function returnPopoutStreamToMain(stream, popoutId = '') {
       avatar_url: stream.avatar_url || state.avatarCache?.[login] || '',
       is_live: true,
     },
-    { bypassPopoutCheck: true, keepPopoutPlaceholder: Boolean(targetId) }
+    { bypassPopoutCheck: true, bypassTabCheck: IS_TAB_WINDOW, keepPopoutPlaceholder: Boolean(targetId) }
   );
+  if (IS_TAB_WINDOW) {
+    try { getTabParentBridge()?.onTabPopoutRecalled?.(login); } catch (_) {}
+    if (targetId) {
+      setTimeout(() => {
+        if (state.pendingReturnPopoutId === targetId) completeReturnFromPopoutHandoff();
+      }, 2400);
+    }
+  }
   if (stream.audio_only) {
     setAudioOnlyMode(true);
   }
@@ -32883,6 +33129,10 @@ function initSidebarStreamDropOverlay() {
 
 function initStreamTabsController() {
   if (IS_POPOUT_WINDOW) return;
+  if (!window._xtraCtxBlurBound) {
+    window._xtraCtxBlurBound = true;
+    window.addEventListener('blur', () => hideStreamContextMenu());
+  }
   const bar = $('topbarStreamTabs');
   if (bar && !bar._wheelBound) {
     bar._wheelBound = true;
@@ -32982,15 +33232,30 @@ function initStreamTabsController() {
       }
     },
     detachToPopout: async (tabId, stream, popOpts = {}) => {
-      await closeStreamTab(tabId);
       if (stream && stream.channel_login) {
-        openStreamInNewWindow(stream, {
+        return openStreamInNewWindow(stream, {
           withChat: Boolean(popOpts.withChat),
           audioOnly: Boolean(popOpts.audioOnly),
+          handoffFromMain: true,
           volumePercent: typeof popOpts.volumePercent === 'number' ? popOpts.volumePercent : null,
           muted: typeof popOpts.muted === 'boolean' ? popOpts.muted : null,
         });
       }
+      return false;
+    },
+    onTabPopoutRecalled: (login) => {
+      const low = String(login || '').trim().toLowerCase();
+      if (!low) return;
+      state.openPopoutChannels?.delete(low);
+      state.pausedPopoutChannels?.delete(low);
+      renderSidebarFollows();
+      renderSidebarRecommended();
+    },
+    dismissPopovers: () => {
+      hideStreamContextMenu();
+      $('accountDropdown')?.classList.add('hidden');
+      $('dropsPopover')?.classList.add('hidden');
+      $('whispersPopover')?.classList.add('hidden');
     },
     actionToMain: (tabId, payload = {}) => {
       handleTabActionFromChild({ ...payload, id: payload.id || tabId });

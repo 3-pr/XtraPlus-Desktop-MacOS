@@ -511,6 +511,13 @@ pub struct ChatConfig {
     /// Remember overlay position, size and anchor separately per channel
     #[serde(default)]
     pub overlay_per_channel: bool,
+    /// Chat-only font family preset: "inherit" | "system" | "inter" | "jakarta" | "dmsans" | "jetbrains"
+    #[serde(default = "default_chat_font_family")]
+    pub font_family: String,
+}
+
+fn default_chat_font_family() -> String {
+    "inherit".to_string()
 }
 
 fn default_chat_overlay_opacity() -> f32 {
@@ -617,6 +624,7 @@ impl Default for ChatConfig {
             overlay_bg_color: String::new(),
             overlay_font_size: 0.0,
             overlay_per_channel: false,
+            font_family: default_chat_font_family(),
         }
     }
 }
@@ -709,6 +717,13 @@ pub struct UiConfig {
     /// Automatically download & verify updates in the background without modal popups and install silently on restart/quit (OFF by default; ignored in portable mode)
     #[serde(default)]
     pub auto_update_background: bool,
+    /// UI font family preset: "system" | "inter" | "jakarta" | "dmsans" | "jetbrains"
+    #[serde(default = "default_ui_font")]
+    pub ui_font: String,
+}
+
+fn default_ui_font() -> String {
+    "system".to_string()
 }
 
 fn default_custom_accent_hex() -> String {
@@ -763,6 +778,7 @@ impl Default for UiConfig {
             watch_stats_enabled: true,
             silent_updates: false,
             auto_update_background: false,
+            ui_font: default_ui_font(),
         }
     }
 }

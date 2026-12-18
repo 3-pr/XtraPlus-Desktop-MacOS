@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>XtraPlus Desktop</title>
+  <link rel="stylesheet" href="fonts/fonts.css" />
   <link rel="stylesheet" href="styles.css" />
   <script src="vendor/hls.min.js"></script>
 </head>
@@ -954,11 +955,11 @@
             <button type="button" id="btnMsPickerSearchClear" class="ms-picker-search-clear hidden" data-i18n-title="ep_clear" title="Clear">×</button>
           </form>
           <div class="segmented ms-drawer-tabs" id="msPickerTabs">
-            <button type="button" data-ptab="together" class="seg-btn hidden" id="msPickerTabTogether" data-i18n="together_tab">Ensemble</button>
-            <button type="button" data-ptab="followed" class="seg-btn active" data-i18n="nav_following">Suivis</button>
-            <button type="button" data-ptab="recommended" class="seg-btn" data-i18n="sort_relevance">Recommandés</button>
-            <button type="button" data-ptab="browse" class="seg-btn" data-i18n="nav_browse">Parcourir</button>
-            <button type="button" data-ptab="groups" class="seg-btn" data-i18n="ms_groups">Groupes</button>
+            <button type="button" data-ptab="together" class="seg-btn hidden" id="msPickerTabTogether"><span data-i18n="together_tab">Ensemble</span></button>
+            <button type="button" data-ptab="followed" class="seg-btn active" id="msPickerTabFollowed"><span data-i18n="nav_following">Suivis</span></button>
+            <button type="button" data-ptab="recommended" class="seg-btn" id="msPickerTabRecommended"><span data-i18n="sort_relevance">Recommandés</span></button>
+            <button type="button" data-ptab="browse" class="seg-btn" id="msPickerTabBrowse"><span data-i18n="nav_browse">Parcourir</span></button>
+            <button type="button" data-ptab="groups" class="seg-btn" id="msPickerTabGroups"><span data-i18n="ms_groups_short">Groupes</span></button>
           </div>
         </div>
         <div id="msPickerContextBar" class="ms-picker-context-bar hidden"></div>
@@ -975,12 +976,12 @@
               <button type="button" data-mlay="cinema" class="ms-dl-btn" data-i18n="ms_lay_cinema">Cinéma</button>
             </div>
           </div>
-          <div class="ms-drawer-footer-actions">
+          <div class="ms-drawer-sel-row">
             <span id="msPickerSelCount" class="ms-picker-sel-count">0</span>
-            <div class="toolbar-group">
-              <button type="button" id="btnMsPickerClear" class="btn secondary small" data-i18n="ms_clear_sel">Tout décocher</button>
-              <button type="button" id="btnMsPickerConfirm" class="btn primary small" data-i18n="ms_confirm_sel">Ajouter la sélection</button>
-            </div>
+          </div>
+          <div class="ms-drawer-footer-actions">
+            <button type="button" id="btnMsPickerClear" class="btn secondary small" data-i18n="ms_clear_sel">Tout décocher</button>
+            <button type="button" id="btnMsPickerConfirm" class="btn primary small" data-i18n="ms_confirm_sel">Ajouter la sélection</button>
           </div>
         </div>
       </div>
