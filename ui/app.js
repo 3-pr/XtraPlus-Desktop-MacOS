@@ -507,8 +507,17 @@ function flushVodProgressNow() {
 
 function getViewedVodProgress(videoId) {
   if (!videoId || !Array.isArray(state.viewedVods)) return null;
-  const idStr = String(videoId);
-  return state.viewedVods.find((v) => String(v.id) === idStr && Number(v.position_secs) > 10) || null;
+  if (state._viewedVodsMapSrc !== state.viewedVods || state._viewedVodsMapLen !== state.viewedVods.length) {
+    const map = new Map();
+    for (const v of state.viewedVods) {
+      if (v && v.id != null) map.set(String(v.id), v);
+    }
+    state._viewedVodsMapSrc = state.viewedVods;
+    state._viewedVodsMapLen = state.viewedVods.length;
+    state._viewedVodsMap = map;
+  }
+  const hit = state._viewedVodsMap.get(String(videoId));
+  return hit && Number(hit.position_secs) > 10 ? hit : null;
 }
 
 function fmtQualityLabel(height, frameRate, isSource = false) {
@@ -774,6 +783,7 @@ async function init() {
       setupPopoutTopBar(sess);
     } else if (IS_TAB_WINDOW) {
       initResponsiveLayoutObservers();
+      setupInfiniteScrollObservers();
     }
 
     const tabIntervals = [
@@ -3516,93 +3526,137 @@ async function loadMoreTopGames() {
 }
 
 function setupInfiniteScrollObservers() {
-  const root = document.querySelector('.main-content');
-  let scrollCheckRaf = 0;
-  const checkBottomInfiniteScroll = () => {
-    scrollCheckRaf = 0;
-    if (!root) return;
-    const dist = root.scrollHeight - root.scrollTop - root.clientHeight;
-    if (dist > 520) return;
-    if (state.view === 'home') loadMoreTopStreams();
-    else if (state.view === 'browse' && !state.browseCategory) loadMoreTopGames();
-    else if (state.view === 'browse' && state.browseCategory) loadMoreBrowseCategoryStreams();
-    else if (state.view === 'following' && state.followingTab === 'vods') loadMoreFollowingVods();
-    else if (state.view === 'following' && state.followingTab === 'clips') loadMoreFollowingClips();
-  };
-  window._checkFollowingScrollLoad = () => {
-    if (!scrollCheckRaf) scrollCheckRaf = requestAnimationFrame(checkBottomInfiniteScroll);
-  };
-  const markScrolling = () => {
+  if (window._xtraInfiniteScrollBound) return;
+  window._xtraInfiniteScrollBound = true;
+
+  const markScrollActive = () => {
     state._lastScrollAt = performance.now();
     if (state.cardHoverTimer) {
       clearTimeout(state.cardHoverTimer);
       state.cardHoverTimer = null;
     }
-    if (!scrollCheckRaf) {
-      scrollCheckRaf = requestAnimationFrame(checkBottomInfiniteScroll);
-    }
   };
-  root?.addEventListener('scroll', markScrolling, { passive: true });
-  document.querySelector('.watch-primary')?.addEventListener('scroll', markScrolling, { passive: true });
-  if (root && typeof IntersectionObserver !== 'undefined') {
-    const obs = new IntersectionObserver(
-      (entries) => {
-        for (const entry of entries) {
-          if (!entry.isIntersecting) continue;
-          if (entry.target.id === 'homeScrollSentinel') loadMoreTopStreams();
-          else if (entry.target.id === 'gamesScrollSentinel') loadMoreTopGames();
-          else if (entry.target.id === 'browseCatScrollSentinel') loadMoreBrowseCategoryStreams();
-          else if (entry.target.id === 'followingVodsSentinel') loadMoreFollowingVods();
-          else if (entry.target.id === 'followingClipsSentinel') loadMoreFollowingClips();
-        }
+
+  const bindScrollContainer = (scroller, onNearBottom, sentinelBindings = []) => {
+    if (!scroller) return null;
+    let rafId = 0;
+    const checkNearBottom = () => {
+      rafId = 0;
+      if (!onNearBottom) return;
+      if (scroller.clientHeight <= 0) return;
+      const dist = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+      if (dist <= 520) onNearBottom();
+    };
+    const scheduleCheck = () => {
+      if (onNearBottom && !rafId) {
+        rafId = requestAnimationFrame(checkNearBottom);
+      }
+    };
+    scroller.addEventListener(
+      'scroll',
+      () => {
+        markScrollActive();
+        scheduleCheck();
       },
-      { root, rootMargin: '260px' }
+      { passive: true }
     );
-    ['homeScrollSentinel', 'gamesScrollSentinel', 'browseCatScrollSentinel', 'followingVodsSentinel', 'followingClipsSentinel'].forEach((id) => {
-      const el = $(id);
-      if (el) obs.observe(el);
-    });
-  }
-  const watchRoot = document.querySelector('.watch-primary');
-  const chSent = $('channelVodsSentinel');
-  if (watchRoot && chSent && typeof IntersectionObserver !== 'undefined') {
-    const chObs = new IntersectionObserver(
-      (entries) => {
-        for (const entry of entries) {
-          if (entry.isIntersecting) loadMoreChannelVodsOrClips();
-        }
-      },
-      { root: watchRoot, rootMargin: '260px' }
-    );
-    chObs.observe(chSent);
-  }
-  const mainRoot = document.querySelector('.main-content');
-  const cpSent = $('chProfVodsSentinel');
-  if (mainRoot && cpSent && typeof IntersectionObserver !== 'undefined') {
-    const cpObs = new IntersectionObserver(
-      (entries) => {
-        for (const entry of entries) {
-          if (entry.isIntersecting) loadMoreChannelProfileVodsOrClips();
-        }
-      },
-      { root: mainRoot, rootMargin: '260px' }
-    );
-    cpObs.observe(cpSent);
-  }
-  const tagSent = $('searchTagSentinel');
-  if (mainRoot && tagSent && typeof IntersectionObserver !== 'undefined') {
-    const tagObs = new IntersectionObserver(
-      (entries) => {
-        for (const entry of entries) {
-          if (entry.isIntersecting && typeof window._loadMoreSearchTagStreams === 'function') {
+    if (sentinelBindings.length && typeof IntersectionObserver !== 'undefined') {
+      const cbById = new Map(sentinelBindings);
+      const obs = new IntersectionObserver(
+        (entries) => {
+          for (const entry of entries) {
+            if (!entry.isIntersecting) continue;
+            const fn = cbById.get(entry.target.id);
+            if (typeof fn === 'function') fn();
+          }
+        },
+        { root: scroller, rootMargin: '260px' }
+      );
+      for (const [id] of sentinelBindings) {
+        const el = $(id);
+        if (el) obs.observe(el);
+      }
+    }
+    return scheduleCheck;
+  };
+
+  // Watch view lower tabs (Rediffusions / Temps forts / Clips) — active both in stream tabs & main window
+  bindScrollContainer(
+    document.querySelector('.watch-primary'),
+    () => {
+      if (state.view === 'watch') loadMoreChannelVodsOrClips();
+    },
+    [['channelVodsSentinel', () => loadMoreChannelVodsOrClips()]]
+  );
+
+  if (IS_POPOUT_WINDOW) return;
+
+  // Main window views — bind EVERY real scrollable .view-section (NOT .main-content which has overflow:hidden!)
+  bindScrollContainer($('view-dashboard'), null, []);
+
+  bindScrollContainer(
+    $('view-home'),
+    () => {
+      if (state.view === 'home') loadMoreTopStreams();
+    },
+    [['homeScrollSentinel', () => loadMoreTopStreams()]]
+  );
+
+  bindScrollContainer(
+    $('view-browse'),
+    () => {
+      if (state.view !== 'browse') return;
+      if (!state.browseCategory) loadMoreTopGames();
+      else loadMoreBrowseCategoryStreams();
+    },
+    [
+      ['gamesScrollSentinel', () => loadMoreTopGames()],
+      ['browseCatScrollSentinel', () => loadMoreBrowseCategoryStreams()],
+    ]
+  );
+
+  const triggerFollowingScrollCheck = bindScrollContainer(
+    $('view-following'),
+    () => {
+      if (state.view !== 'following') return;
+      if (state.followingTab === 'vods') loadMoreFollowingVods();
+      else if (state.followingTab === 'clips') loadMoreFollowingClips();
+    },
+    [
+      ['followingVodsSentinel', () => loadMoreFollowingVods()],
+      ['followingClipsSentinel', () => loadMoreFollowingClips()],
+    ]
+  );
+  window._checkFollowingScrollLoad = () => {
+    if (triggerFollowingScrollCheck) triggerFollowingScrollCheck();
+  };
+
+  bindScrollContainer(
+    $('view-channel'),
+    () => {
+      if (state.view === 'channel') loadMoreChannelProfileVodsOrClips();
+    },
+    [['chProfVodsSentinel', () => loadMoreChannelProfileVodsOrClips()]]
+  );
+
+  bindScrollContainer(
+    $('view-search'),
+    () => {
+      if (state.view === 'search' && typeof window._loadMoreSearchTagStreams === 'function') {
+        window._loadMoreSearchTagStreams();
+      }
+    },
+    [
+      [
+        'searchTagSentinel',
+        () => {
+          if (typeof window._loadMoreSearchTagStreams === 'function') {
             window._loadMoreSearchTagStreams();
           }
-        }
-      },
-      { root: mainRoot, rootMargin: '260px' }
-    );
-    tagObs.observe(tagSent);
-  }
+        },
+      ],
+    ]
+  );
 }
 
 async function loadFollowedLive() {
@@ -4929,8 +4983,10 @@ function buildFollowingVodCardEl(v, liveByLogin) {
     <div class="thumb-wrap">
       ${thumbUrl ? `<img class="thumb-img fvod-thumb-img" src="${escapeHtml(thumbUrl)}" data-fallback-av="${escapeHtml(av)}" loading="lazy" decoding="async" alt="" />` : blurredAvatarPlaceholderHtml(av)}
       <div class="thumb-badge-tl"><span class="badge-dark">${viewed && !isWatched ? `${fmtDurationSecs(viewed.position_secs)} / ` : ''}${fmtDurationSecs(dur)}</span></div>
-      <button type="button" class="vod-watched-btn${isWatched ? ' active' : ''}" data-fvod-watch="${escapeHtml(String(v.id))}" title="${escapeHtml(isWatched ? t('fvod_mark_unwatched') : t('fvod_mark_watched'))}">${isWatched ? Icons.check(13) : Icons.eye(13)}</button>
-      ${v.is_sub_only ? `<div class="thumb-badge-tr" style="right:36px"><span class="badge-dark" style="background:rgba(245,158,11,0.94);color:#000">${Icons.lock(11)} Sub</span></div>` : ''}
+      <div class="thumb-badge-tr">
+        ${v.is_sub_only ? `<span class="badge-sub-only">${Icons.lock(11)} Sub</span>` : ''}
+        <button type="button" class="vod-watched-btn${isWatched ? ' active' : ''}" data-fvod-watch="${escapeHtml(String(v.id))}" title="${escapeHtml(isWatched ? t('fvod_mark_unwatched') : t('fvod_mark_watched'))}">${isWatched ? Icons.check(12) : Icons.eye(12)}</button>
+      </div>
       ${v.view_count ? `<div class="thumb-badge-bl"><span class="badge-dark">${escapeHtml(t('unit_views', { n: fmtCompact(v.view_count) }))}</span></div>` : ''}
       ${ago ? `<div class="thumb-badge-br"><span class="badge-dark">${escapeHtml(ago)}</span></div>` : ''}
       ${resumePct > 0 ? `<div class="vod-resume-bar"><div class="vod-resume-fill" style="width:${resumePct.toFixed(1)}%"></div></div>` : ''}
@@ -4991,7 +5047,7 @@ function renderFollowingVodsGrid(appendOnly = false) {
     }
   }
 
-  // Populate channel dropdown cleanly preserving current selection
+  // Populate channel dropdown cleanly preserving current selection (skip DOM rebuild if unchanged!)
   const chSel = $('followingVodChannel');
   if (chSel) {
     const chMap = new Map();
@@ -5000,11 +5056,15 @@ function renderFollowingVodsGrid(appendOnly = false) {
       if (low && !chMap.has(low)) chMap.set(low, v.channel_name || v.channel_login);
     }
     const entries = Array.from(chMap.entries()).sort((a, b) => a[1].localeCompare(b[1]));
-    const curVal = chFilter;
-    chSel.innerHTML =
-      `<option value="all">${escapeHtml(t('fvod_all_channels'))}</option>` +
-      entries.map(([low, name]) => `<option value="${escapeHtml(low)}">${escapeHtml(name)}</option>`).join('');
-    chSel.value = chMap.has(curVal) ? curVal : 'all';
+    const chSig = `${t('fvod_all_channels')}|${entries.map(([low, name]) => `${low}:${name}`).join('|')}`;
+    if (chSel.dataset.chSig !== chSig) {
+      chSel.innerHTML =
+        `<option value="all">${escapeHtml(t('fvod_all_channels'))}</option>` +
+        entries.map(([low, name]) => `<option value="${escapeHtml(low)}">${escapeHtml(name)}</option>`).join('');
+      chSel.dataset.chSig = chSig;
+    }
+    const targetVal = chMap.has(chFilter) ? chFilter : 'all';
+    if (chSel.value !== targetVal) chSel.value = targetVal;
   }
 
   let filtered = all.filter((v) => {
@@ -10592,8 +10652,10 @@ function buildChannelVodCardEl(v, avatar) {
     <div class="thumb-wrap">
       ${thumbHtml}
       <div class="thumb-badge-tl"><span class="badge-dark vod-dur-badge">${viewed ? `${fmtDurationSecs(viewed.position_secs)} / ` : ''}${fmtDurationSecs(v.length_seconds)}</span></div>
-      ${v.is_sub_only ? `<div class="thumb-badge-tr" ${viewed ? 'style="right:36px"' : ''}><span class="badge-dark" style="background:rgba(245,158,11,0.94);color:#000">${Icons.lock(11)} Sub</span></div>` : ''}
-      ${viewed ? `<button type="button" class="cw-remove-btn" data-vod-rm="${escapeHtml(String(v.id))}" title="${escapeHtml(t('vod_rm_progress_tip'))}">${Icons.x(13)}</button>` : ''}
+      ${v.is_sub_only || viewed ? `<div class="thumb-badge-tr">
+        ${v.is_sub_only ? `<span class="badge-sub-only">${Icons.lock(11)} Sub</span>` : ''}
+        ${viewed ? `<button type="button" class="cw-remove-btn" data-vod-rm="${escapeHtml(String(v.id))}" title="${escapeHtml(t('vod_rm_progress_tip'))}">${Icons.x(12)}</button>` : ''}
+      </div>` : ''}
       <div class="thumb-badge-bl"><span class="badge-dark">${escapeHtml(t('views_count', { n: fmtCompact(v.view_count) }))}</span></div>
       ${ago ? `<div class="thumb-badge-br"><span class="badge-dark">${escapeHtml(ago)}</span></div>` : ''}
       ${resumePct > 0 ? `<div class="vod-resume-bar"><div class="vod-resume-fill" style="width:${resumePct.toFixed(1)}%"></div></div>` : ''}
@@ -31552,7 +31614,7 @@ function renderHomeDashboardDom() {
               <div class="thumb-wrap">
                 ${thumbUrl ? `<img class="thumb-img dash-vod-img" src="${escapeHtml(thumbUrl)}" data-fallback-av="${escapeHtml(av)}" loading="lazy" decoding="async" alt="" />` : blurredAvatarPlaceholderHtml(av)}
                 <div class="thumb-badge-tl"><span class="badge-dark">${viewed ? `${fmtDurationSecs(viewed.position_secs)} / ` : ''}${fmtDurationSecs(dur)}</span></div>
-                ${v.is_sub_only ? `<div class="thumb-badge-tr"><span class="badge-dark" style="background:rgba(245,158,11,0.94);color:#000">${Icons.lock(11)} Sub</span></div>` : ''}
+                ${v.is_sub_only ? `<div class="thumb-badge-tr"><span class="badge-sub-only">${Icons.lock(11)} Sub</span></div>` : ''}
                 ${v.view_count ? `<div class="thumb-badge-bl"><span class="badge-dark">${escapeHtml(t('unit_views', { n: fmtCompact(v.view_count) }))}</span></div>` : ''}
                 ${ago ? `<div class="thumb-badge-br"><span class="badge-dark">${escapeHtml(ago)}</span></div>` : ''}
                 ${resumePct > 0 ? `<div class="vod-resume-bar"><div class="vod-resume-fill" style="width:${resumePct.toFixed(1)}%"></div></div>` : ''}
