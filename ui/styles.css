@@ -13866,6 +13866,16 @@ html[data-theme="light"] .stream-tab-pill.is-dragging-tab {
   align-items: center;
   justify-content: center;
 }
+.stream-tab-ms-ico {
+  width: 18px;
+  height: 18px;
+  border-radius: 5px;
+  background: rgba(var(--accent-rgb), 0.2);
+  color: var(--accent-light);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
 .stream-tab-avatar {
   width: 18px;
   height: 18px;
@@ -14020,7 +14030,6 @@ html.is-tab-theatre .stream-tabs-stage {
 html.is-tab-window .topbar,
 html.is-tab-window #sidebar,
 html.is-tab-window #miniPlayerDock,
-html.is-tab-window #msInlineBar,
 html.is-tab-window #popoutStageTopBar,
 html.is-tab-window #streamTabsStage {
   display: none !important;

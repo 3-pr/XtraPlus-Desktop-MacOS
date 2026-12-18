@@ -30854,10 +30854,11 @@ function bindEvents() {
     clearTimeout(msPickerSearchTimer);
     await runMsPickerSearch($('msPickerSearchInput').value);
   };
-  $('btnMsGroupsMenu').onclick = (e) => {
+  $('btnMsGroupsMenu').onclick = async (e) => {
     e.stopPropagation();
     const pop = $('msGroupsPopover');
     if (pop.classList.contains('hidden')) {
+      await loadMultiGroups().catch(() => {});
       renderMsGroupsPopover();
       pop.classList.remove('hidden');
     } else {
@@ -33009,6 +33010,7 @@ function notifyTabMetaToParent(isFirstFrame = false) {
         login: String(p.login).toLowerCase(),
         playing: Boolean(p.videoEl && !p.videoEl.paused && !p.videoEl.ended),
       })),
+    ms_active: Boolean(state.msActive),
     ms_tiles: state.msActive
       ? (state.msTiles || [])
           .filter((t) => t && t.login)
@@ -33016,6 +33018,7 @@ function notifyTabMetaToParent(isFirstFrame = false) {
             const tv = t.isPrimary ? $('mainVideo') : t.videoEl;
             return {
               login: String(t.login).toLowerCase(),
+              name: t.name || t.login,
               playing: Boolean(tv && !tv.paused && !tv.ended),
             };
           })
@@ -33259,8 +33262,15 @@ function initStreamTabsController() {
       if (Array.isArray(patch.pip_overlays)) {
         tb.pip_overlays = patch.pip_overlays;
       }
+      if (typeof patch.ms_active === 'boolean' && Boolean(tb.ms_active) !== patch.ms_active) {
+        tb.ms_active = patch.ms_active;
+        uiChanged = true;
+      }
       if (Array.isArray(patch.ms_tiles)) {
+        const prevSig = (tb.ms_tiles || []).map((x) => x.login).join(',');
+        const nextSig = patch.ms_tiles.map((x) => x.login).join(',');
         tb.ms_tiles = patch.ms_tiles;
+        if (prevSig !== nextSig) uiChanged = true;
       }
       if (patch.firstFrame && state.pendingReturnPopoutId) {
         completeReturnFromPopoutHandoff();
@@ -33699,21 +33709,28 @@ function renderTopbarStreamTabs() {
     pill.dataset.tabId = entry.id;
     pill.setAttribute('role', 'tab');
     pill.setAttribute('aria-selected', isActive ? 'true' : 'false');
-    pill.title = entry.game_name
-      ? `${entry.channel_name} — ${entry.game_name}`
-      : entry.channel_name;
+    const isMulti = Boolean(entry.ms_active && Array.isArray(entry.ms_tiles) && entry.ms_tiles.length > 0);
+    const msNames = isMulti ? entry.ms_tiles.map((x) => x.name || x.login).filter(Boolean).join(', ') : '';
+    const tabLabel = isMulti
+      ? `${t('nav_multistream')} (${entry.ms_tiles.length})`
+      : (entry.channel_name || entry.channel_login);
+    pill.title = isMulti
+      ? (msNames ? `${tabLabel} — ${msNames}` : tabLabel)
+      : (entry.game_name ? `${entry.channel_name} — ${entry.game_name}` : entry.channel_name);
 
     const avUrl = entry.avatar_url || state.avatarCache?.[entry.channel_login] || '';
     const initial = (entry.channel_name || entry.channel_login || '?').slice(0, 1);
-    const avHtml = avUrl
-      ? `<img class="stream-tab-avatar" src="${escapeHtml(avUrl)}" alt="" />`
-      : `<span class="stream-tab-avatar-fallback">${escapeHtml(initial)}</span>`;
+    const avHtml = isMulti
+      ? `<span class="stream-tab-ms-ico">${Icons.grid(12)}</span>`
+      : avUrl
+        ? `<img class="stream-tab-avatar" src="${escapeHtml(avUrl)}" alt="" />`
+        : `<span class="stream-tab-avatar-fallback">${escapeHtml(initial)}</span>`;
     const audioIcon = entry.muted ? Icons.volumeOff(12) : Icons.volume(12);
     const audioTitle = entry.muted ? t('tab_unmute') : t('tab_mute');
 
     pill.innerHTML = `
-      <span class="stream-tab-avatar-wrap">${avHtml}${entry.is_live === false || entry.is_vod ? '' : '<span class="stream-tab-live-dot"></span>'}</span>
-      <span class="stream-tab-name">${escapeHtml(entry.channel_name || entry.channel_login)}</span>
+      <span class="stream-tab-avatar-wrap">${avHtml}${isMulti || entry.is_live === false || entry.is_vod ? '' : '<span class="stream-tab-live-dot"></span>'}</span>
+      <span class="stream-tab-name">${escapeHtml(tabLabel)}</span>
       <span class="stream-tab-actions">
         <button type="button" class="stream-tab-btn ${entry.muted ? 'is-muted' : 'is-audio-live'}" data-tab-mute="1" title="${escapeHtml(audioTitle)}">${audioIcon}</button>
         <button type="button" class="stream-tab-btn is-close" data-tab-close="1" title="${escapeHtml(t('tab_close'))}">${Icons.x(11)}</button>
