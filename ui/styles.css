@@ -4731,6 +4731,7 @@ html[data-theme="light"] .meta-badge.muted {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  overflow-anchor: none;
   padding: 4px 0 8px;
   user-select: text;
   contain: strict;

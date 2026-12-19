@@ -239,8 +239,11 @@ const state = {
   chatInputHistIdx: -1,
   chatHoverPaused: false,
   chatManualScrollPaused: false,
+  chatScrollbarDragging: false,
   chatForceResumedWhileHover: false,
   chatPausedUnreadCount: 0,
+  chatPausedBuffer: [],
+  chatLastScrollTop: 0,
   liveSessionChatArchive: [], // In-memory live messages { ...msg, offset_ms } for local DVR fallback when VODs are disabled
   chatReplay: {
     active: false,
@@ -11885,34 +11888,158 @@ function removeMultiTile(idx) {
   const tile = state.msTiles[idx];
   if (!tile) return;
   clearTimeout(tile.osdTimer);
+  clearTimeout(tile.flashTimer);
+  clearTimeout(tile.volSaveTimer);
   detachMultiTilePlaySync(tile);
 
+  const prevFocusTile = state.msTiles[state.msFocusIndex];
+  const prevAudioTile = state.msTiles[state.msAudioIndex];
+  const removedLogin = (tile.login || '').toLowerCase();
+
   if (tile.isPrimary) {
-    // Removing primary tile: if other tiles remain, exit Multi-Stream and switch solo to first remaining tile
-    const next = state.msTiles.find((x, k) => k !== idx);
-    if (next) {
-      state.msAudioIndex = state.msTiles.indexOf(next);
-      exitMultiStream(true);
-    } else {
-      exitMultiStream(false);
+    // If <= 1 other stream remains, exit Multi-Stream and switch solo to that remaining stream
+    if (state.msTiles.length <= 2) {
+      const next = state.msTiles.find((x, k) => k !== idx);
+      if (next) {
+        state.msAudioIndex = state.msTiles.indexOf(next);
+        exitMultiStream(true);
+      } else {
+        exitMultiStream(false);
+      }
+      return;
     }
+
+    // >= 2 other streams remain: promote the first remaining stream into the primary slot
+    // and stay in Multi-Stream instead of kicking the user out to solo mode!
+    const promotedIdx = state.msTiles.findIndex((x, k) => k !== idx);
+    const promoted = state.msTiles[promotedIdx];
+    if (!promoted) {
+      exitMultiStream(false);
+      return;
+    }
+
+    clearTimeout(promoted.osdTimer);
+    clearTimeout(promoted.flashTimer);
+    clearTimeout(promoted.volSaveTimer);
+    detachMultiTilePlaySync(promoted);
+    flushSecondaryWatchStatsForItem(promoted);
+    if (promoted.hls) {
+      try { promoted.hls.destroy(); } catch (_) {}
+      promoted.hls = null;
+    }
+
+    // Transfer promoted stream identity & audio settings onto the primary tile (keeping #mainVideo)
+    tile.login = promoted.login;
+    tile.name = promoted.name;
+    tile.channelId = promoted.channelId;
+    tile.gameName = promoted.gameName;
+    tile.avatarUrl = promoted.avatarUrl;
+    tile.volume = promoted.volume;
+    tile.muted = promoted.muted;
+    tile.paused = false;
+    tile.primaryReplaced = true;
+    tile.videoEl = $('mainVideo');
+
+    // Preserve exact visual tile order regardless of prior drag-reorder
+    state.msTiles[promotedIdx] = tile;
+    state.msTiles.splice(idx, 1);
+
+    const newPrimaryIdx = state.msTiles.indexOf(tile);
+    const audioWasRemoved = prevAudioTile === tile;
+    state.msFocusIndex =
+      prevFocusTile === tile || prevFocusTile === promoted
+        ? newPrimaryIdx
+        : Math.max(0, state.msTiles.indexOf(prevFocusTile));
+    state.msAudioIndex =
+      prevAudioTile === tile || prevAudioTile === promoted
+        ? newPrimaryIdx
+        : Math.max(0, state.msTiles.indexOf(prevAudioTile));
+
+    if (audioWasRemoved) {
+      const nextAudioTile = state.msTiles[state.msAudioIndex];
+      if (nextAudioTile) nextAudioTile.muted = false;
+    }
+
+    // Immediately stop old primary stream (even if offline) and release its proxy channel
+    if (state.hls) {
+      try { state.hls.destroy(); } catch (_) {}
+      state.hls = null;
+    }
+    state.isChannelOffline = false;
+    const mainVid = $('mainVideo');
+    if (mainVid) {
+      try { mainVid.pause(); } catch (_) {}
+      mainVid.muted = Boolean(tile.muted);
+      mainVid.removeAttribute('src');
+      mainVid.load();
+    }
+    state.activeStream = {
+      ...(state.activeStream || {}),
+      channel_login: tile.login,
+      channel_name: tile.name,
+      channel_id: tile.channelId || '',
+      game_name: tile.gameName || '',
+      avatar_url: tile.avatarUrl || '',
+    };
+    if (removedLogin && removedLogin !== tile.login) {
+      stopProxyChannelIfUnused(removedLogin);
+    }
+
+    renderIntegratedMultiStream();
+    syncDiscordRichPresence(true);
+    if (IS_TAB_WINDOW) notifyTabMetaToParent();
+
+    const activeAudioTile = state.msTiles[state.msAudioIndex] || tile;
+    if (removedLogin && state.chatChannelLogin === removedLogin && activeAudioTile?.login) {
+      connectChatTo(activeAudioTile.login, activeAudioTile.channelId || '', activeAudioTile.name || activeAudioTile.login);
+    }
+
+    const promotedLogin = tile.login;
+    invoke('resolve_live_url', { channel: promotedLogin, sliding: false })
+      .then((url) => {
+        if (!state.msActive || !state.msTiles.includes(tile) || tile.login !== promotedLogin) return;
+        startHlsPlayback(url, false);
+        const syncPromotedAudio = () => {
+          if (!state.msActive || !state.msTiles.includes(tile) || tile.login !== promotedLogin) return;
+          const el = $('msGrid')?.querySelector(`.ms-tile[data-login="${CSS.escape(promotedLogin)}"]`);
+          applyTileAudio(tile, el, false, false);
+        };
+        syncPromotedAudio();
+        $('mainVideo')?.addEventListener('playing', syncPromotedAudio, { once: true });
+      })
+      .catch((e) => {
+        diagLog('HLS', `[ms] Erreur promotion tuile principale ${promotedLogin}: ${e}`, 'WARN');
+      });
     return;
   }
 
   if (tile.hls) {
-    tile.hls.destroy();
+    try { tile.hls.destroy(); } catch (_) {}
     tile.hls = null;
   }
   flushSecondaryWatchStatsForItem(tile);
   state.msTiles.splice(idx, 1);
   stopProxyChannelIfUnused(tile.login);
-  if (state.msFocusIndex >= state.msTiles.length) state.msFocusIndex = 0;
-  if (state.msAudioIndex >= state.msTiles.length) state.msAudioIndex = 0;
+
+  const audioWasRemoved = prevAudioTile === tile;
+  state.msFocusIndex =
+    prevFocusTile === tile ? 0 : Math.max(0, state.msTiles.indexOf(prevFocusTile));
+  state.msAudioIndex =
+    audioWasRemoved ? 0 : Math.max(0, state.msTiles.indexOf(prevAudioTile));
+
   if (state.msTiles.length <= 1) {
     exitMultiStream(true);
   } else {
+    if (audioWasRemoved && state.msTiles[state.msAudioIndex]) {
+      state.msTiles[state.msAudioIndex].muted = false;
+    }
     renderIntegratedMultiStream();
+    syncDiscordRichPresence(true);
     if (IS_TAB_WINDOW) notifyTabMetaToParent();
+    const activeAudioTile = state.msTiles[state.msAudioIndex];
+    if (removedLogin && state.chatChannelLogin === removedLogin && activeAudioTile?.login) {
+      connectChatTo(activeAudioTile.login, activeAudioTile.channelId || '', activeAudioTile.name || activeAudioTile.login);
+    }
   }
 }
 
@@ -14009,8 +14136,11 @@ function connectChatTo(login, channelId, displayName) {
   state.chatRowParity = 0;
   state.chatHoverPaused = false;
   state.chatManualScrollPaused = false;
+  state.chatScrollbarDragging = false;
   state.chatForceResumedWhileHover = false;
   state.chatPausedUnreadCount = 0;
+  state.chatPausedBuffer = [];
+  state.chatLastScrollTop = 0;
   clearActiveRaidBanner();
   state.thirdPartyEmotes = {};
   state.chatBadges = {};
@@ -14213,8 +14343,13 @@ function clearChatReplayUiMessages() {
   state.chatLastSpamNorm = '';
   state.chatLastSpamRow = null;
   state.chatLastSpamCount = 1;
+  state.chatHoverPaused = false;
   state.chatManualScrollPaused = false;
+  state.chatScrollbarDragging = false;
+  state.chatForceResumedWhileHover = false;
   state.chatPausedUnreadCount = 0;
+  state.chatPausedBuffer = [];
+  state.chatLastScrollTop = 0;
   const box = $('chatMessages');
   if (box) box.innerHTML = '';
   $('btnChatResumeScroll')?.classList.add('hidden');
@@ -18033,14 +18168,26 @@ function appendChatModActionRow(text) {
   if (!text || state.config?.chat?.hide_system_notices) return;
   const container = $('chatMessages');
   if (!container) return;
-  const nearBottom = container.scrollHeight - container.scrollTop - container.clientHeight < 64;
+  if (isChatScrollPaused()) {
+    state.chatPausedBuffer.push({ is_notice: true, _modActionRow: true, text });
+    if (state.chatPausedBuffer.length > 300) {
+      state.chatPausedBuffer.splice(0, state.chatPausedBuffer.length - 300);
+    }
+    state.chatPausedUnreadCount = (state.chatPausedUnreadCount || 0) + 1;
+    syncChatResumePill();
+    return;
+  }
+  state.chatProgrammaticScrollUntil = performance.now() + 260;
   const row = document.createElement('div');
   row.className = 'chat-row chat-mod-action';
   row.textContent = text;
   container.appendChild(row);
-  if (nearBottom && !state.chatPaused) {
-    container.scrollTop = container.scrollHeight;
+  while (container.children.length > 150) {
+    const removed = container.firstChild;
+    if (removed && state._chatHoverBarTarget === removed) hideChatRowHoverBar();
+    container.removeChild(removed);
   }
+  scrollChatToEdge(container);
 }
 
 function handleChatDeleteMessage(payload) {
@@ -18051,6 +18198,17 @@ function handleChatDeleteMessage(payload) {
   let resolvedName = login;
   if (state.chatRecentMsgs?.length) {
     for (const m of state.chatRecentMsgs) {
+      if (m.id === msgId) {
+        m._deleted = true;
+        m._modTag = tagText;
+        if (!resolvedName && (m.sender_display || m.sender_login)) {
+          resolvedName = m.sender_display || m.sender_login;
+        }
+      }
+    }
+  }
+  if (state.chatPausedBuffer?.length) {
+    for (const m of state.chatPausedBuffer) {
       if (m.id === msgId) {
         m._deleted = true;
         m._modTag = tagText;
@@ -18102,6 +18260,15 @@ function handleChatClearUser(payload) {
       }
     }
   }
+  if (state.chatPausedBuffer?.length) {
+    for (const m of state.chatPausedBuffer) {
+      if ((m.sender_login || '').toLowerCase() === low) {
+        m._modded = true;
+        m._modTag = tagText;
+        if (m.sender_display) displayUser = m.sender_display;
+      }
+    }
+  }
   $('chatMessages')?.querySelectorAll(`.chat-row[data-user="${CSS.escape(low)}"]`).forEach((row) => {
     if (state.config.chat.show_deleted_messages) {
       row.classList.add('deleted');
@@ -18127,6 +18294,12 @@ function handleChatClearAll() {
   const tagText = t('chat_mod_tag_cleared');
   if (state.chatRecentMsgs?.length) {
     for (const m of state.chatRecentMsgs) {
+      m._modded = true;
+      if (!m._modTag) m._modTag = tagText;
+    }
+  }
+  if (state.chatPausedBuffer?.length) {
+    for (const m of state.chatPausedBuffer) {
       m._modded = true;
       if (!m._modTag) m._modTag = tagText;
     }
@@ -18328,6 +18501,31 @@ function renderMessageTextWithEmotes(msg) {
   return html;
 }
 
+function isChatScrollPaused() {
+  return Boolean(state.chatHoverPaused || state.chatManualScrollPaused || state.chatScrollbarDragging);
+}
+
+function getChatDistFromEdge(box) {
+  if (!box) return 0;
+  const reversed = Boolean(state.config?.chat?.reverse_order);
+  return reversed
+    ? Math.abs(box.scrollTop)
+    : Math.max(0, box.scrollHeight - box.scrollTop - box.clientHeight);
+}
+
+function isChatAtEdge(box, tolerance = 20) {
+  if (!box || box.scrollHeight <= box.clientHeight + 2) return true;
+  return getChatDistFromEdge(box) <= tolerance;
+}
+
+function scrollChatToEdge(box) {
+  if (!box) return;
+  state.chatProgrammaticScrollUntil = performance.now() + 260;
+  const reversed = Boolean(state.config?.chat?.reverse_order);
+  box.scrollTop = reversed ? 0 : box.scrollHeight;
+  state.chatLastScrollTop = box.scrollTop;
+}
+
 function syncChatResumePill() {
   const resumePill = $('btnChatResumeScroll');
   if (!resumePill) return;
@@ -18349,17 +18547,20 @@ function resumeChatScrollToEdge(fromButtonClick = false) {
   const chatBox = $('chatMessages');
   state.chatHoverPaused = false;
   state.chatManualScrollPaused = false;
+  state.chatScrollbarDragging = false;
   state.chatPausedUnreadCount = 0;
   if (fromButtonClick) state.chatForceResumedWhileHover = true;
-  if (chatBox) {
+  const buffered = state.chatPausedBuffer.length ? state.chatPausedBuffer.splice(0) : [];
+  if (buffered.length) {
+    renderChatMessageBatch(buffered.slice(-150), { isRerender: false, fromPausedBuffer: true });
+  } else if (chatBox) {
+    state.chatProgrammaticScrollUntil = performance.now() + 260;
     while (chatBox.children.length > 150) {
       const removed = chatBox.firstChild;
       if (removed && state._chatHoverBarTarget === removed) hideChatRowHoverBar();
       chatBox.removeChild(removed);
     }
-    state.chatProgrammaticScrollUntil = Date.now() + 300;
-    const reversed = Boolean(state.config?.chat?.reverse_order);
-    chatBox.scrollTop = reversed ? 0 : chatBox.scrollHeight;
+    scrollChatToEdge(chatBox);
   }
   syncChatResumePill();
 }
@@ -18370,14 +18571,19 @@ function reconcileChatHoverPause() {
   const hoverBar = $('chatRowHoverBar');
   if (!chatBox) return;
   const mode = state.config?.chat?.hover_pause_mode || 'leave';
-  if (mode === 'off') {
+  if (mode !== 'leave') {
     state.chatForceResumedWhileHover = false;
     if (state.chatHoverPaused) {
       state.chatHoverPaused = false;
-      syncChatResumePill();
+      if (!state.chatManualScrollPaused && !state.chatScrollbarDragging) {
+        resumeChatScrollToEdge(false);
+      } else {
+        syncChatResumePill();
+      }
     }
     return;
   }
+  if (state.chatScrollbarDragging) return;
   const hovering =
     chatBox.matches(':hover') ||
     Boolean(resumePill && resumePill.matches(':hover')) ||
@@ -18386,11 +18592,7 @@ function reconcileChatHoverPause() {
     state.chatForceResumedWhileHover = false;
     if (state.chatHoverPaused) {
       state.chatHoverPaused = false;
-      if (mode === 'leave') {
-        // "Reprendre en sortant": always resume cleanly when cursor leaves chat
-        resumeChatScrollToEdge(false);
-      } else if (!state.chatManualScrollPaused) {
-        // "Garder si molette": user did NOT scroll up with mouse wheel -> resume immediately!
+      if (!state.chatManualScrollPaused) {
         resumeChatScrollToEdge(false);
       } else {
         syncChatResumePill();
@@ -18538,6 +18740,7 @@ function recordChatThreadAndLookup(m, threadRootId) {
 
 function renderChatMessageBatch(batch, opts = {}) {
   const isRerender = Boolean(opts.isRerender);
+  const fromPausedBuffer = Boolean(opts.fromPausedBuffer);
   const cc = state.config.chat;
   const box = $('chatMessages');
   if (!box || !batch.length) return;
@@ -18548,7 +18751,7 @@ function renderChatMessageBatch(batch, opts = {}) {
 
   // Skip all DOM creation, layout, and animated emote decoding when chat is hidden or window is minimized
   if (!isChatPanelVisible() || document.hidden) {
-    if (!isRerender) {
+    if (!isRerender && !fromPausedBuffer) {
       for (const m of batch) {
         state.chatRecentMsgs.push(m);
         if (state.chatRecentMsgs.length > 150) {
@@ -18586,6 +18789,55 @@ function renderChatMessageBatch(batch, opts = {}) {
     return;
   }
 
+  // While user paused scroll (wheel, scrollbar drag, middle-click, hover), freeze the DOM completely
+  // and queue incoming messages in memory so reading position NEVER shifts or loses messages!
+  if (!isRerender && !fromPausedBuffer && isChatScrollPaused()) {
+    let newlyQueued = 0;
+    for (const m of batch) {
+      state.chatRecentMsgs.push(m);
+      if (state.chatRecentMsgs.length > 150) {
+        state.chatRecentMsgs.splice(0, state.chatRecentMsgs.length - 150);
+      }
+      if (m.is_notice) {
+        if (m.notice_msg_id && CHAT_REJECTION_NOTICE_IDS.has(m.notice_msg_id)) {
+          if (state.lastLocalEcho && Date.now() - state.lastLocalEcho.sentAt < 4000) {
+            const ghostId = state.lastLocalEcho.id;
+            state.lastLocalEcho = null;
+            state.chatRecentMsgs = state.chatRecentMsgs.filter((x) => x.id !== ghostId);
+            box.querySelector(`.chat-row[data-msgid="${CSS.escape(ghostId)}"]`)?.remove();
+          }
+          if (m.notice_msg_id === 'msg_subsonly') showChatRestrictionCard('subs');
+          else if (m.notice_msg_id === 'msg_followersonly' || m.notice_msg_id === 'msg_followersonly_zero') showChatRestrictionCard('followers');
+          else showChatRestrictionCard('other', m.text);
+        }
+      } else {
+        const threadRootId = m.reply_thread_parent_msg_id || m.reply_parent_msg_id || m.id || '';
+        recordChatThreadAndLookup(m, threadRootId);
+        if (!state.chatReplay?.active && cc.sound_on_mention && !m._isLocalEcho) {
+          const lowUser = (m.sender_login || '').toLowerCase();
+          const lowText = (m.text || '').toLowerCase();
+          const isDirectMention =
+            Boolean(selfLogin) &&
+            lowUser !== selfLogin &&
+            (lowText.includes(`@${selfLogin}`) ||
+              (m.reply_parent_user && m.reply_parent_user.toLowerCase() === selfLogin));
+          const isCustomHl = customKws.some((kw) => lowText.includes(kw));
+          if (isDirectMention || isCustomHl) playMentionChime();
+        }
+      }
+      state.chatPausedBuffer.push(m);
+      newlyQueued++;
+    }
+    if (state.chatPausedBuffer.length > 300) {
+      state.chatPausedBuffer.splice(0, state.chatPausedBuffer.length - 300);
+    }
+    if (newlyQueued > 0) {
+      state.chatPausedUnreadCount = (state.chatPausedUnreadCount || 0) + newlyQueued;
+      syncChatResumePill();
+    }
+    return;
+  }
+
   box.querySelector('.chat-replay-empty')?.remove();
 
   const frag = document.createDocumentFragment();
@@ -18596,7 +18848,15 @@ function renderChatMessageBatch(batch, opts = {}) {
   const hasLoadedBadges = state.chatBadgesLoaded && !Object.keys(state.chatBadges).length;
 
   for (const m of batch) {
-    if (!isRerender) {
+    if (m._modActionRow) {
+      if (cc.hide_system_notices) continue;
+      const modRow = document.createElement('div');
+      modRow.className = 'chat-row chat-mod-action';
+      modRow.textContent = m.text || '';
+      frag.appendChild(modRow);
+      continue;
+    }
+    if (!isRerender && !fromPausedBuffer) {
       state.chatRecentMsgs.push(m);
       if (state.chatRecentMsgs.length > 150) {
         state.chatRecentMsgs.splice(0, state.chatRecentMsgs.length - 150);
@@ -18749,13 +19009,13 @@ function renderChatMessageBatch(batch, opts = {}) {
       if (isCustomHl && !(isDirectMention && cc.highlight_mentions_red !== false) && cc.highlight_color) {
         row.style.borderLeftColor = cc.highlight_color;
       }
-      if (!isRerender && !state.chatReplay?.active && (isDirectMention || isCustomHl) && cc.sound_on_mention && !m._isLocalEcho) {
+      if (!isRerender && !fromPausedBuffer && !state.chatReplay?.active && (isDirectMention || isCustomHl) && cc.sound_on_mention && !m._isLocalEcho) {
         playMentionChime();
       }
 
       // Track message & isolated conversation thread (Twitch-Guard style: zero duplicates, zero branch mixing!)
       const threadRootId = m.reply_thread_parent_msg_id || m.reply_parent_msg_id || m.id || '';
-      if (!isRerender) {
+      if (!isRerender && !fromPausedBuffer) {
         recordChatThreadAndLookup(m, threadRootId);
       }
 
@@ -18827,30 +19087,19 @@ function renderChatMessageBatch(batch, opts = {}) {
     frag.appendChild(row);
   }
 
-  const addedCount = frag.childNodes.length;
+  state.chatProgrammaticScrollUntil = performance.now() + 260;
   box.appendChild(frag);
-  const isPaused = !isRerender && Boolean(state.chatHoverPaused || state.chatManualScrollPaused);
-  const maxDomRows = isPaused ? 300 : 150;
-  while (box.children.length > maxDomRows) {
+  while (box.children.length > 150) {
     const removed = box.firstChild;
     if (removed && state._chatHoverBarTarget === removed) hideChatRowHoverBar();
     box.removeChild(removed);
   }
   if (isRerender) {
-    state.chatProgrammaticScrollUntil = Date.now() + 250;
-    const reversed = Boolean(state.config?.chat?.reverse_order);
-    box.scrollTop = reversed ? 0 : box.scrollHeight;
+    scrollChatToEdge(box);
     return;
   }
-  if (!state.chatHoverPaused && !state.chatManualScrollPaused) {
-    state.chatPausedUnreadCount = 0;
-    state.chatProgrammaticScrollUntil = Date.now() + 300;
-    const reversed = Boolean(state.config?.chat?.reverse_order);
-    box.scrollTop = reversed ? 0 : box.scrollHeight;
-  } else if (addedCount > 0) {
-    state.chatPausedUnreadCount = (state.chatPausedUnreadCount || 0) + addedCount;
-    syncChatResumePill();
-  }
+  state.chatPausedUnreadCount = 0;
+  scrollChatToEdge(box);
 }
 
 function formatChatBadgeTooltip(setId, ver, assetTitle, subMonths) {
@@ -19198,8 +19447,9 @@ function rerenderChatMessagesInPlace() {
     renderChatMessageBatch(state.chatRecentMsgs, { isRerender: true });
   }
   if (wasPaused) {
-    state.chatProgrammaticScrollUntil = Date.now() + 250;
+    state.chatProgrammaticScrollUntil = performance.now() + 260;
     box.scrollTop = savedScroll;
+    state.chatLastScrollTop = box.scrollTop;
   }
 }
 
@@ -29424,15 +29674,15 @@ function bindEvents() {
       .pip-resize-handle {
         position: absolute; z-index: 12; touch-action: none;
       }
-      .pip-rh-n { top: 0; left: 14px; right: 14px; height: 7px; cursor: ns-resize; }
-      .pip-rh-s { bottom: 0; left: 14px; right: 18px; height: 7px; cursor: ns-resize; }
-      .pip-rh-w { left: 0; top: 14px; bottom: 14px; width: 7px; cursor: ew-resize; }
-      .pip-rh-e { right: 0; top: 14px; bottom: 18px; width: 7px; cursor: ew-resize; }
+      .pip-rh-n { top: 0; left: 14px; right: 14px; height: 8px; cursor: ns-resize; }
+      .pip-rh-s { bottom: 0; left: 14px; right: 20px; height: 8px; cursor: ns-resize; }
+      .pip-rh-w { left: 0; top: 14px; bottom: 14px; width: 8px; cursor: ew-resize; }
+      .pip-rh-e { right: 0; top: 14px; bottom: 20px; width: 8px; cursor: ew-resize; }
       .pip-rh-nw { top: 0; left: 0; width: 14px; height: 14px; z-index: 14; cursor: nwse-resize; }
       .pip-rh-ne { top: 0; right: 0; width: 14px; height: 14px; z-index: 14; cursor: nesw-resize; }
       .pip-rh-sw { bottom: 0; left: 0; width: 14px; height: 14px; z-index: 14; cursor: nesw-resize; }
       .pip-rh-se {
-        bottom: 0; right: 0; width: 18px; height: 18px; z-index: 14; cursor: nwse-resize;
+        bottom: 0; right: 0; width: 20px; height: 20px; z-index: 14; cursor: nwse-resize;
       }
       .pip-rh-se::after {
         content: ''; position: absolute; right: 3px; bottom: 3px; width: 8px; height: 8px;
@@ -30508,7 +30758,8 @@ function bindEvents() {
     setChatReplyTarget(m.id || '', m.sender_display, m.text, row._threadRootId || '');
   });
 
-  // ONLY real user wheel / scroll-up pauses auto-scroll (NEVER image loading or programmatic scrollTop updates!)
+  // Real user scroll detection: mouse wheel, scrollbar drag, middle-click autoscroll, touch & keyboard!
+  // Programmatic scrollTop updates and top-row trims are guarded so fast-moving chats NEVER falsely pause.
   chatBox.addEventListener(
     'wheel',
     (e) => {
@@ -30520,36 +30771,78 @@ function bindEvents() {
         syncChatResumePill();
       } else {
         setTimeout(() => {
-          const atEdge = reversed
-            ? chatBox.scrollTop < 40
-            : chatBox.scrollHeight - chatBox.scrollTop - chatBox.clientHeight < 40;
-          if (atEdge) {
-            state.chatManualScrollPaused = false;
-            syncChatResumePill();
+          if (!state.chatScrollbarDragging && isChatAtEdge(chatBox, 16) && state.chatManualScrollPaused) {
+            resumeChatScrollToEdge(true);
           }
-        }, 60);
+        }, 55);
       }
     },
     { passive: true }
   );
+  chatBox.addEventListener('mousedown', (e) => {
+    const rect = chatBox.getBoundingClientRect();
+    // Clicking the scrollbar thumb/track (left button right of clientWidth): immediately freeze DOM appends so thumb doesn't run away!
+    if (e.button === 0 && chatBox.scrollHeight > chatBox.clientHeight + 2 && e.clientX >= rect.left + chatBox.clientWidth) {
+      state.chatScrollbarDragging = true;
+      state.chatForceResumedWhileHover = false;
+    } else if (e.button === 1) {
+      // Middle-mouse autoscroll: allow scroll listener to immediately engage manual pause as soon as view moves up
+      state.chatForceResumedWhileHover = false;
+    }
+  });
+  const finishChatScrollbarDrag = () => {
+    if (!state.chatScrollbarDragging) return;
+    state.chatScrollbarDragging = false;
+    if (!isChatAtEdge(chatBox, 20)) {
+      state.chatManualScrollPaused = true;
+      syncChatResumePill();
+    } else if (!state.chatHoverPaused) {
+      resumeChatScrollToEdge(false);
+    } else {
+      syncChatResumePill();
+    }
+  };
+  window.addEventListener('mouseup', finishChatScrollbarDrag);
+  window.addEventListener('blur', finishChatScrollbarDrag);
   chatBox.addEventListener('scroll', () => {
     clearTimeout(state.chatReplyShowTimer);
     state._hoveredReplyLine = null;
     hideChatBadgeTooltip();
     hideChatRowHoverBar();
-    if (Date.now() < state.chatProgrammaticScrollUntil) return;
+    const curTop = chatBox.scrollTop;
+    const prevTop = Number.isFinite(state.chatLastScrollTop) ? state.chatLastScrollTop : curTop;
+    state.chatLastScrollTop = curTop;
+    if (performance.now() < state.chatProgrammaticScrollUntil) return;
     const reversed = Boolean(state.config?.chat?.reverse_order);
-    const atEdge = reversed
-      ? chatBox.scrollTop < 40
-      : chatBox.scrollHeight - chatBox.scrollTop - chatBox.clientHeight < 40;
-    if (atEdge && state.chatManualScrollPaused) {
-      state.chatManualScrollPaused = false;
-      syncChatResumePill();
+    const scrolledAway = reversed ? Math.abs(curTop) > Math.abs(prevTop) + 1 : curTop < prevTop - 1;
+    const scrolledToward = reversed ? Math.abs(curTop) < Math.abs(prevTop) - 1 : curTop > prevTop + 1;
+    const dist = getChatDistFromEdge(chatBox);
+    if (scrolledAway && dist > 16) {
+      if (!state.chatManualScrollPaused) {
+        state.chatForceResumedWhileHover = false;
+        state.chatManualScrollPaused = true;
+        syncChatResumePill();
+      }
+    } else if (scrolledToward && dist <= 16 && !state.chatScrollbarDragging && state.chatManualScrollPaused) {
+      resumeChatScrollToEdge(true);
     }
   });
+  // Keep fast live chats pinned cleanly when lazy-loaded 7TV/BTTV/Twitch emotes finish decoding and wrap a line
+  chatBox.addEventListener(
+    'load',
+    (e) => {
+      if (e.target?.tagName !== 'IMG') return;
+      if (isChatScrollPaused()) return;
+      const dist = getChatDistFromEdge(chatBox);
+      if (dist > 1 && dist < 200) {
+        scrollChatToEdge(chatBox);
+      }
+    },
+    true
+  );
   chatBox.addEventListener('mouseenter', () => {
     const mode = state.config?.chat?.hover_pause_mode || 'leave';
-    if (mode !== 'off' && !state.chatForceResumedWhileHover) {
+    if (mode === 'leave' && !state.chatForceResumedWhileHover) {
       state.chatHoverPaused = true;
       syncChatResumePill();
     }
@@ -30577,8 +30870,7 @@ function bindEvents() {
     state.chatForceResumedWhileHover = false;
     if (!state.chatHoverPaused) return;
     state.chatHoverPaused = false;
-    const mode = state.config?.chat?.hover_pause_mode || 'leave';
-    if (mode === 'leave' || !state.chatManualScrollPaused) {
+    if (!state.chatManualScrollPaused && !state.chatScrollbarDragging) {
       resumeChatScrollToEdge(false);
     } else {
       syncChatResumePill();
@@ -30603,8 +30895,7 @@ function bindEvents() {
     state.chatForceResumedWhileHover = false;
     if (!state.chatHoverPaused) return;
     state.chatHoverPaused = false;
-    const mode = state.config?.chat?.hover_pause_mode || 'leave';
-    if (mode === 'leave' || !state.chatManualScrollPaused) {
+    if (!state.chatManualScrollPaused && !state.chatScrollbarDragging) {
       resumeChatScrollToEdge(false);
     } else {
       syncChatResumePill();
