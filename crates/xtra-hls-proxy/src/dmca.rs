@@ -10,8 +10,8 @@ use xtra_core::VodAudioState;
 
 use crate::m3u8::resolve_url;
 
-static MUTED_SEG_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?i)^(.*/)?(\d+)-muted\.(mp4|m4s|ts)(\?.*)?$").unwrap());
+static DMCA_SEG_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"(?i)^(.*/)?(\d+)-(muted|unmuted)\.(mp4|m4s|ts)(\?.*)?$").unwrap());
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecoveryMode {
@@ -38,6 +38,7 @@ struct MutedSeg {
     number: String,
     ext: String,
     query: String,
+    originally_unmuted: bool,
     start_ms: u64,
     end_ms: u64,
 }
@@ -56,14 +57,31 @@ impl MutedSeg {
     }
 }
 
-/// Scans `-muted.` segments in a VOD playlist without performing any network requests
-/// so the seekbar always displays red muted zones even when DMCA audio recovery is disabled.
-pub fn scan_muted_ranges_only(playlist_text: &str) -> VodAudioState {
+/// Rewrites any `-unmuted.<ext>` DMCA segment URL to `-muted.<ext>` (returns `Some(fallback)` if rewritten).
+/// Used as a zero-overhead safety fallback for raw CloudFront playlists where Twitch serves HTTP 403 on `-unmuted`.
+pub fn unmuted_to_muted_url(url: &str) -> Option<String> {
+    let caps = DMCA_SEG_RE.captures(url.trim())?;
+    if !caps[3].eq_ignore_ascii_case("unmuted") {
+        return None;
+    }
+    let prefix = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+    let number = &caps[2];
+    let ext = &caps[4];
+    let query = caps.get(5).map(|m| m.as_str()).unwrap_or("");
+    Some(format!("{prefix}{number}-muted.{ext}{query}"))
+}
+
+/// Scans `-muted.` and `-unmuted.` DMCA segments locally (0 network calls, 0ms), rewriting any
+/// raw CloudFront `-unmuted.` segment to `-muted.` (matching XtraPlus Android `HlsPlaylistParser.java`)
+/// so unlisted/recovered VODs never hit HTTP 403 when DMCA audio recovery is disabled or during previews.
+pub fn normalize_unmuted_and_scan_muted(playlist_text: &str) -> (String, VodAudioState) {
+    let mut lines: Vec<String> = playlist_text.lines().map(String::from).collect();
     let mut muted_raw = Vec::new();
     let mut cursor_ms = 0u64;
     let mut last_dur_ms = 10_000u64;
+    let mut modified = false;
 
-    for line in playlist_text.lines() {
+    for line in &mut lines {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("#EXTINF:") {
             let secs: f64 = rest
@@ -79,17 +97,31 @@ pub fn scan_muted_ranges_only(playlist_text: &str) -> VodAudioState {
             let end_ms = cursor_ms + last_dur_ms;
             cursor_ms = end_ms;
 
-            if MUTED_SEG_RE.is_match(trimmed) {
+            if let Some(caps) = DMCA_SEG_RE.captures(trimmed) {
+                if caps[3].eq_ignore_ascii_case("unmuted") {
+                    let prefix = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+                    let number = &caps[2];
+                    let ext = &caps[4];
+                    let query = caps.get(5).map(|m| m.as_str()).unwrap_or("");
+                    *line = format!("{prefix}{number}-muted.{ext}{query}");
+                    modified = true;
+                }
                 muted_raw.push((start_ms, end_ms));
             }
         }
     }
 
-    VodAudioState {
+    let state = VodAudioState {
         recovered_ranges: Vec::new(),
         muted_ranges: merge_ranges(muted_raw),
         recovered_duration_ms: 0,
-    }
+    };
+    let out = if modified {
+        lines.join("\n") + "\n"
+    } else {
+        playlist_text.to_string()
+    };
+    (out, state)
 }
 
 /// Port of XtraPlus `TvVodAudioRecovery`:
@@ -116,13 +148,14 @@ pub async fn process_vod_playlist(
             let end_ms = cursor_ms + last_dur_ms;
             cursor_ms = end_ms;
 
-            if let Some(caps) = MUTED_SEG_RE.captures(trimmed) {
+            if let Some(caps) = DMCA_SEG_RE.captures(trimmed) {
                 muted_segs.push(MutedSeg {
                     line_idx: idx,
                     prefix: caps.get(1).map(|m| m.as_str()).unwrap_or("").to_string(),
                     number: caps[2].to_string(),
-                    ext: caps[3].to_string(),
-                    query: caps.get(4).map(|m| m.as_str()).unwrap_or("").to_string(),
+                    ext: caps[4].to_string(),
+                    query: caps.get(5).map(|m| m.as_str()).unwrap_or("").to_string(),
+                    originally_unmuted: caps[3].eq_ignore_ascii_case("unmuted"),
                     start_ms,
                     end_ms,
                 });
@@ -219,9 +252,9 @@ pub async fn process_vod_playlist(
 
     for (r_idx, range_indices) in ranges.iter().enumerate() {
         let mode = range_modes[r_idx].unwrap_or(RecoveryMode::Muted);
-        if mode != RecoveryMode::Muted {
-            for &ri in range_indices {
-                let seg = &muted_segs[ri];
+        for &ri in range_indices {
+            let seg = &muted_segs[ri];
+            if mode != RecoveryMode::Muted || seg.originally_unmuted {
                 lines[seg.line_idx] = resolve_url(playlist_url, &seg.url_for(mode));
             }
         }
@@ -302,11 +335,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn muted_regex_matches_cloudfront_segments() {
-        let c = MUTED_SEG_RE
+    fn dmca_regex_matches_muted_and_unmuted_cloudfront_segments() {
+        let c = DMCA_SEG_RE
             .captures("https://d2nvs31859zcd8.cloudfront.net/abc/chunked/42-muted.ts")
             .unwrap();
         assert_eq!(&c[2], "42");
-        assert_eq!(&c[3], "ts");
+        assert_eq!(&c[3], "muted");
+        assert_eq!(&c[4], "ts");
+
+        let u = DMCA_SEG_RE
+            .captures("https://d3stzm2eumvgb4.cloudfront.net/abc/chunked/0-unmuted.ts?foo=1")
+            .unwrap();
+        assert_eq!(&u[2], "0");
+        assert_eq!(&u[3], "unmuted");
+        assert_eq!(&u[4], "ts");
+        assert_eq!(u.get(5).map(|m| m.as_str()), Some("?foo=1"));
+    }
+
+    #[test]
+    fn normalize_unmuted_rewrites_raw_cloudfront_unmuted_segments_to_muted() {
+        let m3u8 = "#EXTM3U\n#EXTINF:10.000,\nhttps://cdn.example/vod/0-unmuted.ts\n#EXTINF:10.000,\nhttps://cdn.example/vod/1-unmuted.ts\n#EXTINF:10.000,\nhttps://cdn.example/vod/2.ts\n";
+        let (out, st) = normalize_unmuted_and_scan_muted(m3u8);
+        assert!(out.contains("https://cdn.example/vod/0-muted.ts"));
+        assert!(out.contains("https://cdn.example/vod/1-muted.ts"));
+        assert!(out.contains("https://cdn.example/vod/2.ts"));
+        assert!(!out.contains("-unmuted.ts"));
+        assert_eq!(st.muted_ranges, vec![(0, 20_000)]);
+        assert!(st.recovered_ranges.is_empty());
+        assert_eq!(
+            unmuted_to_muted_url("https://cdn.example/vod/10-unmuted.ts").as_deref(),
+            Some("https://cdn.example/vod/10-muted.ts")
+        );
+        assert_eq!(unmuted_to_muted_url("https://cdn.example/vod/10-muted.ts"), None);
     }
 }

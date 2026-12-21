@@ -1808,10 +1808,16 @@ async fn handle_variant_playlist(
                 *state.vod_audio.write() = audio_state;
                 processed = rewritten;
             } else {
-                // Recovery disabled: still scan `-muted.` markers locally (0 network calls, 0ms)
-                // so red muted zones are shown and any stale green ranges from earlier playback are cleared.
-                *state.vod_audio.write() = dmca::scan_muted_ranges_only(&processed);
+                // Recovery disabled: rewrite raw CloudFront `-unmuted.` to `-muted.` and scan markers locally
+                // (0 network calls, 0ms) so unlisted/recovered VODs never hit HTTP 403 on DMCA intros.
+                let (rewritten, audio_state) = dmca::normalize_unmuted_and_scan_muted(&processed);
+                *state.vod_audio.write() = audio_state;
+                processed = rewritten;
             }
+        } else {
+            // Previews: normalize any raw `-unmuted.` to `-muted.` locally (0 network calls) so hover previews never 403.
+            let (rewritten, _) = dmca::normalize_unmuted_and_scan_muted(&processed);
+            processed = rewritten;
         }
         // Route CloudFront VOD/DVR segments through local streaming CORS proxy so WebView2 hls.js never gets CORS-blocked!
         processed = rewrite_segments_to_cors_proxy(&state.base_url, &processed);
@@ -2441,7 +2447,8 @@ async fn handle_raw_playlist(
         Err(e) => return cors_error(StatusCode::BAD_GATEWAY, format!("Read err: {e}")),
     };
     let abs = absolutize_media_playlist(&q.u, &text, true);
-    let proxied = rewrite_segments_to_cors_proxy(&state.base_url, &abs);
+    let (normalized, _) = dmca::normalize_unmuted_and_scan_muted(&abs);
+    let proxied = rewrite_segments_to_cors_proxy(&state.base_url, &normalized);
     m3u8_response(proxied)
 }
 
@@ -2455,6 +2462,17 @@ async fn handle_segment_proxy(
     let twitch = state.twitch.read().clone();
     let resp = match twitch.http().get(&q.u).send().await {
         Ok(r) if r.status().is_success() => r,
+        Ok(r) if matches!(r.status(), StatusCode::FORBIDDEN | StatusCode::NOT_FOUND) => {
+            if let Some(muted_url) = dmca::unmuted_to_muted_url(&q.u) {
+                match twitch.http().get(&muted_url).send().await {
+                    Ok(r2) if r2.status().is_success() => r2,
+                    Ok(r2) => return cors_error(r2.status(), format!("Segment HTTP {}", r2.status())),
+                    Err(e) => return cors_error(StatusCode::BAD_GATEWAY, format!("Segment err: {e}")),
+                }
+            } else {
+                return cors_error(r.status(), format!("Segment HTTP {}", r.status()));
+            }
+        }
         Ok(r) => return cors_error(r.status(), format!("Segment HTTP {}", r.status())),
         Err(e) => return cors_error(StatusCode::BAD_GATEWAY, format!("Segment err: {e}")),
     };

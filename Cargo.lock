@@ -2305,7 +2305,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "xtra-backend"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "axum",
  "chrono",
@@ -2327,7 +2327,7 @@ dependencies = [
 
 [[package]]
 name = "xtra-chat"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2347,7 +2347,7 @@ dependencies = [
 
 [[package]]
 name = "xtra-core"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "chrono",
  "directories",
@@ -2358,7 +2358,7 @@ dependencies = [
 
 [[package]]
 name = "xtra-downloader"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -2371,7 +2371,7 @@ dependencies = [
 
 [[package]]
 name = "xtra-hls-proxy"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "anyhow",
  "axum",
@@ -2393,7 +2393,7 @@ dependencies = [
 
 [[package]]
 name = "xtra-storage"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2408,7 +2408,7 @@ dependencies = [
 
 [[package]]
 name = "xtra-twitch"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "anyhow",
  "chrono",

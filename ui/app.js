@@ -6846,6 +6846,106 @@ async function startSwapBackupPlayer(opts = {}) {
   }
 }
 
+function isAdHlsFragment(frag, details, hasLiveTitles) {
+  if (!frag) return false;
+  const title = String(frag.title || '').trim();
+  const titleLower = title.toLowerCase();
+  if (
+    titleLower.includes('stitched') ||
+    titleLower.includes('amazon') ||
+    titleLower.includes('preroll') ||
+    titleLower.includes('midroll') ||
+    (hasLiveTitles && titleLower.length > 0 && !titleLower.includes('live'))
+  ) {
+    return true;
+  }
+  const urlLower = String(frag.url || frag.relurl || '').toLowerCase();
+  if (
+    urlLower.includes('/stitched/') ||
+    urlLower.includes('amazon-adsystem') ||
+    urlLower.includes('/ad/') ||
+    urlLower.includes('/ads/') ||
+    urlLower.includes('adsegment')
+  ) {
+    return true;
+  }
+  const pdt = Number(frag.programDateTime);
+  const dateRanges = details?.dateRanges;
+  if (Number.isFinite(pdt) && pdt > 0 && dateRanges && typeof dateRanges === 'object') {
+    for (const dr of Object.values(dateRanges)) {
+      if (!dr) continue;
+      const idLower = String(dr.id || '').toLowerCase();
+      const clsLower = String(dr.class || dr.attr?.CLASS || '').toLowerCase();
+      const hasTwitchAdAttr =
+        dr.attr &&
+        typeof dr.attr === 'object' &&
+        Object.keys(dr.attr).some((k) => k.toUpperCase().startsWith('X-TV-TWITCH-AD-'));
+      const isAdRange =
+        idLower.startsWith('stitched-ad-') ||
+        idLower.startsWith('ad-') ||
+        idLower.startsWith('preroll-') ||
+        idLower.startsWith('midroll-') ||
+        clsLower === 'twitch-stitched-ad' ||
+        hasTwitchAdAttr;
+      if (!isAdRange) continue;
+      const startMs = dr.startDate instanceof Date ? dr.startDate.getTime() : NaN;
+      if (!Number.isFinite(startMs)) continue;
+      let endMs = dr.endDate instanceof Date ? dr.endDate.getTime() : NaN;
+      if (!Number.isFinite(endMs)) {
+        const durSec = Number.isFinite(dr.duration) ? dr.duration : Number(dr.plannedDuration);
+        if (Number.isFinite(durSec) && durSec > 0) endMs = startMs + durSec * 1000;
+      }
+      if (Number.isFinite(endMs) && pdt >= startMs - 500 && pdt < endMs + 500) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function inspectMainSwapAdSegments(mainVideo) {
+  const hls = state.hls;
+  const lvlIdx = hls && hls.currentLevel >= 0 ? hls.currentLevel : hls?.loadLevel;
+  const details = hls && lvlIdx >= 0 ? hls.levels?.[lvlIdx]?.details : null;
+  const frags = Array.isArray(details?.fragments) ? details.fragments : [];
+  if (frags.length === 0) {
+    return { hasFrags: false, lastAdIdx: -1, curIdx: -1, adAtEdge: false, pastAllAds: true, firstCleanStart: null };
+  }
+  const hasLiveTitles = frags.some((f) => String(f?.title || '').toLowerCase().includes('live'));
+  let lastAdIdx = -1;
+  for (let i = 0; i < frags.length; i++) {
+    if (isAdHlsFragment(frags[i], details, hasLiveTitles)) {
+      lastAdIdx = i;
+    }
+  }
+  const ct = Number(mainVideo?.currentTime || 0);
+  let curIdx = -1;
+  for (let i = 0; i < frags.length; i++) {
+    const f = frags[i];
+    const s = Number(f?.start);
+    const d = Number(f?.duration || 0);
+    if (Number.isFinite(s) && ct >= s - 0.15 && ct <= s + d + 0.15) {
+      curIdx = i;
+      break;
+    }
+  }
+  if (curIdx < 0) {
+    for (let i = frags.length - 1; i >= 0; i--) {
+      const s = Number(frags[i]?.start);
+      if (Number.isFinite(s) && ct >= s) {
+        curIdx = i;
+        break;
+      }
+    }
+  }
+  const adAtEdge = lastAdIdx === frags.length - 1;
+  const curIsAd = curIdx >= 0 ? isAdHlsFragment(frags[curIdx], details, hasLiveTitles) : false;
+  const pastAllAds = lastAdIdx < 0 ? true : curIdx > lastAdIdx && !curIsAd;
+  const firstCleanFrag = lastAdIdx >= 0 && lastAdIdx + 1 < frags.length ? frags[lastAdIdx + 1] : null;
+  const firstCleanStart = firstCleanFrag && Number.isFinite(firstCleanFrag.start) ? firstCleanFrag.start : null;
+  return { hasFrags: true, lastAdIdx, curIdx, adAtEdge, pastAllAds, firstCleanStart };
+}
+
 async function stopSwapBackupPlayer(smoothReturn = true) {
   const backup = $('backupVideo');
   const mainVideo = $('mainVideo');
@@ -6891,20 +6991,25 @@ async function stopSwapBackupPlayer(smoothReturn = true) {
   const gen = state.swapBackupGen;
   const ch = state.activeStream?.channel_login || 'stream';
   const t0 = performance.now();
+  let didFallbackSeek = false;
 
-  // Exact XtraPlus Android `returnToLiveAfterAd` parity (`ExoPlayerService.kt:4407-4475`):
-  // Silently drain any residual buffered ad segments on muted `#mainVideo` at 2.0x speed
-  // until `#mainVideo` has caught up to clean live segments (gap <= 2.4s & readyState >= 3),
-  // guaranteeing zero purple ad flash even in Normal latency mode — without hard seeking unless stalled!
+  // Exact XtraPlus Android `returnToLiveAfterAd` parity (`ExoPlayerService.kt:4750-4844`):
+  // 1. Silently drain residual buffered ad segments on muted `#mainVideo` at 2.0x speed.
+  // 2. Verify `#mainVideo` is strictly past the last ad segment (AND within target live offset) for 3 steps (300ms).
+  // 3. If a fresh ad appears at the live edge, abort return and stay on `#backupVideo`.
+  // 4. If still inside an ad segment or too far behind after timeout (e.g. Stability 8s buffer),
+  //    jump cleanly forward to guaranteed-clean live before revealing `#mainVideo` — zero purple ad flash!
   try {
     if (mainVideo && !mainVideo.paused) {
+      const targets = getLiveLatencyTargets();
+      const isSwapPlus = state.config?.adblock_mode === 'SwapPlus';
+      const desiredOffset = targets.lowLatency ? (isSwapPlus ? 3.5 : 2.4) : Math.min(4.5, Math.max(2.5, targets.minBuffer));
       if (mainVideo.readyState < 2 && mainVideo.seekable && mainVideo.seekable.length > 0) {
         const liveEnd = mainVideo.seekable.end(mainVideo.seekable.length - 1);
         const gap = liveEnd - mainVideo.currentTime;
-        const isSwapPlus = state.config?.adblock_mode === 'SwapPlus';
-        const targetOffset = getLiveLatencyTargets().lowLatency ? (isSwapPlus ? 3.5 : 2.5) : 8.0;
-        if (gap > targetOffset + 1.5) {
-          mainVideo.currentTime = Math.max(0, liveEnd - targetOffset);
+        if (gap > desiredOffset + 1.5) {
+          mainVideo.currentTime = Math.max(0, liveEnd - desiredOffset);
+          didFallbackSeek = true;
         }
       }
       const getLiveGap = () => {
@@ -6913,10 +7018,11 @@ async function stopSwapBackupPlayer(smoothReturn = true) {
         }
         return 0;
       };
-      const drainDeadline = Date.now() + 3500;
-      if (getLiveGap() > 2.4) {
-        mainVideo.playbackRate = 2.0;
-      }
+      const drainTimeoutMs = targets.lowLatency ? 4500 : 8500;
+      const drainDeadline = Date.now() + drainTimeoutMs;
+      let liveReadySteps = 0;
+      mainVideo.playbackRate = 2.0;
+
       while (Date.now() < drainDeadline && gen === state.swapBackupGen) {
         if (state.lastSwapNeedsBackup) {
           // Fresh ad started while draining — abort return cleanly!
@@ -6924,19 +7030,76 @@ async function stopSwapBackupPlayer(smoothReturn = true) {
           state.swapReturning = false;
           return;
         }
-        const gap = getLiveGap();
-        if (mainVideo.readyState >= 3 && gap <= 2.4) break;
-        if (gap <= 2.4 && mainVideo.playbackRate > 1.05) {
-          mainVideo.playbackRate = state.playbackSpeed || 1.0;
+        const segInfo = inspectMainSwapAdSegments(mainVideo);
+        if (segInfo.adAtEdge) {
+          // Fresh ad segment arrived at live edge while draining — hold on backup!
+          liveReadySteps = 0;
+          await new Promise((r) => setTimeout(r, 100));
+          continue;
         }
-        await new Promise((r) => setTimeout(r, 80));
+        const gap = getLiveGap();
+        const atCleanLive = segInfo.pastAllAds && gap <= desiredOffset;
+        if (atCleanLive) {
+          if (mainVideo.playbackRate > 1.05) {
+            mainVideo.playbackRate = state.playbackSpeed || 1.0;
+          }
+          liveReadySteps++;
+          if (mainVideo.readyState >= 3 && liveReadySteps >= 3) break;
+        } else {
+          liveReadySteps = 0;
+          if (Math.abs((mainVideo.playbackRate || 1.0) - 2.0) > 0.05) {
+            mainVideo.playbackRate = 2.0;
+          }
+        }
+        await new Promise((r) => setTimeout(r, 100));
       }
+
+      if (gen !== state.swapBackupGen) return;
       mainVideo.playbackRate = state.playbackSpeed || 1.0;
+
+      // Final Android safety gate before revealing `#mainVideo`:
+      // - If an ad is back at the live edge, abort return completely.
+      // - If still behind an ad segment or too far behind live (e.g. Stability mode 8s buffer), jump cleanly to live edge.
+      const finalSeg = inspectMainSwapAdSegments(mainVideo);
+      if (state.lastSwapNeedsBackup || finalSeg.adAtEdge) {
+        state.swapReturning = false;
+        return;
+      }
+      const finalGap = getLiveGap();
+      if ((!finalSeg.pastAllAds || finalGap > desiredOffset + 1.5) && mainVideo.seekable && mainVideo.seekable.length > 0) {
+        const seekStart = mainVideo.seekable.start(mainVideo.seekable.length - 1);
+        const seekEnd = mainVideo.seekable.end(mainVideo.seekable.length - 1);
+        const liveTarget = Math.max(seekStart, seekEnd - desiredOffset);
+        const cleanFloor = finalSeg.firstCleanStart != null ? finalSeg.firstCleanStart + 0.25 : seekStart;
+        const safeJump = Math.min(Math.max(seekStart, seekEnd - 1.5), Math.max(liveTarget, cleanFloor));
+        if (Number.isFinite(safeJump) && safeJump > mainVideo.currentTime + 0.35) {
+          mainVideo.currentTime = safeJump;
+          didFallbackSeek = true;
+          const settleUntil = Date.now() + 900;
+          while (Date.now() < settleUntil && gen === state.swapBackupGen) {
+            if (state.lastSwapNeedsBackup) {
+              state.swapReturning = false;
+              return;
+            }
+            if (mainVideo.readyState >= 3) break;
+            await new Promise((r) => setTimeout(r, 80));
+          }
+        }
+      }
     }
   } catch (_) {}
 
   if (gen !== state.swapBackupGen) return;
-  diagLog('SWAP', `[${ch}] Retour sur #mainVideo terminé (${Math.round(performance.now() - t0)}ms, rs=${mainVideo?.readyState})`);
+  if (state.lastSwapNeedsBackup) {
+    if (mainVideo) mainVideo.playbackRate = state.playbackSpeed || 1.0;
+    state.swapReturning = false;
+    return;
+  }
+  const finalGapLog =
+    mainVideo?.seekable?.length > 0
+      ? Math.max(0, mainVideo.seekable.end(mainVideo.seekable.length - 1) - (mainVideo.currentTime || 0)).toFixed(2)
+      : '-';
+  diagLog('SWAP', `[${ch}] Retour sur #mainVideo terminé (${Math.round(performance.now() - t0)}ms, rs=${mainVideo?.readyState}, gap=${finalGapLog}s${didFallbackSeek ? ', seek=ok' : ''})`);
 
   if (mainVideo) {
     mainVideo.playbackRate = state.playbackSpeed || 1.0;
@@ -8073,6 +8236,9 @@ function resetLiveLatencyController(video = null) {
     avgBufRecent: initialBuf,
     bufSpan4s: 0,
     bufSamples: [],
+    catchupBlockedUntilMs: 0,
+    bigSwingEvents: [],
+    jitterBoostSec: 0,
     hlsLatency: null,
     broadcasterLatency: null,
     diagSummaryStartMs: nowMs,
@@ -8121,16 +8287,53 @@ function flushBufferDiagSummaryIfDue(ctrl, video, chTag, nowMs) {
 }
 
 /**
- * Clean 3-zone buffer-driven live speed controller (zero `stable <-> guard` log spam):
- * - Floor: 2.0s (Swap / Off / Proxy LL), 3.0s (Swap+ LL), 4.0s (LL OFF).
- * - Zone 1 (Recover `minSpeed`, 0.95x-0.97x): triggers immediately on urgent starvation
- *   (`buf < 1.0s` Swap / `< 1.5s` Swap+ for >=500ms) OR when buffer stays below `floor - 0.15s`
- *   for >=1.5s; smoothly climbs back to `floor + 0.15s` (`2.15s` / `3.15s`).
- * - Zone 2 (Calm `1.00x · stable`): `[floor - 0.15s .. floor + 0.45s]` (`1.85-2.45s` Swap /
- *   `2.85-3.45s` Swap+) -> strict 1.00x with zero log transitions!
- * - Zone 3 (Catch-up `maxSpeed`, 1.03x-1.05x): triggers when buffer stays `>= floor + 0.45s`
- *   for >=1.5s; glides smoothly back down to `floor + 0.15s` (center of calm zone).
+ * Android-aligned 3-zone buffer-driven live speed controller + Desktop anti-yo-yo guards:
+ * - Calm zone `[max(0.55s, floor - 0.60s) .. floor + 0.40s]` at strict 1.00x (matches XtraPlus Android).
+ * - Zone 1 (Recover `minSpeed`, 0.95x-0.97x): enters on urgent starvation (`buf < urgentLowBuffer`
+ *   for >=500ms) or 3s trough `< lowTrigger` for >=750ms; exits immediately once 3s trough reaches `floor`
+ *   (no forced 2s hold and no +0.15s overshoot).
+ * - Desktop anti-yo-yo: blocks catch-up (`1.03x-1.05x`) for 25s after any recover, and if a channel exhibits
+ *   repeated >=1.25s 4-second buffer swings within 45s (e.g. jerky 2s-block streams), temporarily raises the
+ *   catch-up floor (up to +1.0s) while keeping `lowTrigger` anchored to the base floor.
  */
+const LIVE_REBUILD_HYSTERESIS_SEC = 0.60;
+const LIVE_REBUILD_MIN_TRIGGER_SEC = 0.55;
+const LIVE_CATCHUP_HYSTERESIS_SEC = 0.40;
+const LIVE_CATCHUP_COOLDOWN_AFTER_RECOVER_MS = 25_000;
+const LIVE_JITTER_SWING_THRESHOLD_SEC = 1.25;
+const LIVE_JITTER_MEMORY_MS = 45_000;
+const LIVE_JITTER_DEBOUNCE_MS = 5_000;
+const LIVE_JITTER_MAX_BOOST_SEC = 1.40;
+
+function updateChannelJitterBoost(ctrl, span4s, hasFullWindow, nowMs) {
+  if (!Array.isArray(ctrl.bigSwingEvents)) ctrl.bigSwingEvents = [];
+  while (ctrl.bigSwingEvents.length > 0 && nowMs - ctrl.bigSwingEvents[0].t > LIVE_JITTER_MEMORY_MS) {
+    ctrl.bigSwingEvents.shift();
+  }
+  if (hasFullWindow && span4s >= LIVE_JITTER_SWING_THRESHOLD_SEC) {
+    const last = ctrl.bigSwingEvents[ctrl.bigSwingEvents.length - 1];
+    if (!last || nowMs - last.t >= LIVE_JITTER_DEBOUNCE_MS) {
+      ctrl.bigSwingEvents.push({ t: nowMs, span: span4s });
+    } else if (span4s > last.span) {
+      last.span = span4s;
+    }
+  }
+  if (ctrl.bigSwingEvents.length < 2) {
+    ctrl.jitterBoostSec = 0;
+    return 0;
+  }
+  let maxSwing = 0;
+  for (let i = 0; i < ctrl.bigSwingEvents.length; i++) {
+    if (ctrl.bigSwingEvents[i].span > maxSwing) maxSwing = ctrl.bigSwingEvents[i].span;
+  }
+  const boost = Math.min(
+    LIVE_JITTER_MAX_BOOST_SEC,
+    Math.max(0, Math.round((maxSwing - 0.65) * 0.9 * 20) / 20)
+  );
+  ctrl.jitterBoostSec = boost;
+  return boost;
+}
+
 function createSecondaryLiveHlsConfig() {
   const targets = getLiveLatencyTargets();
   const isLiveVodMode = state.config?.adblock_mode === 'Vod';
@@ -8173,6 +8376,9 @@ function setupSecondaryLivePlayback({ item, hls, video, url, channelLogin, getWi
     starvationTicks: 0,
     recoverEnteredAtMs: 0,
     lastTransitionAtMs: 0,
+    catchupBlockedUntilMs: 0,
+    bigSwingEvents: [],
+    jitterBoostSec: 0,
     isLiveVodMode,
     inAdBreak: false,
     lastAdCheckMs: 0,
@@ -8390,6 +8596,12 @@ function tickOneSecondaryLiveItem(item, targets, nowMs) {
     ctrl.highDwellSinceMs = 0;
     ctrl.starvationTicks = 0;
     ctrl.recoverEnteredAtMs = 0;
+    if (ctrl.inAdBreak) {
+      ctrl.bufSamples = [];
+      ctrl.bigSwingEvents = [];
+      ctrl.jitterBoostSec = 0;
+      ctrl.catchupBlockedUntilMs = 0;
+    }
     ctrl.speed = 1.0;
     try {
       if (Math.abs((video.playbackRate || 1.0) - 1.0) >= 0.004) {
@@ -8404,20 +8616,26 @@ function tickOneSecondaryLiveItem(item, targets, nowMs) {
   while (ctrl.bufSamples.length > 1 && nowMs - ctrl.bufSamples[0].t > 4000) {
     ctrl.bufSamples.shift();
   }
+  let minBuf4s = bufSec;
+  let maxBuf4s = bufSec;
   let minBuf3s = bufSec;
   for (let i = 0; i < ctrl.bufSamples.length; i++) {
     const smp = ctrl.bufSamples[i];
+    if (smp.b < minBuf4s) minBuf4s = smp.b;
+    if (smp.b > maxBuf4s) maxBuf4s = smp.b;
     if (nowMs - smp.t <= 3000 && smp.b < minBuf3s) minBuf3s = smp.b;
   }
+  const span4s = Math.max(0, maxBuf4s - minBuf4s);
   const hasFullTroughWindow =
     ctrl.bufSamples.length >= 2 && nowMs - ctrl.bufSamples[0].t >= 2500;
   // Universal 3-second buffer trough ("point bas"): immune to 2s block sawtooth peaks on both Swap and Swap+!
   const controlBuf = minBuf3s;
 
-  const minBuf = targets.minBuffer;
-  const lowTrigger = minBuf - 0.15;
-  const highTrigger = minBuf + 0.45;
-  const releaseTarget = minBuf + 0.15;
+  const baseFloor = targets.minBuffer;
+  const jitterBoost = updateChannelJitterBoost(ctrl, span4s, hasFullTroughWindow, nowMs);
+  const lowTrigger = Math.max(LIVE_REBUILD_MIN_TRIGGER_SEC, Math.round((baseFloor - LIVE_REBUILD_HYSTERESIS_SEC) * 100) / 100);
+  const catchupFloor = Math.round((baseFloor + jitterBoost) * 100) / 100;
+  const highTrigger = Math.round((catchupFloor + LIVE_CATCHUP_HYSTERESIS_SEC) * 100) / 100;
   const prevMode = ctrl.mode;
 
   if (bufSec < targets.urgentLowBuffer) {
@@ -8443,23 +8661,25 @@ function tickOneSecondaryLiveItem(item, targets, nowMs) {
   let nextMode = 'stable';
   let nextSpeed = 1.0;
 
-  const recoverHeldMs = prevMode === 'recover' && ctrl.recoverEnteredAtMs > 0 ? nowMs - ctrl.recoverEnteredAtMs : 0;
   const enterUrgent = ctrl.starvationTicks >= 2;
-  const enterLowRecover = lowDwellMs >= 1500 && (prevMode === 'off' || sinceTransitionMs >= 1500);
-  const holdRecover = prevMode === 'recover' && (recoverHeldMs < 2000 || controlBuf < releaseTarget);
+  const enterLowRecover = lowDwellMs >= 750 && (prevMode === 'off' || sinceTransitionMs >= 1000);
+  const holdRecover = prevMode === 'recover' && controlBuf < baseFloor;
 
   if (enterUrgent || enterLowRecover || holdRecover) {
     if (prevMode !== 'recover') ctrl.recoverEnteredAtMs = nowMs;
+    ctrl.catchupBlockedUntilMs = nowMs + LIVE_CATCHUP_COOLDOWN_AFTER_RECOVER_MS;
     nextMode = 'recover';
     nextSpeed = targets.minSpeed;
   } else {
     ctrl.recoverEnteredAtMs = 0;
-    const holdCatchup = prevMode === 'catchup' && controlBuf > releaseTarget && bufSec > minBuf;
+    const catchupAllowed = nowMs >= (ctrl.catchupBlockedUntilMs || 0);
+    const holdCatchup = prevMode === 'catchup' && catchupAllowed && controlBuf > catchupFloor && bufSec > catchupFloor;
     const enterCatchup =
+      catchupAllowed &&
       hasFullTroughWindow &&
       highDwellMs >= 1500 &&
       controlBuf >= highTrigger &&
-      bufSec > minBuf + 0.25 &&
+      bufSec > catchupFloor + 0.20 &&
       (prevMode === 'off' || sinceTransitionMs >= 1500);
     if (holdCatchup || enterCatchup) {
       nextMode = 'catchup';
@@ -8653,11 +8873,14 @@ function tickLiveLatencyController() {
 
   if (!video || !isStandardLive || video.paused || video.ended || video.readyState < 2 || userManualSpeed || userTimeShifted || seekLocked) {
     if (video && inAdBreak && !userManualSpeed) {
-      try {
-        if (Math.abs((video.playbackRate || 1.0) - 1.0) > 0.004) {
-          video.playbackRate = 1.0;
-        }
-      } catch (_) {}
+      // Do NOT clobber #mainVideo's silent 2.0x post-ad drain while `state.swapReturning` is finishing!
+      if (!state.swapReturning) {
+        try {
+          if (Math.abs((video.playbackRate || 1.0) - 1.0) > 0.004) {
+            video.playbackRate = 1.0;
+          }
+        } catch (_) {}
+      }
       const backup = $('backupVideo');
       if (backup) {
         try {
@@ -8666,6 +8889,20 @@ function tickLiveLatencyController() {
           }
         } catch (_) {}
       }
+      // Keep post-ad trough samples and 10s diagnostic counters clean (never mix pre-ad/during-ad samples)
+      ctrl.bufSamples = [];
+      ctrl.bigSwingEvents = [];
+      ctrl.jitterBoostSec = 0;
+      ctrl.catchupBlockedUntilMs = 0;
+      ctrl.diagSummaryStartMs = Date.now();
+      ctrl.diagBufMin = Infinity;
+      ctrl.diagBufMax = 0;
+      ctrl.diagBufSum = 0;
+      ctrl.diagBufCount = 0;
+      ctrl.diagSegCount = 0;
+      ctrl.diagSegMsSum = 0;
+      ctrl.diagSegMsMax = 0;
+      ctrl.diagDropsAtStart = sampleEffectiveDroppedFrames(video).effective;
     }
     ctrl.active = false;
     ctrl.mode = inAdBreak ? 'ad_pause' : (targets.enabled ? 'off' : 'disabled');
@@ -8673,6 +8910,7 @@ function tickLiveLatencyController() {
     ctrl.lowDwellSinceMs = 0;
     ctrl.highDwellSinceMs = 0;
     ctrl.starvationTicks = 0;
+    ctrl.recoverEnteredAtMs = 0;
     ctrl.speed = inAdBreak && !userManualSpeed ? 1.0 : (video ? (video.playbackRate || 1.0) : 1.0);
     ctrl.bufSec = video ? getForwardBufferSecs(video) : 0;
     ctrl.hlsLatency = isStandardLive && Number.isFinite(hls?.latency) ? hls.latency : null;
@@ -8772,10 +9010,11 @@ function tickLiveLatencyController() {
     return;
   }
 
-  const minBuf = targets.minBuffer; // 2.0s Swap / 3.0s Swap+ / 4.0s LL OFF
-  const lowTrigger = minBuf - 0.15; // 1.85s Swap / 2.85s Swap+
-  const highTrigger = minBuf + 0.45; // 2.45s Swap / 3.45s Swap+
-  const releaseTarget = minBuf + 0.15; // 2.15s Swap / 3.15s Swap+ (center of calm zone)
+  const baseFloor = targets.minBuffer; // 2.0s Swap / 3.0s Swap+ / 4.0s LL OFF / 1.0-5.0s Custom
+  const jitterBoost = updateChannelJitterBoost(ctrl, span4s, hasFullTroughWindow, nowMs);
+  const lowTrigger = Math.max(LIVE_REBUILD_MIN_TRIGGER_SEC, Math.round((baseFloor - LIVE_REBUILD_HYSTERESIS_SEC) * 100) / 100);
+  const catchupFloor = Math.round((baseFloor + jitterBoost) * 100) / 100;
+  const highTrigger = Math.round((catchupFloor + LIVE_CATCHUP_HYSTERESIS_SEC) * 100) / 100;
   const minSpd = targets.minSpeed; // 0.95..0.97
   const maxSpd = targets.maxSpeed; // 1.03..1.05
   const prevMode = ctrl.mode;
@@ -8813,42 +9052,44 @@ function tickLiveLatencyController() {
   let clamped = false;
   let reason = 'zone_calme';
 
-  // Zone 1: Buffer recovery (`minSpeed`): urgent starvation (>=500ms) OR sustained 3s trough below `floor - 0.15s` (>=1.5s)
-  const recoverHeldMs = prevMode === 'recover' && ctrl.recoverEnteredAtMs > 0 ? nowMs - ctrl.recoverEnteredAtMs : 0;
+  // Zone 1: Buffer recovery (`minSpeed`): urgent starvation (>=500ms) OR 3s trough below Android-aligned `lowTrigger`
+  // (`max(0.55s, floor - 0.60s)`) for >=750ms; exits immediately at `floor` (no 2s forced hold, no overshoot).
   const enterUrgent = ctrl.starvationTicks >= 2;
-  const enterLowRecover = lowDwellMs >= 1500 && (prevMode === 'off' || sinceTransitionMs >= 1500);
-  const holdRecover =
-    prevMode === 'recover' &&
-    (recoverHeldMs < 2000 || controlBuf < releaseTarget);
+  const enterLowRecover = lowDwellMs >= 750 && (prevMode === 'off' || sinceTransitionMs >= 1000);
+  const holdRecover = prevMode === 'recover' && controlBuf < baseFloor;
 
   if (enterUrgent || enterLowRecover || holdRecover) {
     if (prevMode !== 'recover') ctrl.recoverEnteredAtMs = nowMs;
+    ctrl.catchupBlockedUntilMs = nowMs + LIVE_CATCHUP_COOLDOWN_AFTER_RECOVER_MS;
     nextMode = 'recover';
     nextSpeed = minSpd;
     reason = enterUrgent
       ? `tampon_critique(${bufSec.toFixed(2)}s<${targets.urgentLowBuffer.toFixed(1)}s)`
       : enterLowRecover && prevMode !== 'recover'
         ? `creux_bas(${controlBuf.toFixed(2)}s<${lowTrigger.toFixed(2)}s)`
-        : `remontee_creux(${controlBuf.toFixed(2)}s->${releaseTarget.toFixed(2)}s)`;
+        : `remontee_creux(${controlBuf.toFixed(2)}s->${baseFloor.toFixed(2)}s)`;
   } else {
     ctrl.recoverEnteredAtMs = 0;
-    // Zone 3: Catch-up (`maxSpeed`): sustained 3s trough above `floor + 0.45s` (>=1.5s), glides trough back to `floor + 0.15s`
-    const holdCatchup = prevMode === 'catchup' && controlBuf > releaseTarget && bufSec > minBuf;
+    // Zone 3: Catch-up (`maxSpeed`): blocked for 25s after any recover; enters when 3s trough stays
+    // `>= catchupFloor + 0.40s` for >=1.5s and glides smoothly back down to `catchupFloor` (`floor + jitterBoost`).
+    const catchupAllowed = nowMs >= (ctrl.catchupBlockedUntilMs || 0);
+    const holdCatchup = prevMode === 'catchup' && catchupAllowed && controlBuf > catchupFloor && bufSec > catchupFloor;
     const enterCatchup =
+      catchupAllowed &&
       hasFullTroughWindow &&
       highDwellMs >= 1500 &&
       controlBuf >= highTrigger &&
-      bufSec > minBuf + 0.25 &&
+      bufSec > catchupFloor + 0.20 &&
       (prevMode === 'off' || sinceTransitionMs >= 1500);
 
     if (holdCatchup || enterCatchup) {
       nextMode = 'catchup';
       nextSpeed = maxSpd;
       reason = holdCatchup
-        ? `rattrapage_creux(${controlBuf.toFixed(2)}s->${releaseTarget.toFixed(2)}s)`
+        ? `rattrapage_creux(${controlBuf.toFixed(2)}s->${catchupFloor.toFixed(2)}s)`
         : `surplus_creux(${controlBuf.toFixed(2)}s>=${highTrigger.toFixed(2)}s)`;
     } else {
-      // Zone 2: Calm deadband `[floor - 0.15s .. floor + 0.45s]` on 3s trough -> strict 1.00x, zero log spam!
+      // Zone 2: Calm deadband `[lowTrigger .. highTrigger)` on 3s trough -> strict 1.00x, zero log spam!
       nextMode = 'stable';
       nextSpeed = 1.0;
       clamped = false;
@@ -8864,9 +9105,10 @@ function tickLiveLatencyController() {
   if (nextMode !== prevMode || Math.abs(nextSpeed - prevSpeed) >= 0.005) {
     ctrl.lastTransitionAtMs = nowMs;
     const latStr = broadcasterLat != null ? `${broadcasterLat.toFixed(2)}s` : '-';
+    const boostStr = jitterBoost > 0 ? `+${jitterBoost.toFixed(2)}s` : '';
     diagLog(
       'BUFFER',
-      `[${chTag}] Vitesse ${prevMode}(${prevSpeed.toFixed(2)}x) -> ${nextMode}(${nextSpeed.toFixed(2)}x) · ${reason} · buf=${bufSec.toFixed(2)}s creux3s=${minBuf3s.toFixed(2)}s (4s: ${minBuf4s.toFixed(2)}-${maxBuf4s.toFixed(2)}s Δ=${span4s.toFixed(2)}s) · lat=${latStr} · plancher=${minBuf.toFixed(1)}s`
+      `[${chTag}] Vitesse ${prevMode}(${prevSpeed.toFixed(2)}x) -> ${nextMode}(${nextSpeed.toFixed(2)}x) · ${reason} · buf=${bufSec.toFixed(2)}s creux3s=${minBuf3s.toFixed(2)}s (4s: ${minBuf4s.toFixed(2)}-${maxBuf4s.toFixed(2)}s Δ=${span4s.toFixed(2)}s) · lat=${latStr} · plancher=${baseFloor.toFixed(1)}s${boostStr}`
     );
   }
   ctrl.active = true;
@@ -9576,7 +9818,18 @@ function startHlsPlayback(playlistUrl, isVod) {
     if (state.hls !== hls) return;
     const httpCode = data?.response?.code ? ` HTTP=${data.response.code}` : '';
     const now = Date.now();
-    if (data.fatal || now - lastNonFatalLogAt > 1500) {
+    const mainInAdBreak = Boolean(
+      state.lastAdInBreak ||
+      state.swapHidingAd ||
+      state.swapBackupStarting ||
+      state.swapBackupActive ||
+      state.swapReturning
+    );
+    const isHiddenAdStall =
+      !data.fatal &&
+      mainInAdBreak &&
+      (data.details === 'bufferStalledError' || data.details === 'bufferNudgeOnStall');
+    if (!isHiddenAdStall && (data.fatal || now - lastNonFatalLogAt > 1500)) {
       if (!data.fatal) lastNonFatalLogAt = now;
       diagLog(
         'HLS',
@@ -9602,7 +9855,7 @@ function startHlsPlayback(playlistUrl, isVod) {
           !state.isInLiveDvrPlayback &&
           !state.audioOnlyMode &&
           state.liveAutoQuality &&
-          !state.lastAdInBreak &&
+          !mainInAdBreak &&
           (video.currentTime || 0) > 6.0 &&
           bufNow < 0.35 &&
           (lc?.diagLastSegMs || 0) >= 2400
@@ -26773,7 +27026,7 @@ async function syncAdblockStatus(force = false) {
         ? 'tone-info'
         : bufSec < 0.8
           ? 'tone-bad'
-          : ctrl?.mode === 'recover' || bufSec < targets.minBuffer - 0.15
+          : ctrl?.mode === 'recover' || bufSec < Math.max(LIVE_REBUILD_MIN_TRIGGER_SEC, targets.minBuffer - LIVE_REBUILD_HYSTERESIS_SEC)
             ? 'tone-warn'
             : 'tone-ok';
       const latTone =
