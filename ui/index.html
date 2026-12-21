@@ -475,6 +475,7 @@
                         <video id="dvrPreviewVideo" class="dvr-preview-video hidden" muted playsinline preload="auto"></video>
                         <img id="dvrPreviewCacheImg" class="dvr-preview-cache-img hidden" alt="" />
                       </div>
+                      <div id="dvrPreviewChapter" class="dvr-preview-chapter hidden"></div>
                       <div class="dvr-preview-pill">
                         <span id="dvrPreviewTime">00:00</span>
                         <span id="dvrPreviewSep" class="dvr-preview-sep">·</span>
@@ -484,6 +485,7 @@
                     <div id="dvrTrack" class="dvr-track">
                       <div id="dvrBuffer" class="dvr-buffer"></div>
                       <div id="dvrDmcaLayer" class="dvr-dmca-layer"></div>
+                      <div id="dvrChaptersLayer" class="dvr-chapters-layer"></div>
                       <div id="dvrProgress" class="dvr-progress"></div>
                       <div id="dvrThumbDot" class="dvr-thumb-dot"></div>
                     </div>
@@ -515,6 +517,12 @@
                     <div class="hud-right">
                       <!-- One-click return to Multi-Stream when opened in solo player from a Multi-Stream tile -->
                       <button id="btnHudBackMulti" class="hud-pill-btn active hidden" data-i18n-title="tt_back_multi" title="Revenir au Multi-Stream"></button>
+
+                      <!-- VOD-only Chapters popover button (auto-hidden when no chapters or in LIVE!) -->
+                      <div class="popover-anchor">
+                        <button id="btnVodChapters" class="hud-pill-btn hidden" data-i18n-title="tt_vod_chapters" title="Chapitres"></button>
+                        <div id="vodChaptersMenu" class="vod-chapters-menu hidden"></div>
+                      </div>
 
                       <!-- DVR / VOD-only playback speed button with speedometer icon (0.25x..8x, auto-hidden in LIVE!) -->
                       <div class="popover-anchor">
@@ -626,11 +634,29 @@
                   <button id="chatSharedHeaderBtn" type="button" class="chat-shared-hdr-btn hidden"></button>
                 </div>
                 <div class="chat-header-actions">
+                  <button id="btnChatViewers" class="icon-btn small" data-i18n-title="tt_chat_viewers" title="Liste des spectateurs"></button>
                   <button id="btnChatOverlayOpts" class="icon-btn small hidden" data-i18n-title="tt_chat_overlay_opts" title="Options de l'overlay chat"></button>
                   <button id="btnChatOverlayLock" class="icon-btn small hidden" data-i18n-title="tt_chat_overlay_lock" title="Mode lecture seule (clic à travers)"></button>
                   <button id="btnChatOverlayDock" class="icon-btn small hidden" data-i18n-title="tt_chat_overlay_dock" title="Rattacher le chat sur le côté"></button>
                   <button id="btnChatSideSwap" class="icon-btn small" data-i18n-title="tt_swap_chat" title="Inverser côté gauche / droite"></button>
                 </div>
+              </div>
+              <div id="chatViewersPanel" class="chat-viewers-panel hidden">
+                <div class="cvp-head">
+                  <div class="cvp-head-l">
+                    <span id="cvpHeadIco" class="cvp-head-ico"></span>
+                    <span class="cvp-title" data-i18n="chat_viewers_title">Spectateurs</span>
+                    <span id="cvpCountBadge" class="cvp-count">0</span>
+                  </div>
+                  <div class="cvp-head-r">
+                    <button type="button" id="btnCvpRefresh" class="icon-btn small" data-i18n-title="refresh" title="Actualiser"></button>
+                    <button type="button" id="btnCvpClose" class="icon-btn small" data-i18n-title="ps_close" title="Fermer"></button>
+                  </div>
+                </div>
+                <div class="cvp-search-wrap">
+                  <input id="cvpSearchInput" type="text" class="cvp-search-input" data-i18n-placeholder="chat_viewers_search" placeholder="Filtrer les spectateurs…" autocomplete="off" spellcheck="false" />
+                </div>
+                <div id="cvpBody" class="cvp-body"></div>
               </div>
               <div id="chatOverlayBar" class="chat-overlay-bar hidden">
                 <div class="cov-row">

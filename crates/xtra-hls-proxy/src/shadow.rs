@@ -1592,6 +1592,7 @@ pub async fn resolve_clean_swap_backup_master<F>(
     failed_candidates_this_break: &HashSet<String>,
     geo_blocked_proxies: &HashSet<String>,
     max_height: Option<u32>,
+    is_midroll: bool,
     on_probing: F,
 ) -> (Option<ResolvedSwapBackup>, Vec<String>)
 where
@@ -1619,6 +1620,7 @@ where
         &last_resort_proxies,
         winner.as_ref().map(|(k, p)| (k.as_str(), *p)),
         include_signed_in,
+        is_midroll,
     )
     .into_iter()
     .filter(|c| !failed_candidates_this_break.contains(&c.key()))

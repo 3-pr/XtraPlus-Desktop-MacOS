@@ -517,6 +517,9 @@ pub struct ChatConfig {
     /// Native Chromium spellchecker & right-click suggestions in chat input
     #[serde(default = "default_true")]
     pub spellcheck: bool,
+    /// Bypass Twitch's identical-message cooldown by alternating an invisible Unicode U+E0000 suffix (7TV-style)
+    #[serde(default)]
+    pub allow_duplicate_messages: bool,
 }
 
 fn default_chat_font_family() -> String {
@@ -629,6 +632,7 @@ impl Default for ChatConfig {
             overlay_per_channel: false,
             font_family: default_chat_font_family(),
             spellcheck: true,
+            allow_duplicate_messages: false,
         }
     }
 }
@@ -1117,6 +1121,9 @@ pub struct AppConfig {
     pub discord_rpc: DiscordRpcConfig,
     pub gql_client_id_web: String,
     pub gql_client_id_android: String,
+    /// Persistent per-install `X-Device-Id` for Twitch GQL endpoints that require one (Android parity)
+    #[serde(default)]
+    pub gql_device_id: String,
     pub active_account_id: Option<String>,
 }
 
@@ -1132,6 +1139,7 @@ impl Default for AppConfig {
             discord_rpc: DiscordRpcConfig::default(),
             gql_client_id_web: "kimne78kx3ncx6brgo4mv6wki5h1ko".to_string(),
             gql_client_id_android: "kd1unb4b3q4t58fwlpcbzcbnm76a8fp".to_string(),
+            gql_device_id: String::new(),
             active_account_id: None,
         }
     }

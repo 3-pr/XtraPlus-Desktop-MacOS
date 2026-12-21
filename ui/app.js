@@ -1181,6 +1181,7 @@ function mountStaticIcons() {
   $('btnSeekBack').innerHTML = Icons.rewind30(20);
   $('btnSeekFwd').innerHTML = Icons.forward30(20);
   if ($('btnHudSpeed')) $('btnHudSpeed').innerHTML = `${Icons.speed(14)}<span>1x</span>`;
+  if ($('btnVodChapters')) $('btnVodChapters').innerHTML = `${Icons.menu(13)}<span>${escapeHtml(t('vod_chapters_btn'))}</span>`;
   $('btnScreenshot').innerHTML = Icons.camera(20);
   if ($('btnChatOverlay')) $('btnChatOverlay').innerHTML = Icons.chatOverlay(20);
   $('btnPlayerSettings').innerHTML = Icons.settingsFill(20);
@@ -1228,6 +1229,10 @@ function mountStaticIcons() {
     if (covAnchorTips[key]) btn.title = covAnchorTips[key];
   });
   $('btnChatSideSwap').innerHTML = Icons.swap(14);
+  if ($('btnChatViewers')) $('btnChatViewers').innerHTML = Icons.users(14);
+  if ($('cvpHeadIco')) $('cvpHeadIco').innerHTML = Icons.users(14);
+  if ($('btnCvpRefresh')) $('btnCvpRefresh').innerHTML = Icons.refresh(13);
+  if ($('btnCvpClose')) $('btnCvpClose').innerHTML = Icons.x(14);
   $('btnChatCollapse').innerHTML = IS_POPOUT_ONLY ? Icons.collapseLeft(15) : Icons.collapseRight(16);
   $('btnChatExpandFloat').innerHTML = IS_POPOUT_ONLY ? Icons.collapseRight(22, 2.2) : Icons.collapseLeft(25, 2.5);
   $('btnCancelReply').innerHTML = Icons.x(13);
@@ -1905,6 +1910,8 @@ function buildShortcutsHtml() {
     { keys: ['M'], desc: t('kbd_mute') },
     { keys: ['↑', '↓'], desc: t('kbd_volume') },
     { keys: ['←', '→'], desc: t('kbd_seek_10') },
+    { keys: ['<', '>'], desc: t('kbd_speed') },
+    { keys: [',', '.'], desc: t('kbd_frame_step') },
     { keys: ['F'], desc: t('kbd_fullscreen') },
     { keys: ['Alt', 'T'], desc: t('kbd_theatre') },
     { keys: ['C'], desc: t('kbd_chat') },
@@ -3176,7 +3183,12 @@ function updateScrollSentinel(id, hasNext, loading) {
   }
 }
 
-async function loadTopStreams() {
+async function loadTopStreams(force = false) {
+  const effLang = getEffectiveLang(state.langFilter);
+  const reqKey = `${effLang}|${state.sortFilter || 'VIEWER_COUNT'}`;
+  if (!force && state._topStreamsInFlight && state._topStreamsInFlightKey === reqKey) {
+    return state._topStreamsInFlight;
+  }
   stopCardHoverPreview();
   state.homeCursor = null;
   state.homeHasNext = false;
@@ -3186,28 +3198,37 @@ async function loadTopStreams() {
     homeGrid.innerHTML = renderSkeletonCardsHtml(12);
   }
   updateScrollSentinel('homeScrollSentinel', false, false);
-  try {
-    const effLang = getEffectiveLang(state.langFilter);
-    const langs = effLang && effLang !== 'all' ? [effLang] : [];
-    const page = await invoke('fetch_top_streams_page', {
-      languages: langs,
-      game: null,
-      sort: state.sortFilter,
-      limit: 24,
-      after: null,
-    });
-    state.topStreams = page.streams || [];
-    state.homeCursor = page.cursor || null;
-    state.homeHasNext = Boolean(page.has_next && page.cursor);
-    state.lastHomeRefreshAt = Date.now();
-    $('homeTitle').textContent = t('nav_popular');
-    $('homeSubtitle').textContent = t('home_subtitle');
-    renderStreamGrid($('homeGrid'), filterHiddenCategoryStreams(state.topStreams));
-    updateScrollSentinel('homeScrollSentinel', state.homeHasNext, false);
-    if (state.view === 'dashboard') renderHomeDashboardDom();
-  } catch (e) {
-    $('homeGrid').innerHTML = `<div style="color:var(--danger)">${escapeHtml(t('err_load_prefix', { err: e }))}</div>`;
-  }
+  const run = (async () => {
+    try {
+      const langs = effLang && effLang !== 'all' ? [effLang] : [];
+      const page = await invoke('fetch_top_streams_page', {
+        languages: langs,
+        game: null,
+        sort: state.sortFilter,
+        limit: 24,
+        after: null,
+      });
+      state.topStreams = page.streams || [];
+      state.homeCursor = page.cursor || null;
+      state.homeHasNext = Boolean(page.has_next && page.cursor);
+      state.lastHomeRefreshAt = Date.now();
+      $('homeTitle').textContent = t('nav_popular');
+      $('homeSubtitle').textContent = t('home_subtitle');
+      renderStreamGrid($('homeGrid'), filterHiddenCategoryStreams(state.topStreams));
+      updateScrollSentinel('homeScrollSentinel', state.homeHasNext, false);
+      if (state.view === 'dashboard') renderHomeDashboardDom();
+    } catch (e) {
+      $('homeGrid').innerHTML = `<div style="color:var(--danger)">${escapeHtml(t('err_load_prefix', { err: e }))}</div>`;
+    } finally {
+      if (state._topStreamsInFlight === run) {
+        state._topStreamsInFlight = null;
+        state._topStreamsInFlightKey = null;
+      }
+    }
+  })();
+  state._topStreamsInFlight = run;
+  state._topStreamsInFlightKey = reqKey;
+  return run;
 }
 
 async function loadMoreTopStreams() {
@@ -3492,25 +3513,36 @@ function renderTopGamesGrid(appendGames = null) {
   });
 }
 
-async function loadTopGames() {
+async function loadTopGames(force = false) {
+  if (!force && state._topGamesInFlight) {
+    return state._topGamesInFlight;
+  }
   state.gamesCursor = null;
   state.gamesHasNext = false;
   state.gamesLoadingMore = false;
   if ($('gamesGrid') && !(state.topGames || []).length) {
     $('gamesGrid').innerHTML = renderSkeletonGamesHtml(18);
   }
-  try {
-    const page = await invoke('fetch_top_games_page', { limit: 30, after: null });
-    state.topGames = page.games || [];
-    state.gamesCursor = page.cursor || null;
-    state.gamesHasNext = Boolean(page.has_next && page.cursor);
-    state.lastBrowseRefreshAt = Date.now();
-    renderTopGamesGrid();
-    if (!state.browseCategory) updateScrollSentinel('gamesScrollSentinel', state.gamesHasNext, false);
-    if (state.view === 'dashboard') renderHomeDashboardDom();
-  } catch (e) {
-    console.error(e);
-  }
+  const run = (async () => {
+    try {
+      const page = await invoke('fetch_top_games_page', { limit: 30, after: null });
+      state.topGames = page.games || [];
+      state.gamesCursor = page.cursor || null;
+      state.gamesHasNext = Boolean(page.has_next && page.cursor);
+      state.lastBrowseRefreshAt = Date.now();
+      renderTopGamesGrid();
+      if (!state.browseCategory) updateScrollSentinel('gamesScrollSentinel', state.gamesHasNext, false);
+      if (state.view === 'dashboard') renderHomeDashboardDom();
+    } catch (e) {
+      console.error(e);
+    } finally {
+      if (state._topGamesInFlight === run) {
+        state._topGamesInFlight = null;
+      }
+    }
+  })();
+  state._topGamesInFlight = run;
+  return run;
 }
 
 async function loadMoreTopGames() {
@@ -6123,6 +6155,92 @@ function showSeekOsd(deltaSec) {
   }, 1150);
 }
 
+function showPlayerTextOsd(iconHtml, label) {
+  const osd = $('videoVolOsd');
+  if (!osd) return;
+  state.seekOsdAccum = 0;
+  osd.innerHTML = `${iconHtml || ''}<span>${escapeHtml(label)}</span>`;
+  osd.classList.remove('hidden');
+  clearTimeout(state.volOsdTimer);
+  state.volOsdTimer = setTimeout(() => osd.classList.add('hidden'), 1100);
+}
+
+const VOD_SPEED_STEPS = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 3.0, 4.0, 6.0, 8.0];
+const KBD_SPEED_STEPS = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
+
+function applyVodPlaybackSpeed(nextSpeed, showOsd = false) {
+  const spd = Number(nextSpeed) || 1.0;
+  state.playbackSpeed = spd;
+  const v = $('mainVideo');
+  if (v) {
+    if ('preservesPitch' in v) v.preservesPitch = true;
+    v.playbackRate = spd;
+  }
+  // Dynamically expand forward buffer for smooth 2x/4x/8x DVR fast-forward without stalls!
+  if (state.hls && (state.isVod || state.isInLiveDvrPlayback || state.liveVodActive)) {
+    state.hls.config.maxBufferLength = spd >= 2 ? Math.min(90, 30 * spd) : 30;
+    state.hls.config.maxMaxBufferLength = spd >= 2 ? 120 : 60;
+  }
+  updateHudSpeedButtonLabel();
+  if (showOsd) {
+    showPlayerTextOsd(Icons.speed(18), `${spd}x`);
+  }
+}
+
+function stepVodSpeed(dir) {
+  if (!(state.isVod || state.isInLiveDvrPlayback || state.liveVodActive)) return false;
+  const cur = Number(state.playbackSpeed) || 1.0;
+  let idx = KBD_SPEED_STEPS.findIndex((s) => Math.abs(s - cur) < 0.01);
+  if (idx < 0) {
+    idx = KBD_SPEED_STEPS.findIndex((s) => s > cur);
+    if (idx < 0) idx = KBD_SPEED_STEPS.length - 1;
+  }
+  const nextIdx = Math.max(0, Math.min(KBD_SPEED_STEPS.length - 1, idx + (dir > 0 ? 1 : -1)));
+  applyVodPlaybackSpeed(KBD_SPEED_STEPS[nextIdx], true);
+  return true;
+}
+
+function getActivePlaybackFps() {
+  if (state.hls && Array.isArray(state.hls.levels) && state.hls.currentLevel >= 0) {
+    const lvl = state.hls.levels[state.hls.currentLevel];
+    const fr = Number(lvl?.attrs?.['FRAME-RATE'] || lvl?.frameRate || 0);
+    if (Number.isFinite(fr) && fr >= 15 && fr <= 120) return fr;
+    const name = String(lvl?.name || lvl?.attrs?.NAME || '');
+    if (name.includes('60')) return 60;
+    if (name.includes('30')) return 30;
+  }
+  if (Number.isFinite(state.measuredFps) && state.measuredFps >= 20 && state.measuredFps <= 120) {
+    return state.measuredFps >= 45 ? 60 : 30;
+  }
+  return 60;
+}
+
+function stepVodFrame(dir) {
+  if (!(state.isVod || state.isInLiveDvrPlayback || state.liveVodActive)) return false;
+  const v = $('mainVideo');
+  if (!v) return false;
+  if (!v.paused) {
+    try { v.pause(); } catch (_) {}
+  }
+  const fps = getActivePlaybackFps();
+  const frameStep = 1 / fps;
+  const b = getDvrBounds();
+  const baseTime = v.currentTime || 0;
+  let next = Math.max(0, baseTime + (dir > 0 ? frameStep : -frameStep));
+  if (b && b.end > 0) {
+    const maxPos = state.liveVodActive && !state.isVod ? Math.max(0, b.end) : b.end;
+    next = Math.min(maxPos, next);
+  }
+  state.dvrSeekLockUntil = Date.now() + 700;
+  v.currentTime = next;
+  if (b && b.duration > 0) {
+    setDvrCursorPercent(((next - b.start) / b.duration) * 100);
+  }
+  const lbl = dir > 0 ? `+1f · ${fmtDurationSecs(next)}` : `-1f · ${fmtDurationSecs(next)}`;
+  showPlayerTextOsd(dir > 0 ? Icons.forward30(16) : Icons.rewind30(16), lbl);
+  return true;
+}
+
 // Real-Time Mouse-Following Video Magnifier Loupe (Canvas 60fps synced directly to active <video>!)
 function setVideoLoupeEnabled(on) {
   state.loupeEnabled = Boolean(on);
@@ -6204,8 +6322,7 @@ function updateHudSpeedButtonLabel() {
 function renderHudSpeedMenu() {
   const menu = $('hudSpeedMenu');
   if (!menu) return;
-  const speeds = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 3.0, 4.0, 6.0, 8.0];
-  menu.innerHTML = speeds
+  menu.innerHTML = VOD_SPEED_STEPS
     .map(
       (s) => `<button type="button" class="hud-speed-opt ${state.playbackSpeed === s ? 'active' : ''}" data-spd="${s}">
         <span>${s === 1 ? '1x (Normal)' : `${s}x`}</span>
@@ -6215,23 +6332,152 @@ function renderHudSpeedMenu() {
   menu.querySelectorAll('[data-spd]').forEach((b) => {
     b.onclick = (e) => {
       e.stopPropagation();
-      state.playbackSpeed = Number(b.dataset.spd);
-      const v = $('mainVideo');
-      if (v) {
-        if ('preservesPitch' in v) v.preservesPitch = true;
-        v.playbackRate = state.playbackSpeed;
-      }
-      // Dynamically expand forward buffer for smooth 2x/4x/8x DVR fast-forward without stalls!
-      if (state.hls && (state.isVod || state.isInLiveDvrPlayback || state.liveVodActive)) {
-        state.hls.config.maxBufferLength = state.playbackSpeed >= 2 ? Math.min(90, 30 * state.playbackSpeed) : 30;
-        state.hls.config.maxMaxBufferLength = state.playbackSpeed >= 2 ? 120 : 60;
-      }
-      updateHudSpeedButtonLabel();
+      applyVodPlaybackSpeed(Number(b.dataset.spd), false);
       menu.classList.add('hidden');
       $('videoStage')?.classList.remove('hud-pinned');
       $('videoStage')?._scheduleHudAutoHide?.();
     };
   });
+}
+
+// ==================== VOD CHAPTERS (GAME_CHANGE MARKERS) ====================
+function clearVodChapters() {
+  state.activeVodChapters = [];
+  $('btnVodChapters')?.classList.add('hidden');
+  $('vodChaptersMenu')?.classList.add('hidden');
+  $('dvrPreviewChapter')?.classList.add('hidden');
+  const layer = $('dvrChaptersLayer');
+  if (layer) layer.innerHTML = '';
+}
+
+function fmtChapterDuration(secs) {
+  const s = Math.max(0, Math.round(Number(secs) || 0));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  if (h > 0) return m > 0 ? `${h}h ${m}m` : `${h}h`;
+  if (m > 0) return `${m}m`;
+  return `${s}s`;
+}
+
+function findVodChapterAt(sec) {
+  const list = state.activeVodChapters;
+  if (!Array.isArray(list) || !list.length) return null;
+  let match = list[0];
+  for (let i = 0; i < list.length; i++) {
+    if (list[i].position_secs <= sec + 0.5) match = list[i];
+    else break;
+  }
+  return match;
+}
+
+function renderVodChapterTicks(totalLenSecs) {
+  const layer = $('dvrChaptersLayer');
+  if (!layer) return;
+  const list = state.activeVodChapters || [];
+  const v = $('mainVideo');
+  const total = Number(totalLenSecs) || (v && Number.isFinite(v.duration) && v.duration > 0 ? v.duration : 0);
+  if (!list.length || total <= 0) {
+    layer.innerHTML = '';
+    return;
+  }
+  layer.innerHTML = list
+    .filter((ch) => ch.position_secs > 5 && ch.position_secs < total - 5)
+    .map((ch) => {
+      const pct = Math.max(0.5, Math.min(99.5, (ch.position_secs / total) * 100));
+      return `<span class="dvr-chapter-tick" style="left:${pct.toFixed(3)}%"></span>`;
+    })
+    .join('');
+}
+
+function renderVodChaptersMenu() {
+  const menu = $('vodChaptersMenu');
+  if (!menu) return;
+  const list = state.activeVodChapters || [];
+  if (!list.length) {
+    menu.classList.add('hidden');
+    return;
+  }
+  if (state.isVod && state.activeVodChapters?.length) {
+    renderVodChapterTicks();
+  }
+  const curPos = $('mainVideo')?.currentTime || 0;
+  const activeCh = findVodChapterAt(curPos);
+  menu.innerHTML = `
+    <div class="vod-ch-head">
+      <span>${escapeHtml(t('vod_chapters_title'))}</span>
+      <span class="vod-ch-count">${list.length}</span>
+    </div>
+    <div class="vod-ch-list">
+      ${list
+        .map((ch, idx) => {
+          const isAct = activeCh && activeCh.position_secs === ch.position_secs;
+          const artHtml = ch.box_art_url
+            ? `<img class="vod-ch-art" src="${escapeHtml(ch.box_art_url)}" alt="" loading="lazy" />`
+            : `<span class="vod-ch-art-ph"></span>`;
+          const durTxt = ch.duration_secs > 0 ? fmtChapterDuration(ch.duration_secs) : '';
+          return `<button type="button" class="vod-ch-item ${isAct ? 'active' : ''}" data-ch-idx="${idx}">
+            ${artHtml}
+            <div class="vod-ch-info">
+              <div class="vod-ch-name">${escapeHtml(ch.game_name)}</div>
+              <div class="vod-ch-meta">
+                <span class="vod-ch-ts">${escapeHtml(fmtDurationSecs(ch.position_secs))}</span>
+                ${durTxt ? `<span>·</span><span>${escapeHtml(durTxt)}</span>` : ''}
+              </div>
+            </div>
+          </button>`;
+        })
+        .join('')}
+    </div>`;
+  menu.querySelectorAll('[data-ch-idx]').forEach((btn) => {
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      const ch = list[Number(btn.dataset.chIdx)];
+      if (!ch) return;
+      const v = $('mainVideo');
+      if (v) {
+        const target = Math.max(0, Number(ch.position_secs) || 0);
+        const b = getDvrBounds();
+        state.dvrSeekLockUntil = Date.now() + 900;
+        v.currentTime = target;
+        if (b && b.duration > 0) setDvrCursorPercent(((target - b.start) / b.duration) * 100);
+        if (state.chatReplay?.active) notifyChatReplayPosition(Math.round(target * 1000));
+        showPlayerTextOsd(Icons.menu(16), ch.game_name);
+      }
+      menu.classList.add('hidden');
+      $('videoStage')?.classList.remove('hud-pinned');
+      $('videoStage')?._scheduleHudAutoHide?.();
+    };
+  });
+}
+
+async function loadVodChapters(vodId, totalLenSecs = 0) {
+  clearVodChapters();
+  const cleanId = String(vodId || '').replace(/^v/i, '').trim();
+  if (!cleanId) return;
+  try {
+    const raw = await invoke('get_vod_chapters', { video_id: cleanId });
+    if (!state.isVod || String(state.activeVodMeta?.id || '').replace(/^v/i, '').trim() !== cleanId) {
+      return;
+    }
+    const chapters = Array.isArray(raw) ? raw.filter((c) => c && c.game_name) : [];
+    if (!chapters.length) return;
+    // Fill any missing duration using the next chapter's timestamp or total VOD length
+    for (let i = 0; i < chapters.length; i++) {
+      if (!chapters[i].duration_secs || chapters[i].duration_secs <= 0) {
+        const nextPos = i + 1 < chapters.length ? chapters[i + 1].position_secs : Number(totalLenSecs) || 0;
+        if (nextPos > chapters[i].position_secs) {
+          chapters[i].duration_secs = nextPos - chapters[i].position_secs;
+        }
+      }
+    }
+    state.activeVodChapters = chapters;
+    const btn = $('btnVodChapters');
+    if (btn) {
+      btn.innerHTML = `${Icons.menu(13)}<span>${escapeHtml(t('vod_chapters_btn'))}</span>`;
+      btn.classList.remove('hidden');
+    }
+    renderVodChapterTicks(totalLenSecs);
+  } catch (_) {}
 }
 
 function applyAudioSettings() {
@@ -7118,9 +7364,11 @@ async function openStream(stream, opts = {}) {
   updateBackToMultiButton();
   state.isVod = false;
   state.isInLiveDvrPlayback = false;
+  clearVodChapters();
   hideOfflineChannelBanner();
   state.liveDvrInfo = null;
   state.activeStoryboard = null;
+  clearVodChapters();
   destroyDvrPreviewPlayer();
   state.pendingSeekSecs = null;
   state.dvrSeekLockUntil = 0;
@@ -7293,6 +7541,7 @@ async function openVod(vod) {
   hideOfflineChannelBanner();
   state.liveDvrInfo = null;
   state.activeStoryboard = null;
+  clearVodChapters();
   destroyDvrPreviewPlayer();
   const resumePos = Number(vod.resume_position_secs || vod.position_secs || 0);
   state.pendingSeekSecs = resumePos > 10 ? resumePos : null;
@@ -7405,6 +7654,9 @@ async function openVod(vod) {
   }
   applyDefaultQualityForFreshPlayback(false);
   startHlsPlayback(url, true);
+  if (vod.id && !vod.is_recovered_vod) {
+    loadVodChapters(vod.id, Number(vod.length_seconds) || 0);
+  }
   syncDiscordRichPresence(true);
 }
 
@@ -9493,6 +9745,7 @@ async function restoreLastMultiStream() {
 function stopMainPlayer() {
   flushWatchStatsTick();
   flushVodProgressNow();
+  clearVodChapters();
   hideChatEmoteTooltip();
   if (state.theatreMode) {
     setTheatreMode(false);
@@ -10446,11 +10699,22 @@ function updateDvrHoverPreview(clientX) {
   tip.style.left = `${clampedX}px`;
   tip.classList.remove('hidden');
 
+  const chTip = $('dvrPreviewChapter');
   if (bounds.mode === 'vod') {
     $('dvrPreviewTime').textContent = fmtDurationSecs(hoverSec);
     $('dvrPreviewClock').textContent = '';
     $('dvrPreviewSep').classList.add('hidden');
+    if (chTip) {
+      const ch = findVodChapterAt(hoverSec);
+      if (ch && ch.game_name) {
+        chTip.textContent = ch.game_name;
+        chTip.classList.remove('hidden');
+      } else {
+        chTip.classList.add('hidden');
+      }
+    }
   } else {
+    if (chTip) chTip.classList.add('hidden');
     const behind = Math.max(0, Math.floor(bounds.end - hoverSec));
     $('dvrPreviewTime').textContent = behind < 5 ? t('live_badge') : fmtRelativeBehind(behind);
     const wallTime = new Date(Date.now() - behind * 1000);
@@ -10525,6 +10789,18 @@ function fmtLocaleNumber(n) {
     return num.toLocaleString(getAppLanguage() || undefined);
   } catch (_) {
     return num.toLocaleString();
+  }
+}
+
+function fmtPredictionOdds(totalPts, outcomePts) {
+  const val = outcomePts > 0 && totalPts > 0 ? totalPts / outcomePts : 1;
+  try {
+    return new Intl.NumberFormat(getAppLanguage() || undefined, {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    }).format(val);
+  } catch (_) {
+    return val.toFixed(2);
   }
 }
 
@@ -11183,6 +11459,7 @@ function enterMultiStreamWith(extraStream = null, skipPicker = false) {
 
   if (!state.msActive) {
     window.exitExternalPip?.(false);
+    clearActiveRaidBanner();
     state.msActive = true;
     applyChatPlacement();
     applyHudButtonVisibility();
@@ -14056,7 +14333,8 @@ function clearActiveRaidBanner() {
 }
 
 function showActiveRaidBanner(raid, autoGo = false) {
-  if (!raid?.target_login) return;
+  // Never disrupt or exit Multi-Stream when one of the streams (including the first stream) starts a raid!
+  if (state.msActive || !raid?.target_login) return;
   clearInterval(state.raidTimer);
   state.activeRaid = { ...raid, remaining: Math.max(3, raid.countdown_secs || 10), dismissed: false };
   const el = $('chatRaidBanner');
@@ -14120,6 +14398,9 @@ function showActiveRaidBanner(raid, autoGo = false) {
 
 function connectChatTo(login, channelId, displayName) {
   stopChatReplay(false);
+  closeChatViewersPanel();
+  state.chatViewersData = null;
+  state.chatViewersChannel = '';
   cancelPendingChatRenderFrame();
   state.chatChannelLogin = login.toLowerCase();
   state.chatChannelId = channelId || '';
@@ -14236,6 +14517,8 @@ function setChatReadOnlyMode(readOnly, kind = null) {
   const lockEl = $('chatReadonlyLock');
 
   if (panel) panel.classList.toggle('is-replay', Boolean(readOnly));
+  $('btnChatViewers')?.classList.toggle('hidden', Boolean(readOnly));
+  if (readOnly) closeChatViewersPanel();
   if (form) form.classList.toggle('chat-readonly', Boolean(readOnly));
   if (readOnly) {
     state.chatSlowUntilMs = 0;
@@ -15574,7 +15857,7 @@ function patchChatEventsBarLive() {
       if (!row) return false;
       const pts = o.total_points || 0;
       const pct = totalPts > 0 ? Math.round((pts / denom) * 100) : 0;
-      const ratio = pts > 0 && totalPts > 0 ? (totalPts / pts).toFixed(2).replace('.', ',') : '1,00';
+      const ratio = fmtPredictionOdds(totalPts, pts);
       const pctEl = row.querySelector('.cep-pct');
       const metaEl = row.querySelector('.cep-meta');
       const fillEl = row.querySelector('.cep-bar-fill');
@@ -15794,7 +16077,7 @@ function renderChatEventsBar() {
             .map((o, idx) => {
               const pts = o.total_points || 0;
               const pct = totalPts > 0 ? Math.round((pts / denom) * 100) : 0;
-              const ratio = pts > 0 && totalPts > 0 ? (totalPts / pts).toFixed(2).replace('.', ',') : '1,00';
+              const ratio = fmtPredictionOdds(totalPts, pts);
               const tone = getPredOutcomeTone(pred, o, idx);
               const isMine = pred.self_bet_outcome_id === o.id;
               const isSelected = state.predDraftOutcomeId === o.id;
@@ -19677,6 +19960,7 @@ function renderChatSettingsDrawer(preserveScroll = true) {
       ${toggleRow(Icons.reply(13), 'show_reply_threads', escapeHtml(t('set_ch_reply_threads')), '', true)}
       ${toggleRow(Icons.chat(13), 'show_deleted_messages', escapeHtml(t('set_ch_deleted')), '')}
       ${toggleRow(Icons.zap(13), 'anti_spam_collapse', escapeHtml(t('set_ch_antispam')), '')}
+      ${toggleRow(Icons.swap(13), 'allow_duplicate_messages', escapeHtml(t('set_ch_allow_dup')), escapeHtml(t('set_ch_allow_dup_desc')))}
     </div>
     <div class="cs-group">
       ${toggleRow(Icons.smile(13), 'enable_7tv', escapeHtml(t('set_ch_7tv')), '', true)}
@@ -21189,6 +21473,7 @@ function buildSettingsSearchIndex() {
     { key: 'ch_7tv', cat: 'chat', sub: 'behavior', title: `${t('set_ch_7tv')} / ${t('set_ch_bttv')} / ${t('set_ch_ffz')}`, desc: t('set_ch_emotes_desc'), crumb: crumb('chat', 'set_sub_chat_behavior') },
     { key: 'ch_sound', cat: 'chat', sub: 'behavior', title: t('set_ch_sound'), desc: t('set_ch_mentions_desc'), crumb: crumb('chat', 'set_sub_chat_behavior') },
     { key: 'ch_spellcheck', cat: 'chat', sub: 'behavior', title: t('set_ch_spellcheck'), desc: t('set_ch_spellcheck_desc'), crumb: crumb('chat', 'set_sub_chat_behavior') },
+    { key: 'ch_allow_dup', cat: 'chat', sub: 'behavior', title: t('set_ch_allow_dup'), desc: t('set_ch_allow_dup_desc'), crumb: crumb('chat', 'set_sub_chat_behavior') },
     { key: 'ch_anon', cat: 'chat', sub: 'behavior', title: t('set_ch_anon'), desc: t('set_ch_anon_desc'), crumb: crumb('chat', 'set_sub_chat_behavior') },
     // Chat - Filters
     { key: 'ch_deleted', cat: 'chat', sub: 'filters', title: t('set_ch_deleted'), desc: t('set_ch_deleted_desc'), crumb: crumb('chat', 'set_sub_chat_filters') },
@@ -22936,6 +23221,7 @@ function renderSettingsPane() {
         ${settingRow(Icons.reply(15), '', escapeHtml(t('set_ch_dbl_reply')), '', `<button class="switch ${c.chat.double_click_reply ? 'on' : ''}" data-ct="double_click_reply"></button>`)}
         ${settingRow(Icons.reply(15), '', escapeHtml(t('set_ch_reply_threads')), escapeHtml(t('set_ch_reply_threads_desc')), `<button class="switch ${c.chat.show_reply_threads !== false ? 'on' : ''}" data-ct="show_reply_threads"></button>`)}
         ${settingRow(Icons.fileText(15), 'tone-accent', escapeHtml(t('set_ch_spellcheck')), escapeHtml(t('set_ch_spellcheck_desc')), `<button class="switch ${c.chat.spellcheck !== false ? 'on' : ''}" data-ct="spellcheck"></button>`, 'ch_spellcheck')}
+        ${settingRow(Icons.swap(15), 'tone-purple', escapeHtml(t('set_ch_allow_dup')), escapeHtml(t('set_ch_allow_dup_desc')), `<button class="switch ${c.chat.allow_duplicate_messages ? 'on' : ''}" data-ct="allow_duplicate_messages"></button>`, 'ch_allow_dup')}
         ${settingRow(Icons.eyeOff(15), '', escapeHtml(t('set_ch_anon')), escapeHtml(t('set_ch_anon_desc')), `<button class="switch ${c.chat.anonymous_mode ? 'on' : ''}" data-ct="anonymous_mode"></button>`, 'ch_anon')}
       </div>`;
     } else {
@@ -29313,12 +29599,32 @@ function bindEvents() {
     showToast(t('toast_screenshot_saved'));
   };
 
+  // VOD-only Chapters button on HUD
+  $('btnVodChapters')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const menu = $('vodChaptersMenu');
+    if (!menu) return;
+    setPlayerSettingsOpen(false);
+    $('hudSpeedMenu')?.classList.add('hidden');
+    if (menu.classList.contains('hidden')) {
+      renderVodChaptersMenu();
+      menu.classList.remove('hidden');
+      $('videoStage')?.classList.add('hud-pinned');
+      $('videoStage')?.classList.remove('hud-idle');
+    } else {
+      menu.classList.add('hidden');
+      $('videoStage')?.classList.remove('hud-pinned');
+      $('videoStage')?._scheduleHudAutoHide?.();
+    }
+  });
+
   // DVR/VOD-only Speed button on HUD
   $('btnHudSpeed')?.addEventListener('click', (e) => {
     e.stopPropagation();
     const menu = $('hudSpeedMenu');
     if (!menu) return;
     setPlayerSettingsOpen(false);
+    $('vodChaptersMenu')?.classList.add('hidden');
     if (menu.classList.contains('hidden')) {
       renderHudSpeedMenu();
       menu.classList.remove('hidden');
@@ -30599,6 +30905,23 @@ function bindEvents() {
     await persistConfig();
   };
 
+  $('btnChatViewers')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (state.chatViewersOpen) closeChatViewersPanel();
+    else openChatViewersPanel(false);
+  });
+  $('btnCvpClose')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    closeChatViewersPanel();
+  });
+  $('btnCvpRefresh')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    openChatViewersPanel(true);
+  });
+  $('cvpSearchInput')?.addEventListener('input', () => {
+    renderChatViewersBody();
+  });
+
   const chatBox = $('chatMessages');
   const resumePill = $('btnChatResumeScroll');
   let sharedTipIntentTimer = null;
@@ -31125,12 +31448,36 @@ function bindEvents() {
     }
     $('chatRestrictionCard')?.classList.add('hidden');
     const replySnap = state.chatReplyTarget ? { ...state.chatReplyTarget } : null;
+    // Optional 7TV-style identical message bypass (alternates invisible U+E0000 suffix when enabled)
+    let wireTxt = txt;
+    if (state.config?.chat?.allow_duplicate_messages) {
+      const nowMs = Date.now();
+      const sameAsLast =
+        state._chatLastSentChannel === state.chatChannelLogin &&
+        state._chatLastSentText === txt &&
+        nowMs - (state._chatLastSentAt || 0) < 35_000;
+      if (sameAsLast) {
+        state._chatDupSuffixToggle = !state._chatDupSuffixToggle;
+        if (state._chatDupSuffixToggle) {
+          wireTxt = `${txt} \u{E0000}`;
+        }
+      } else {
+        state._chatDupSuffixToggle = false;
+      }
+      state._chatLastSentChannel = state.chatChannelLogin;
+      state._chatLastSentText = txt;
+      state._chatLastSentAt = nowMs;
+    }
     try {
-      await chatSendRpc(state.chatChannelLogin, txt, replySnap?.id || null);
+      await chatSendRpc(state.chatChannelLogin, wireTxt, replySnap?.id || null);
       setChatInputText('', false);
       state.chatInputHistory = [txt, ...state.chatInputHistory.filter((x) => x !== txt)].slice(0, 40);
       state.chatInputHistIdx = -1;
       clearChatReplyTarget();
+      // Always resume chat scrolling when sending a message so the user immediately sees their sent message!
+      if (state.chatManualScrollPaused || state.chatHoverPaused) {
+        resumeChatScrollToEdge(true);
+      }
       if (state.chatRoomState?.slow > 0 && !us.is_mod && !isSelfBroadcaster) {
         startChatSlowCooldown(state.chatRoomState.slow);
       }
@@ -31435,6 +31782,7 @@ function bindEvents() {
     if (!e.target.closest('.popover-anchor')) {
       setPlayerSettingsOpen(false);
       $('hudSpeedMenu')?.classList.add('hidden');
+      $('vodChaptersMenu')?.classList.add('hidden');
       $('accountDropdown').classList.add('hidden');
       $('msGroupsPopover').classList.add('hidden');
       $('dropsPopover')?.classList.add('hidden');
@@ -31501,6 +31849,17 @@ function bindEvents() {
       closeShortcutsModal();
       return;
     }
+    if (e.key === 'Escape' && state.chatViewersOpen) {
+      e.preventDefault();
+      closeChatViewersPanel();
+      return;
+    }
+    if (e.key === 'Escape' && !$('vodChaptersMenu')?.classList.contains('hidden')) {
+      e.preventDefault();
+      $('vodChaptersMenu').classList.add('hidden');
+      $('videoStage')?.classList.remove('hud-pinned');
+      return;
+    }
     if (e.key === 'Escape' && !e.defaultPrevented && state.borderlessFullscreen) {
       if (!$('emotePicker')?.classList.contains('hidden')) {
         e.preventDefault();
@@ -31510,6 +31869,11 @@ function bindEvents() {
       if (!$('playerSettingsMenu')?.classList.contains('hidden')) {
         e.preventDefault();
         $('playerSettingsMenu').classList.add('hidden');
+        return;
+      }
+      if (!$('vodChaptersMenu')?.classList.contains('hidden')) {
+        e.preventDefault();
+        $('vodChaptersMenu').classList.add('hidden');
         return;
       }
       e.preventDefault();
@@ -31617,9 +31981,125 @@ function bindEvents() {
           state.dvrSeekLockUntil = Date.now() + 900;
           v.currentTime = next;
         }
+      } else if ((e.key === '>' || e.key === '<') && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (stepVodSpeed(e.key === '>' ? 1 : -1)) {
+          e.preventDefault();
+        }
+      } else if ((e.key === '.' || e.key === ',') && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (stepVodFrame(e.key === '.' ? 1 : -1)) {
+          e.preventDefault();
+        }
       }
     }
   });
+}
+
+// ==================== CHAT VIEWERS (CHATTERS) PANEL ====================
+function closeChatViewersPanel() {
+  state.chatViewersOpen = false;
+  $('chatViewersPanel')?.classList.add('hidden');
+  $('btnChatViewers')?.classList.remove('active');
+}
+
+function renderChatViewersBody() {
+  const body = $('cvpBody');
+  const badge = $('cvpCountBadge');
+  if (!body) return;
+  if (state.chatViewersLoading) {
+    body.innerHTML = `<div class="cvp-empty">${escapeHtml(t('chat_viewers_loading'))}</div>`;
+    return;
+  }
+  const data = state.chatViewersData;
+  if (!data) {
+    body.innerHTML = `<div class="cvp-empty">${escapeHtml(t('chat_viewers_empty'))}</div>`;
+    if (badge) badge.textContent = '0';
+    return;
+  }
+  const totalCount = Number(data.count) || 0;
+  if (badge) badge.textContent = fmtCompact(totalCount);
+
+  const q = String($('cvpSearchInput')?.value || '').trim().toLowerCase();
+  const filterList = (arr) => {
+    const clean = Array.isArray(arr) ? arr : [];
+    return q ? clean.filter((u) => u.toLowerCase().includes(q)) : clean;
+  };
+
+  const groups = [
+    { key: 'broadcasters', cls: 'role-broadcaster', label: t('chat_viewers_broadcaster'), items: filterList(data.broadcasters), cap: 20 },
+    { key: 'moderators', cls: 'role-mod', label: t('chat_viewers_mods'), items: filterList(data.moderators), cap: 150 },
+    { key: 'vips', cls: 'role-vip', label: t('chat_viewers_vips'), items: filterList(data.vips), cap: 150 },
+    { key: 'viewers', cls: 'role-viewer', label: t('chat_viewers_users'), items: filterList(data.viewers), cap: 250 },
+  ].filter((g) => g.items.length > 0);
+
+  if (!groups.length) {
+    body.innerHTML = `<div class="cvp-empty">${escapeHtml(t('chat_viewers_empty'))}</div>`;
+    return;
+  }
+
+  body.innerHTML = groups
+    .map((g) => {
+      const shown = g.items.slice(0, g.cap);
+      const hiddenCount = g.items.length - shown.length;
+      return `<div class="cvp-group">
+        <div class="cvp-group-title ${g.cls}">
+          <span>${escapeHtml(g.label)}</span>
+          <span>${fmtLocaleNumber(g.items.length)}</span>
+        </div>
+        ${shown
+          .map(
+            (login) => `<button type="button" class="cvp-user-btn" data-cvp-login="${escapeHtml(login)}">${escapeHtml(login)}</button>`
+          )
+          .join('')}
+        ${hiddenCount > 0 ? `<div class="cvp-more-note">${escapeHtml(t('chat_viewers_more', { n: fmtLocaleNumber(hiddenCount) }))}</div>` : ''}
+      </div>`;
+    })
+    .join('');
+
+  body.querySelectorAll('[data-cvp-login]').forEach((btn) => {
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      const login = btn.dataset.cvpLogin;
+      if (!login) return;
+      openViewerCard({ sender_login: login, sender_display: login }, btn);
+    };
+  });
+}
+
+async function openChatViewersPanel(forceRefresh = false) {
+  const login = (state.chatChannelLogin || state.activeStream?.channel_login || '').toLowerCase();
+  if (!login || state.chatReplay?.active) return;
+  const panel = $('chatViewersPanel');
+  if (!panel) return;
+  state.chatViewersOpen = true;
+  panel.classList.remove('hidden');
+  $('btnChatViewers')?.classList.add('active');
+  const freshCache =
+    !forceRefresh &&
+    state.chatViewersChannel === login &&
+    state.chatViewersData &&
+    Date.now() - (state.chatViewersFetchedAt || 0) < 20_000;
+  if (freshCache) {
+    renderChatViewersBody();
+    return;
+  }
+  state.chatViewersLoading = true;
+  renderChatViewersBody();
+  try {
+    const info = await invoke('get_channel_chatters', {
+      login,
+      channel_id: state.chatChannelId || state.activeStream?.channel_id || null,
+    });
+    if ((state.chatChannelLogin || state.activeStream?.channel_login || '').toLowerCase() !== login) return;
+    state.chatViewersData = info || null;
+    state.chatViewersChannel = login;
+    state.chatViewersFetchedAt = Date.now();
+  } catch (err) {
+    diagLog('CHAT', `[${login}] Erreur liste spectateurs: ${err}`, 'WARN');
+    state.chatViewersData = null;
+  } finally {
+    state.chatViewersLoading = false;
+    renderChatViewersBody();
+  }
 }
 
 // ==================== CUSTOMIZABLE XTRAPLUS HOME DASHBOARD (TvHomeRows parity) ====================
@@ -34410,7 +34890,9 @@ function openStreamInNewTab(stream, { background = false, fastHandoff = false } 
   const login = String(stream.channel_login).trim().toLowerCase();
   if (!login) return '';
 
-  const existing = (state.streamTabs || []).find((tb) => (tb.channel_login || '').toLowerCase() === login);
+  const existing = (state.streamTabs || []).find(
+    (tb) => !tb.ms_active && (tb.channel_login || '').toLowerCase() === login
+  );
   if (existing) {
     if (!background) activateStreamTab(existing.id);
     return existing.id;

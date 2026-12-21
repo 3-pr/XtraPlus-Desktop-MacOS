@@ -265,53 +265,48 @@ pub fn display_proxy_host(host: &str) -> String {
     }
 }
 
-/// Default Classic Swap direct candidates (Android 1.4.23 + Dec 2026 `android/mobile_feed`, 17 items):
-/// Full Source-quality profiles first (`ps4/site`, `android/site`, `web/frontpage`, `web/site`,
-/// `ios/site`, `ps5/site`, `android/mobile_feed`), followed by `android/autoplay` (mobile then TV),
-/// `android/picture-by-picture`, and the remaining 7 web fallback player types.
+/// Shortlisted Classic Swap direct candidates (exact XtraPlus Android 1.4.27 parity, 7 items):
+/// - `ps4/site` (preroll-only: skipped automatically on midrolls via `is_midroll = true`)
+/// - `web/site` (Source — #1 in TTV-AB & VAFT)
+/// - `ios/site` (Source — distinct iOS platform)
+/// - `android/site` (Source — Android Mobile Client-ID)
+/// - `android/mobile_feed` (Source — Dec 2026 discovery profile)
+/// - `web/frontpage` (Source — second distinct Web profile)
+/// - `android/autoplay` (low/mid-quality safety net when all Source profiles carry ads)
 pub fn classic_swap_default_direct_candidates() -> Vec<BackupCandidate> {
     vec![
         BackupCandidate::direct("ps4", "site"),
-        BackupCandidate::direct_with_cid("android", "site", xtra_twitch::ANDROID_CLIENT_ID),
-        BackupCandidate::direct("web", "frontpage"),
         BackupCandidate::direct("web", "site"),
         BackupCandidate::direct("ios", "site"),
-        BackupCandidate::direct("ps5", "site"),
+        BackupCandidate::direct_with_cid("android", "site", xtra_twitch::ANDROID_CLIENT_ID),
         BackupCandidate::direct_with_cid("android", "mobile_feed", xtra_twitch::ANDROID_CLIENT_ID),
+        BackupCandidate::direct("web", "frontpage"),
         BackupCandidate::direct_with_cid("android", "autoplay", xtra_twitch::ANDROID_CLIENT_ID),
-        BackupCandidate::direct_with_cid("android", "autoplay", xtra_twitch::DEVICE_AUTH_CLIENT_ID),
-        BackupCandidate::direct_with_cid(
-            "android",
-            "picture-by-picture",
-            xtra_twitch::ANDROID_CLIENT_ID,
-        ),
-        BackupCandidate::direct("web", "channel_home_live"),
-        BackupCandidate::direct("web", "dashboard"),
-        BackupCandidate::direct("web", "mobile_web"),
-        BackupCandidate::direct("web", "picture-by-picture"),
-        BackupCandidate::direct("web", "embed"),
-        BackupCandidate::direct("web", "popout"),
-        BackupCandidate::direct("web", "thunderdome"),
     ]
 }
 
-/// Core direct profiles that alternate **signed-in -> anonymous** in place when signed in
-/// (Android 1.4.23 core + `android/mobile_feed`, 8 profiles).
-pub fn classic_swap_signed_in_paired_keys() -> HashSet<String> {
-    [
-        BackupCandidate::direct("ps4", "site").key(),
-        BackupCandidate::direct_with_cid("android", "site", xtra_twitch::ANDROID_CLIENT_ID).key(),
-        BackupCandidate::direct("web", "frontpage").key(),
-        BackupCandidate::direct("web", "site").key(),
-        BackupCandidate::direct("ios", "site").key(),
-        BackupCandidate::direct("ps5", "site").key(),
+/// Direct candidates tried only on opening prerolls (skipped automatically when `is_midroll = true`).
+pub fn classic_swap_preroll_only_keys() -> HashSet<String> {
+    [BackupCandidate::direct("ps4", "site").key()]
+        .into_iter()
+        .collect()
+}
+
+/// Connected non-Web Source profiles tried first on signed-in ad breaks (Android 1.4.27 parity:
+/// non-Web signed-in profiles beat midrolls ~96% of the time, whereas Web signed-in profiles inherit the account's ad break).
+pub fn classic_swap_signed_in_source_candidates() -> Vec<BackupCandidate> {
+    vec![
+        BackupCandidate::direct_with_cid("android", "site", xtra_twitch::ANDROID_CLIENT_ID)
+            .with_auth_token(true),
+        BackupCandidate::direct("ios", "site").with_auth_token(true),
         BackupCandidate::direct_with_cid("android", "mobile_feed", xtra_twitch::ANDROID_CLIENT_ID)
-            .key(),
-        BackupCandidate::direct_with_cid("android", "autoplay", xtra_twitch::ANDROID_CLIENT_ID)
-            .key(),
+            .with_auth_token(true),
     ]
-    .into_iter()
-    .collect()
+}
+
+fn classic_swap_signed_in_autoplay_candidate() -> BackupCandidate {
+    BackupCandidate::direct_with_cid("android", "autoplay", xtra_twitch::ANDROID_CLIENT_ID)
+        .with_auth_token(true)
 }
 
 static LAST_PREWARM_AT: Lazy<Mutex<HashMap<String, u64>>> =
@@ -728,16 +723,44 @@ pub fn build_classic_swap_candidates(
     last_resort_proxies: &[BackupCandidate],
     winner: Option<(&str, bool)>,
     include_signed_in_fallback: bool,
+    is_midroll: bool,
 ) -> Vec<BackupCandidate> {
-    let direct = classic_swap_default_direct_candidates();
+    let preroll_only = classic_swap_preroll_only_keys();
+    let direct: Vec<BackupCandidate> = classic_swap_default_direct_candidates()
+        .into_iter()
+        .filter(|c| !(is_midroll && preroll_only.contains(&c.key())))
+        .collect();
+
     let direct_expanded = if include_signed_in_fallback {
-        let paired_keys = classic_swap_signed_in_paired_keys();
-        let mut out = Vec::with_capacity(direct.len() + paired_keys.len());
-        for cand in direct {
-            if !cand.is_proxy && !cand.use_auth_token && paired_keys.contains(&cand.key()) {
-                out.push(cand.with_auth_token(true));
+        let signed_in_autoplay = classic_swap_signed_in_autoplay_candidate();
+        let anon_autoplay_key = signed_in_autoplay.with_auth_token(false).key();
+        let mut out = Vec::with_capacity(direct.len() + 4);
+        let mut seen = HashSet::with_capacity(direct.len() + 4);
+        let mut push_unique = |c: BackupCandidate| {
+            if seen.insert(c.key()) {
+                out.push(c);
             }
-            out.push(cand);
+        };
+
+        // 1) Preroll-only head (ps4/site) first when not in a midroll
+        for c in direct.iter().filter(|c| preroll_only.contains(&c.key())) {
+            push_unique(c.clone());
+        }
+        // 2) Connected non-Web Source winners next (android/site, ios/site, android/mobile_feed)
+        for c in classic_swap_signed_in_source_candidates() {
+            push_unique(c);
+        }
+        // 3) Anonymous Source profiles (web/site, ios/site, android/site, android/mobile_feed, web/frontpage)
+        for c in direct
+            .iter()
+            .filter(|c| !preroll_only.contains(&c.key()) && c.key() != anon_autoplay_key)
+        {
+            push_unique(c.clone());
+        }
+        // 4) Low/mid-quality safety net (connected then anonymous) right before last-resort proxies
+        push_unique(signed_in_autoplay);
+        for c in direct.iter().filter(|c| c.key() == anon_autoplay_key) {
+            push_unique(c.clone());
         }
         out
     } else {
@@ -924,46 +947,41 @@ mod tests {
             Some("Europe/Paris"),
         );
 
-        // Logged-out order: 7 source-quality direct players first, all 17 directs strictly before proxies
-        let logged_out = build_classic_swap_candidates(&[], &last_resort, None, false);
+        // Logged-out preroll order: 7 shortlisted direct players (ps4/site first), proxies strictly last
+        let logged_out = build_classic_swap_candidates(&[], &last_resort, None, false, false);
         assert!(logged_out.iter().all(|c| !c.use_auth_token));
         assert!(logged_out.iter().take(7).all(|c| !c.is_proxy));
         assert_eq!(format!("{}/{}", logged_out[0].platform, logged_out[0].player_type), "ps4/site");
-        assert_eq!(format!("{}/{}", logged_out[1].platform, logged_out[1].player_type), "android/site");
-        assert_eq!(format!("{}/{}", logged_out[2].platform, logged_out[2].player_type), "web/frontpage");
-        assert_eq!(format!("{}/{}", logged_out[3].platform, logged_out[3].player_type), "web/site");
-        assert_eq!(format!("{}/{}", logged_out[4].platform, logged_out[4].player_type), "ios/site");
-        assert_eq!(format!("{}/{}", logged_out[5].platform, logged_out[5].player_type), "ps5/site");
-        assert_eq!(format!("{}/{}", logged_out[6].platform, logged_out[6].player_type), "android/mobile_feed");
-        assert_eq!(format!("{}/{}", logged_out[7].platform, logged_out[7].player_type), "android/autoplay");
-        assert!(logged_out.iter().any(|c| c.platform == "android" && c.player_type == "picture-by-picture"));
+        assert_eq!(format!("{}/{}", logged_out[1].platform, logged_out[1].player_type), "web/site");
+        assert_eq!(format!("{}/{}", logged_out[2].platform, logged_out[2].player_type), "ios/site");
+        assert_eq!(format!("{}/{}", logged_out[3].platform, logged_out[3].player_type), "android/site");
+        assert_eq!(format!("{}/{}", logged_out[4].platform, logged_out[4].player_type), "android/mobile_feed");
+        assert_eq!(format!("{}/{}", logged_out[5].platform, logged_out[5].player_type), "web/frontpage");
+        assert_eq!(format!("{}/{}", logged_out[6].platform, logged_out[6].player_type), "android/autoplay");
         let first_proxy_idx = logged_out.iter().position(|c| c.is_proxy).unwrap();
-        assert_eq!(first_proxy_idx, classic_swap_default_direct_candidates().len());
+        assert_eq!(first_proxy_idx, 7);
         assert!(logged_out[first_proxy_idx..].iter().all(|c| c.is_proxy && !c.is_user_configured_proxy));
 
-        // Signed-in order: top 8 core profiles alternate auth -> anon in place, proxies strictly last
-        let signed_in = build_classic_swap_candidates(&[], &last_resort, None, true);
-        let expected_pairs = [
-            "ps4/site",
-            "android/site",
-            "web/frontpage",
-            "web/site",
-            "ios/site",
-            "ps5/site",
-            "android/mobile_feed",
-            "android/autoplay",
-        ];
-        for (i, expected) in expected_pairs.iter().enumerate() {
-            let auth_c = &signed_in[i * 2];
-            let anon_c = &signed_in[i * 2 + 1];
-            assert_eq!(format!("{}/{}", auth_c.platform, auth_c.player_type), *expected);
-            assert!(auth_c.use_auth_token, "Expected auth candidate at index {}", i * 2);
-            assert_eq!(format!("{}/{}", anon_c.platform, anon_c.player_type), *expected);
-            assert!(!anon_c.use_auth_token, "Expected anon candidate at index {}", i * 2 + 1);
-            assert_ne!(auth_c.key(), anon_c.key());
-        }
+        // Midroll skips ps4/site automatically -> 6 anonymous direct candidates
+        let logged_out_midroll = build_classic_swap_candidates(&[], &last_resort, None, false, true);
+        assert!(!logged_out_midroll.iter().any(|c| c.platform == "ps4"));
+        assert_eq!(format!("{}/{}", logged_out_midroll[0].platform, logged_out_midroll[0].player_type), "web/site");
+        assert_eq!(logged_out_midroll.iter().position(|c| c.is_proxy).unwrap(), 6);
+
+        // Signed-in midroll order (Android 1.4.27): 3 connected non-Web Source -> 5 anon Source -> auth/anon autoplay -> proxies
+        let signed_in = build_classic_swap_candidates(&[], &last_resort, None, true, true);
+        assert!(!signed_in.iter().any(|c| c.platform == "ps4"));
+        assert!(!signed_in.iter().any(|c| c.platform == "web" && c.use_auth_token));
+        assert_eq!(format!("{}/{}", signed_in[0].platform, signed_in[0].player_type), "android/site");
+        assert!(signed_in[0].use_auth_token);
+        assert_eq!(format!("{}/{}", signed_in[1].platform, signed_in[1].player_type), "ios/site");
+        assert!(signed_in[1].use_auth_token);
+        assert_eq!(format!("{}/{}", signed_in[2].platform, signed_in[2].player_type), "android/mobile_feed");
+        assert!(signed_in[2].use_auth_token);
+        assert_eq!(format!("{}/{}", signed_in[3].platform, signed_in[3].player_type), "web/site");
+        assert!(!signed_in[3].use_auth_token);
         let first_proxy_signed = signed_in.iter().position(|c| c.is_proxy).unwrap();
-        assert!(first_proxy_signed >= expected_pairs.len() * 2);
+        assert_eq!(first_proxy_signed, 10);
         assert!(signed_in[..first_proxy_signed].iter().all(|c| !c.is_proxy));
         assert!(signed_in[first_proxy_signed..].iter().all(|c| c.is_proxy && !c.is_user_configured_proxy));
     }
@@ -1119,6 +1137,7 @@ mod tests {
             &[],
             &last_resort,
             winner.as_ref().map(|(k, p)| (k.as_str(), *p)),
+            false,
             false,
         );
         assert!(!ordered[0].is_proxy, "Direct #1 must stay first to return to direct asap");

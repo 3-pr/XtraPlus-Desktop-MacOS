@@ -23,6 +23,11 @@ pub fn anonymous_backup_device_id() -> &'static str {
     ANONYMOUS_BACKUP_DEVICE_ID.get_or_init(|| Uuid::new_v4().simple().to_string())
 }
 
+/// Generates a fresh 32-char hex Device-ID (called ONCE per install and persisted in `config.json`).
+pub fn generate_persistent_device_id() -> String {
+    Uuid::new_v4().simple().to_string()
+}
+
 /// Exact Android `TwitchApiHelper.usesWebClientIdForPlatform(platform)` parity:
 /// `web`, `ios`, `ps5`, and empty/other non-Android platforms use the Web Client-ID (`kimne78...`),
 /// while `android` uses an Android Client-ID (`kd1unb...` or explicit `ue6666...` override).
@@ -226,6 +231,8 @@ pub struct TwitchClient {
     stream_http: Client,
     web_client_id: String,
     android_client_id: String,
+    /// Persistent per-install `X-Device-Id` (exact Android `GQL_RECOMMENDATIONS_DEVICE_ID` parity)
+    device_id: String,
     web_token: Option<String>,
     code_token: Option<String>,
 }
@@ -254,9 +261,18 @@ impl TwitchClient {
             stream_http,
             web_client_id: web_client_id.into(),
             android_client_id: android_client_id.into(),
+            device_id: anonymous_backup_device_id().to_string(),
             web_token: None,
             code_token: None,
         })
+    }
+
+    pub fn with_device_id(mut self, device_id: impl Into<String>) -> Self {
+        let id = device_id.into().trim().to_string();
+        if !id.is_empty() {
+            self.device_id = id;
+        }
+        self
     }
 
     pub fn with_tokens(mut self, web_token: Option<String>, code_token: Option<String>) -> Self {
@@ -315,7 +331,8 @@ impl TwitchClient {
         use_android: bool,
         auth_token: Option<&str>,
     ) -> Result<Value> {
-        self.gql_post_with_opts(body, use_android, auth_token, true)
+        // Exact XtraPlus Android `getGQLHeaders` parity: NEVER attach a random X-Device-Id to standard GQL calls.
+        self.gql_post_with_opts(body, use_android, auth_token, false)
             .await
     }
 
@@ -332,8 +349,8 @@ impl TwitchClient {
             &self.web_client_id
         };
         let mut req = self.http.post(GQL_URL).header("Client-ID", client_id);
-        if include_device_id {
-            req = req.header("X-Device-Id", Uuid::new_v4().simple().to_string());
+        if include_device_id && !self.device_id.is_empty() {
+            req = req.header("X-Device-Id", &self.device_id);
         }
         req = req.json(body);
 
@@ -4899,7 +4916,8 @@ impl TwitchClient {
             }
         "#;
         let body = json!({ "query": query, "variables": { "input": Value::Object(input) } });
-        let data = self.gql_post(&body, use_android, Some(tok)).await?;
+        // Exact Android `getGQLRecommendationHeaders` parity: pass our single persistent `X-Device-Id`
+        let data = self.gql_post_with_opts(&body, use_android, Some(tok), true).await?;
 
         let mut recommended = Vec::new();
         let mut similar = Vec::new();
@@ -5397,21 +5415,20 @@ impl TwitchClient {
             }
         }
 
-        // 2) Parallel `SIMILAR_SECTION` across top 4 user seeds (most watched / favorites / followed)
-        let seeds: Vec<String> = seed_logins
-            .iter()
-            .map(|s| s.trim().to_lowercase())
-            .filter(|s| !s.is_empty())
-            .take(4)
-            .collect();
-        if !seeds.is_empty() {
-            let mut set = tokio::task::JoinSet::new();
+        // 2) Sequential `SIMILAR_SECTION` across at most 2 seeds ONLY when we still need more streams
+        //    (avoids bursty 5-way GQL storms at startup!)
+        if out.len() < limit {
+            let seeds: Vec<String> = seed_logins
+                .iter()
+                .map(|s| s.trim().to_lowercase())
+                .filter(|s| !s.is_empty())
+                .take(2)
+                .collect();
             for seed in seeds {
-                let cli = self.clone();
-                set.spawn(async move { cli.fetch_personal_sidebar_sections(Some(&seed)).await });
-            }
-            while let Some(joined) = set.join_next().await {
-                if let Ok(Ok((_, sim))) = joined {
+                if out.len() >= limit {
+                    break;
+                }
+                if let Ok((_, sim)) = self.fetch_personal_sidebar_sections(Some(&seed)).await {
                     for s in sim {
                         let low = s.channel_login.to_lowercase();
                         if s.is_live && !excluded.contains(&low) && seen.insert(low) {
@@ -5502,6 +5519,167 @@ impl TwitchClient {
         all.truncate(limit);
         Ok(all)
     }
+
+    /// Fetches official Twitch VOD chapter markers (`GAME_CHANGE` moments, exact Android `VideoMoments.graphql` parity).
+    pub async fn fetch_vod_chapters(&self, video_id: &str) -> Result<Vec<VodChapter>> {
+        let vid = video_id.trim().trim_start_matches('v');
+        if vid.is_empty() {
+            return Ok(Vec::new());
+        }
+        let query = r#"
+            query VideoMoments($id: ID, $first: Int, $after: Cursor) {
+                video(id: $id) {
+                    moments(first: $first, after: $after, sort: ASC, types: [GAME_CHANGE], momentRequestType: VIDEO_CHAPTER_MARKERS) {
+                        edges {
+                            cursor
+                            node {
+                                description
+                                details {
+                                    ... on GameChangeMomentDetails {
+                                        game {
+                                            boxArtURL
+                                            displayName
+                                            id
+                                        }
+                                    }
+                                }
+                                durationMilliseconds
+                                positionMilliseconds
+                            }
+                        }
+                        pageInfo {
+                            hasNextPage
+                        }
+                    }
+                }
+            }
+        "#;
+        let body = json!({
+            "query": query,
+            "variables": { "id": vid, "first": 100, "after": Value::Null }
+        });
+        let data = self.gql_post(&body, true, None).await?;
+        let mut chapters = Vec::new();
+        if let Some(edges) = data["data"]["video"]["moments"]["edges"].as_array() {
+            for edge in edges {
+                let node = &edge["node"];
+                let pos_ms = node["positionMilliseconds"].as_u64().unwrap_or(0);
+                let dur_ms = node["durationMilliseconds"].as_u64().unwrap_or(0);
+                let game = &node["details"]["game"];
+                let game_id = game["id"].as_str().unwrap_or("").to_string();
+                let raw_name = game["displayName"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| node["description"].as_str().filter(|s| !s.trim().is_empty()))
+                    .unwrap_or("Chapter")
+                    .trim()
+                    .to_string();
+                let box_art_url = game["boxArtURL"]
+                    .as_str()
+                    .unwrap_or("")
+                    .replace("{width}", "72")
+                    .replace("{height}", "96");
+                chapters.push(VodChapter {
+                    position_secs: pos_ms / 1000,
+                    duration_secs: dur_ms / 1000,
+                    game_id,
+                    game_name: raw_name,
+                    box_art_url,
+                });
+            }
+        }
+        chapters.sort_by_key(|c| c.position_secs);
+        Ok(chapters)
+    }
+
+    /// Fetches the active chat viewer list grouped by role (exact Android `UserChatters.graphql` parity).
+    pub async fn fetch_channel_chatters(
+        &self,
+        login: &str,
+        channel_id: Option<&str>,
+    ) -> Result<ChannelChattersInfo> {
+        let clean_login = login.trim().to_lowercase();
+        let clean_id = channel_id.map(|s| s.trim()).filter(|s| !s.is_empty());
+        if clean_login.is_empty() && clean_id.is_none() {
+            return Ok(ChannelChattersInfo::default());
+        }
+        let query = r#"
+            query UserChatters($id: ID, $login: String) {
+                user(id: $id, login: $login, lookupType: ALL) {
+                    channel {
+                        chatters {
+                            broadcasters { login }
+                            count
+                            moderators { login }
+                            vips { login }
+                            viewers { login }
+                        }
+                    }
+                }
+            }
+        "#;
+        let vars = if let Some(cid) = clean_id {
+            json!({ "id": cid, "login": Value::Null })
+        } else {
+            json!({ "id": Value::Null, "login": clean_login })
+        };
+        let body = json!({ "query": query, "variables": vars });
+        let (use_android, tok) = if let Some(t) = self.code_token.as_deref().filter(|s| !s.is_empty()) {
+            (true, Some(t))
+        } else if let Some(t) = self.web_token.as_deref().filter(|s| !s.is_empty()) {
+            (false, Some(t))
+        } else {
+            (true, None)
+        };
+        let data = self.gql_post(&body, use_android, tok).await?;
+        let ch = &data["data"]["user"]["channel"]["chatters"];
+        let parse_group = |key: &str| -> Vec<String> {
+            let mut list: Vec<String> = ch[key]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x["login"].as_str().map(|s| s.trim().to_string()))
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            list.sort_by_key(|s| s.to_lowercase());
+            list.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+            list
+        };
+        let broadcasters = parse_group("broadcasters");
+        let moderators = parse_group("moderators");
+        let vips = parse_group("vips");
+        let viewers = parse_group("viewers");
+        let fallback_total =
+            (broadcasters.len() + moderators.len() + vips.len() + viewers.len()) as u64;
+        let count = ch["count"].as_u64().unwrap_or(fallback_total);
+        Ok(ChannelChattersInfo {
+            count,
+            broadcasters,
+            moderators,
+            vips,
+            viewers,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VodChapter {
+    pub position_secs: u64,
+    pub duration_secs: u64,
+    pub game_id: String,
+    pub game_name: String,
+    pub box_art_url: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ChannelChattersInfo {
+    pub count: u64,
+    pub broadcasters: Vec<String>,
+    pub moderators: Vec<String>,
+    pub vips: Vec<String>,
+    pub viewers: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

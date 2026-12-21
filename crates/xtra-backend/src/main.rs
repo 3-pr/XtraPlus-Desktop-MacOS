@@ -509,7 +509,15 @@ async fn dispatch_command(
         }
 
         "save_config" => {
-            let config: AppConfig = req_json(&args, "config")?;
+            let mut config: AppConfig = req_json(&args, "config")?;
+            if config.gql_device_id.trim().is_empty() {
+                let existing_did = state.config.read().gql_device_id.clone();
+                if !existing_did.trim().is_empty() {
+                    config.gql_device_id = existing_did;
+                } else {
+                    config.gql_device_id = xtra_twitch::generate_persistent_device_id();
+                }
+            }
             xtra_core::diag::set_enabled(config.ui.debug_logs_enabled);
             if !config.discord_rpc.enabled {
                 state.discord_rpc.disable();
@@ -520,6 +528,27 @@ async fn dispatch_command(
             *state.config.write() = config.clone();
             state.proxy.update_config(config);
             Ok(Value::Null)
+        }
+
+        "get_vod_chapters" => {
+            let video_id = req_str(&args, "video_id")?;
+            let twitch = state.twitch.read().clone();
+            let chapters = twitch
+                .fetch_vod_chapters(&video_id)
+                .await
+                .map_err(|e| e.to_string())?;
+            to_val(chapters)
+        }
+
+        "get_channel_chatters" => {
+            let login = req_str(&args, "login")?;
+            let channel_id = opt_str(&args, "channel_id");
+            let twitch = state.twitch.read().clone();
+            let info = twitch
+                .fetch_channel_chatters(&login, channel_id.as_deref())
+                .await
+                .map_err(|e| e.to_string())?;
+            to_val(info)
         }
 
         "discord_rpc_update" => {
@@ -2167,7 +2196,11 @@ async fn main() {
 
     let token = std::env::var("XTRA_BACKEND_TOKEN").unwrap_or_default();
     let paths = AppPaths::resolve();
-    let config = AppConfig::load_or_default(&paths.config_file);
+    let mut config = AppConfig::load_or_default(&paths.config_file);
+    if config.gql_device_id.trim().is_empty() {
+        config.gql_device_id = xtra_twitch::generate_persistent_device_id();
+        let _ = config.save(&paths.config_file);
+    }
     xtra_core::diag::set_enabled(config.ui.debug_logs_enabled);
     let storage = Storage::open(&paths.db_file)
         .unwrap_or_else(|_| Storage::open_in_memory().expect("in-memory sqlite"));
@@ -2179,7 +2212,8 @@ async fn main() {
         .and_then(|id| accounts.iter().find(|a| a.user_id == id));
 
     let mut twitch = TwitchClient::new(&config.gql_client_id_web, &config.gql_client_id_android)
-        .expect("HTTP client init");
+        .expect("HTTP client init")
+        .with_device_id(&config.gql_device_id);
     if let Some(acc) = active_acc {
         twitch = twitch.with_tokens(acc.web_token.clone(), acc.code_token.clone());
     }

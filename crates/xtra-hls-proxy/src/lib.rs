@@ -1363,7 +1363,7 @@ async fn handle_swap_backup_master(
             .clone()
     };
 
-    let (failed_set, geo_blocked) = {
+    let (failed_set, geo_blocked, is_midroll) = {
         let mut st = shadow_arc.lock().await;
         if query.reset.unwrap_or(0) != 0 {
             st.failed_candidates_this_break.clear();
@@ -1390,9 +1390,11 @@ async fn handle_swap_backup_master(
                 }
             }
         }
+        let midroll = st.ad_roll_type.eq_ignore_ascii_case("midroll");
         (
             st.failed_candidates_this_break.clone(),
             st.geo_blocked_proxies.clone(),
+            midroll,
         )
     };
 
@@ -1407,6 +1409,7 @@ async fn handle_swap_backup_master(
         &failed_set,
         &geo_blocked,
         query.max_h,
+        is_midroll,
         move |probing_lbl| {
             let mut st = status_ref.write();
             match probing_lbl {
