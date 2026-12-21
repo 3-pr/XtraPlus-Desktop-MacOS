@@ -15075,7 +15075,7 @@ html[data-radius="round"] .stream-card .thumb-wrap { border-radius: 15px !import
   font-variant-numeric: tabular-nums;
 }
 .vod-ch-ts {
-  color: var(--accent-soft, #c4b5fd);
+  color: color-mix(in srgb, var(--accent) 42%, #ffffff);
   font-weight: 600;
 }
 

@@ -29558,7 +29558,7 @@ function bindEvents() {
   $('videoStage').addEventListener(
     'wheel',
     (e) => {
-      if (e.target.closest('#statsNerdsOverlay, #playerSettingsMenu, #hudSpeedMenu, .pip-ov-card, #chatPanel')) return;
+      if (e.target.closest('#statsNerdsOverlay, #playerSettingsMenu, #hudSpeedMenu, #vodChaptersMenu, .pip-ov-card, #chatPanel')) return;
       if (state.msActive) return;
       if (state.loupeEnabled && e.ctrlKey) {
         e.preventDefault();
