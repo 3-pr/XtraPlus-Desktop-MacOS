@@ -17883,10 +17883,17 @@ function showChatReplyTooltipForLine(replyLine, row) {
   }
   if (!tip.dataset.hoverWired) {
     tip.dataset.hoverWired = '1';
-    tip.addEventListener('mouseenter', () => clearTimeout(state.chatReplyTipTimer));
+    tip.addEventListener('mouseenter', () => {
+      clearTimeout(state.chatReplyTipTimer);
+      reconcileChatHoverPause();
+    });
     tip.addEventListener('mouseleave', () => {
       clearTimeout(state.chatReplyTipTimer);
-      state.chatReplyTipTimer = setTimeout(() => tip.classList.add('hidden'), 180);
+      state.chatReplyTipTimer = setTimeout(() => {
+        tip.classList.add('hidden');
+        reconcileChatHoverPause();
+      }, 180);
+      reconcileChatHoverPause();
     });
   }
   tip.style.visibility = 'hidden';
@@ -18860,6 +18867,7 @@ function reconcileChatHoverPause() {
   const chatBox = $('chatMessages');
   const resumePill = $('btnChatResumeScroll');
   const hoverBar = $('chatRowHoverBar');
+  const replyTip = $('chatReplyTooltip');
   if (!chatBox) return;
   if (!isChatHoverPauseEnabled()) {
     state.chatForceResumedWhileHover = false;
@@ -18877,7 +18885,8 @@ function reconcileChatHoverPause() {
   const hovering =
     chatBox.matches(':hover') ||
     Boolean(resumePill && resumePill.matches(':hover')) ||
-    Boolean(hoverBar && !hoverBar.classList.contains('hidden') && hoverBar.matches(':hover'));
+    Boolean(hoverBar && !hoverBar.classList.contains('hidden') && hoverBar.matches(':hover')) ||
+    Boolean(replyTip && !replyTip.classList.contains('hidden') && replyTip.matches(':hover'));
   if (!hovering) {
     state.chatForceResumedWhileHover = false;
     if (state.chatHoverPaused) {
@@ -31199,6 +31208,12 @@ function bindEvents() {
     clearEmoteTip();
     const hoverBar = $('chatRowHoverBar');
     if (e.relatedTarget && hoverBar && (e.relatedTarget === hoverBar || hoverBar.contains(e.relatedTarget))) {
+      return;
+    }
+    const replyTip = $('chatReplyTooltip');
+    if (e.relatedTarget && replyTip && (e.relatedTarget === replyTip || replyTip.contains(e.relatedTarget))) {
+      clearTimeout(state.chatReplyTipTimer);
+      hideChatRowHoverBar();
       return;
     }
     hideChatRowHoverBar();
