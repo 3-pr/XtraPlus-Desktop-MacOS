@@ -1551,4 +1551,6 @@ export default {
   chat_viewers_empty: "Nie znaleziono widzów",
   chat_viewers_more: "… i jeszcze {n} (użyj wyszukiwarki)",
   chat_viewers_loading: "Ładowanie widzów…",
+  set_ch_resume_copy: "Wznów przewijanie po skopiowaniu",
+  set_ch_resume_copy_desc: "Automatycznie wznawia wstrzymane przewijanie czatu po skopiowaniu wiadomości.",
 };

@@ -1541,4 +1541,6 @@ export default {
   chat_viewers_empty: "找不到觀眾",
   chat_viewers_more: "… 還有 {n} 位（使用搜尋篩選）",
   chat_viewers_loading: "正在載入觀眾…",
+  set_ch_resume_copy: "複製訊息後恢復捲動",
+  set_ch_resume_copy_desc: "複製聊天室訊息後自動恢復已暫停的聊天捲動。",
 };

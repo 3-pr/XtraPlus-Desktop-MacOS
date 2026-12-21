@@ -1195,4 +1195,6 @@ export default {
   chat_viewers_empty: "No viewers found",
   chat_viewers_more: "… and {n} more (use search to filter)",
   chat_viewers_loading: "Loading viewers…",
+  set_ch_resume_copy: "Resume scrolling after copying",
+  set_ch_resume_copy_desc: "Automatically resumes paused chat scrolling when you copy a message.",
 };

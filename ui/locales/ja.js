@@ -1541,4 +1541,6 @@ export default {
   chat_viewers_empty: "視聴者が見つかりません",
   chat_viewers_more: "… 他 {n} 人（検索して絞り込み）",
   chat_viewers_loading: "視聴者を読み込み中…",
+  set_ch_resume_copy: "コピー後にスクロールを再開",
+  set_ch_resume_copy_desc: "メッセージをコピーすると一時停止中のチャットスクロールを自動で再開します。",
 };

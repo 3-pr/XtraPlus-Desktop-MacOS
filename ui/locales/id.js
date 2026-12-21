@@ -1566,4 +1566,6 @@ export default {
   chat_viewers_empty: "Tidak ada penonton ditemukan",
   chat_viewers_more: "… dan {n} lainnya (gunakan pencarian)",
   chat_viewers_loading: "Memuat penonton…",
+  set_ch_resume_copy: "Lanjutkan gulir setelah menyalin",
+  set_ch_resume_copy_desc: "Otomatis melanjutkan gulir obrolan yang dijeda saat kamu menyalin pesan.",
 };

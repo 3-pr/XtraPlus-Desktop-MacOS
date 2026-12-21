@@ -1566,4 +1566,6 @@ export default {
   chat_viewers_empty: "Non se atoparon espectadores",
   chat_viewers_more: "… e {n} máis (usa a busca para filtrar)",
   chat_viewers_loading: "Cargando espectadores…",
+  set_ch_resume_copy: "Retomar o desprazamento ao copiar",
+  set_ch_resume_copy_desc: "Retoma automaticamente o chat en pausa ao copiar unha mensaxe.",
 };

@@ -1550,4 +1550,6 @@ export default {
   chat_viewers_empty: "لم يتم العثور على مشاهدين",
   chat_viewers_more: "… و {n} آخرين (استخدم البحث للتصفية)",
   chat_viewers_loading: "جارٍ تحميل المشاهدين…",
+  set_ch_resume_copy: "استئناف التمرير بعد النسخ",
+  set_ch_resume_copy_desc: "يستأنف تمرير الدردشة المتوقف تلقائيًا عند نسخ رسالة.",
 };

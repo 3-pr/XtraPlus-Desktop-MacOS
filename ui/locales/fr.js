@@ -1195,4 +1195,6 @@ export default {
   chat_viewers_empty: "Aucun spectateur trouvé",
   chat_viewers_more: "… et {n} autres (utilisez la recherche)",
   chat_viewers_loading: "Chargement des spectateurs…",
+  set_ch_resume_copy: "Reprendre le défilement après copie",
+  set_ch_resume_copy_desc: "Reprend automatiquement le défilement du chat dès que vous copiez un message.",
 };

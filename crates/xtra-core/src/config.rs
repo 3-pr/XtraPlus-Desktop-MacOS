@@ -520,6 +520,9 @@ pub struct ChatConfig {
     /// Bypass Twitch's identical-message cooldown by alternating an invisible Unicode U+E0000 suffix (7TV-style)
     #[serde(default)]
     pub allow_duplicate_messages: bool,
+    /// Automatically resume paused chat scrolling after copying text from chat messages
+    #[serde(default)]
+    pub resume_scroll_on_copy: bool,
 }
 
 fn default_chat_font_family() -> String {
@@ -633,6 +636,7 @@ impl Default for ChatConfig {
             font_family: default_chat_font_family(),
             spellcheck: true,
             allow_duplicate_messages: false,
+            resume_scroll_on_copy: false,
         }
     }
 }

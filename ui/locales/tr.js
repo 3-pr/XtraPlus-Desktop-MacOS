@@ -1551,4 +1551,6 @@ export default {
   chat_viewers_empty: "İzleyici bulunamadı",
   chat_viewers_more: "… ve {n} kişi daha (filtrelemek için arayın)",
   chat_viewers_loading: "İzleyiciler yükleniyor…",
+  set_ch_resume_copy: "Kopyaladıktan sonra kaydırmayı sürdür",
+  set_ch_resume_copy_desc: "Bir mesajı kopyaladığınızda duraklatılan sohbet kaydırmasını otomatik sürdürür.",
 };

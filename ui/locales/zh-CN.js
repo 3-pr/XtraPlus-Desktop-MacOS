@@ -1541,4 +1541,6 @@ export default {
   chat_viewers_empty: "未找到观众",
   chat_viewers_more: "… 还有 {n} 位（使用搜索筛选）",
   chat_viewers_loading: "正在加载观众…",
+  set_ch_resume_copy: "复制消息后恢复滚动",
+  set_ch_resume_copy_desc: "复制聊天消息后自动恢复已暂停的聊天滚动。",
 };

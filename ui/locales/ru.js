@@ -1539,4 +1539,6 @@ export default {
   chat_viewers_empty: "Зрители не найдены",
   chat_viewers_more: "… и ещё {n} (используйте поиск)",
   chat_viewers_loading: "Загрузка зрителей…",
+  set_ch_resume_copy: "Возобновлять прокрутку после копирования",
+  set_ch_resume_copy_desc: "Автоматически возобновляет прокрутку чата после копирования сообщения.",
 };

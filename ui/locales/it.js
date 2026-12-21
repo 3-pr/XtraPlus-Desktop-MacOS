@@ -1539,4 +1539,6 @@ export default {
   chat_viewers_empty: "Nessuno spettatore trovato",
   chat_viewers_more: "… e altri {n} (usa la ricerca per filtrare)",
   chat_viewers_loading: "Caricamento spettatori…",
+  set_ch_resume_copy: "Riprendi lo scorrimento dopo la copia",
+  set_ch_resume_copy_desc: "Riprende automaticamente lo scorrimento della chat in pausa quando copi un messaggio.",
 };

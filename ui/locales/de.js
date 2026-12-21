@@ -1472,4 +1472,6 @@ export default {
   chat_viewers_empty: "Keine Zuschauer gefunden",
   chat_viewers_more: "… und {n} weitere (Suche zum Filtern nutzen)",
   chat_viewers_loading: "Zuschauer werden geladen…",
+  set_ch_resume_copy: "Scrollen nach dem Kopieren fortsetzen",
+  set_ch_resume_copy_desc: "Setzt das pausierte Chat-Scrollen automatisch fort, sobald du eine Nachricht kopierst.",
 };

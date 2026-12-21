@@ -17757,6 +17757,10 @@ function getChatRowHoverBar() {
         }, 1100);
       }
       showToast(t('toast_msg_copied'));
+      if (state.config?.chat?.resume_scroll_on_copy && (state.chatManualScrollPaused || state.chatHoverPaused)) {
+        hideChatRowHoverBar();
+        resumeChatScrollToEdge(true);
+      }
     }
   };
   bar.querySelector('.act-hide-user').onclick = async (e) => {
@@ -18848,13 +18852,16 @@ function resumeChatScrollToEdge(fromButtonClick = false) {
   syncChatResumePill();
 }
 
+function isChatHoverPauseEnabled() {
+  return (state.config?.chat?.hover_pause_mode || 'leave') !== 'off';
+}
+
 function reconcileChatHoverPause() {
   const chatBox = $('chatMessages');
   const resumePill = $('btnChatResumeScroll');
   const hoverBar = $('chatRowHoverBar');
   if (!chatBox) return;
-  const mode = state.config?.chat?.hover_pause_mode || 'leave';
-  if (mode !== 'leave') {
+  if (!isChatHoverPauseEnabled()) {
     state.chatForceResumedWhileHover = false;
     if (state.chatHoverPaused) {
       state.chatHoverPaused = false;
@@ -19919,12 +19926,9 @@ function renderChatSettingsDrawer(preserveScroll = true) {
           <span class="cs-row-ico">${Icons.pause(13)}</span>
           <div><div class="cs-lbl">${escapeHtml(t('cs_hover_pause'))}</div><div class="cs-sub">${escapeHtml(t('cs_hover_pause_sub'))}</div></div>
         </div>
-        <select id="csHoverPauseSelect" class="pro-select small">
-          <option value="off" ${(cc.hover_pause_mode || 'leave') === 'off' ? 'selected' : ''}>${escapeHtml(t('delay_off'))}</option>
-          <option value="leave" ${(cc.hover_pause_mode || 'leave') === 'leave' ? 'selected' : ''}>${escapeHtml(t('cs_hover_leave'))}</option>
-          <option value="wheel" ${cc.hover_pause_mode === 'wheel' ? 'selected' : ''}>${escapeHtml(t('cs_hover_wheel'))}</option>
-        </select>
+        <button type="button" id="csHoverPauseToggle" class="switch ${(cc.hover_pause_mode || 'leave') !== 'off' ? 'on' : ''}"></button>
       </div>
+      ${toggleRow(Icons.copy(13), 'resume_scroll_on_copy', escapeHtml(t('set_ch_resume_copy')), escapeHtml(t('set_ch_resume_copy_desc')))}
       <div class="cs-row">
         <div class="cs-row-main">
           <span class="cs-row-ico">${Icons.speed(13)}</span>
@@ -20118,9 +20122,13 @@ function renderChatSettingsDrawer(preserveScroll = true) {
       applyAllChatOptionsLive(k);
     };
   });
-  $('csHoverPauseSelect')?.addEventListener('change', async (e) => {
-    cc.hover_pause_mode = e.target.value;
+  $('csHoverPauseToggle')?.addEventListener('click', async (e) => {
+    e.stopPropagation();
+    const nextOn = (cc.hover_pause_mode || 'leave') === 'off';
+    cc.hover_pause_mode = nextOn ? 'leave' : 'off';
+    $('csHoverPauseToggle')?.classList.toggle('on', nextOn);
     await persistConfig();
+    reconcileChatHoverPause();
   });
   $('csSlowSelect')?.addEventListener('change', async (e) => {
     cc.slow_rate_per_sec = Number(e.target.value) || 0;
@@ -21464,6 +21472,7 @@ function buildSettingsSearchIndex() {
     // Chat - Behavior
     { key: 'ch_delay', cat: 'chat', sub: 'behavior', title: t('set_ch_delay'), desc: t('set_ch_delay_desc'), crumb: crumb('chat', 'set_sub_chat_behavior') },
     { key: 'ch_hover_pause', cat: 'chat', sub: 'behavior', title: t('cs_hover_pause'), desc: t('cs_hover_pause_sub'), crumb: crumb('chat', 'set_sub_chat_behavior') },
+    { key: 'ch_resume_copy', cat: 'chat', sub: 'behavior', title: t('set_ch_resume_copy'), desc: t('set_ch_resume_copy_desc'), crumb: crumb('chat', 'set_sub_chat_behavior') },
     { key: 'ch_slow', cat: 'chat', sub: 'behavior', title: t('cs_slow'), desc: t('cs_slow_sub'), crumb: crumb('chat', 'set_sub_chat_behavior') },
     { key: 'ch_bonus', cat: 'chat', sub: 'behavior', title: t('set_ch_bonus'), desc: t('set_ch_bonus_desc'), crumb: crumb('chat', 'set_sub_chat_behavior') },
     { key: 'ch_auto_drops', cat: 'chat', sub: 'behavior', title: t('set_ch_auto_drops'), desc: t('set_ch_auto_drops_desc'), crumb: crumb('chat', 'set_sub_chat_behavior') },
@@ -23188,12 +23197,16 @@ function renderSettingsPane() {
           'tone-accent',
           escapeHtml(t('cs_hover_pause')),
           escapeHtml(t('cs_hover_pause_sub')),
-          `<select id="setChatHoverPause" class="pro-select small">
-            <option value="off" ${(c.chat.hover_pause_mode || 'leave') === 'off' ? 'selected' : ''}>${escapeHtml(t('delay_off'))}</option>
-            <option value="leave" ${(c.chat.hover_pause_mode || 'leave') === 'leave' ? 'selected' : ''}>${escapeHtml(t('cs_hover_leave'))}</option>
-            <option value="wheel" ${c.chat.hover_pause_mode === 'wheel' ? 'selected' : ''}>${escapeHtml(t('cs_hover_wheel'))}</option>
-          </select>`,
+          `<button type="button" id="setChatHoverPause" class="switch ${(c.chat.hover_pause_mode || 'leave') !== 'off' ? 'on' : ''}"></button>`,
           'ch_hover_pause'
+        )}
+        ${settingRow(
+          Icons.copy(15),
+          'tone-accent',
+          escapeHtml(t('set_ch_resume_copy')),
+          escapeHtml(t('set_ch_resume_copy_desc')),
+          `<button class="switch ${c.chat.resume_scroll_on_copy ? 'on' : ''}" data-ct="resume_scroll_on_copy"></button>`,
+          'ch_resume_copy'
         )}
         ${settingRow(
           Icons.speed(15),
@@ -23276,9 +23289,12 @@ function renderSettingsPane() {
       c.chat.delay_seconds = Math.max(1, Math.min(60, Number(e.target.value) || 5));
       await persistConfig();
     });
-    $('setChatHoverPause')?.addEventListener('change', async (e) => {
-      c.chat.hover_pause_mode = e.target.value;
+    $('setChatHoverPause')?.addEventListener('click', async () => {
+      const nextOn = (c.chat.hover_pause_mode || 'leave') === 'off';
+      c.chat.hover_pause_mode = nextOn ? 'leave' : 'off';
+      $('setChatHoverPause')?.classList.toggle('on', nextOn);
       await persistConfig();
+      reconcileChatHoverPause();
     });
     $('setChatSlowRate')?.addEventListener('change', async (e) => {
       c.chat.slow_rate_per_sec = Number(e.target.value) || 0;
@@ -31164,10 +31180,18 @@ function bindEvents() {
     true
   );
   chatBox.addEventListener('mouseenter', () => {
-    const mode = state.config?.chat?.hover_pause_mode || 'leave';
-    if (mode === 'leave' && !state.chatForceResumedWhileHover) {
+    if (isChatHoverPauseEnabled() && !state.chatForceResumedWhileHover) {
       state.chatHoverPaused = true;
       syncChatResumePill();
+    }
+  });
+  chatBox.addEventListener('copy', () => {
+    if (state.config?.chat?.resume_scroll_on_copy && (state.chatManualScrollPaused || state.chatHoverPaused)) {
+      setTimeout(() => {
+        if (state.chatManualScrollPaused || state.chatHoverPaused) {
+          resumeChatScrollToEdge(true);
+        }
+      }, 0);
     }
   });
   chatBox.addEventListener('mouseleave', (e) => {
