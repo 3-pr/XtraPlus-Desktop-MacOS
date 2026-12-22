@@ -414,7 +414,7 @@ const state = {
   pendingReturnPopoutId: '',
   popoutSession: null,
   popoutChatPlacement: 'Hidden',
-  popoutChatOverlay: false,
+  popoutChatOverlay: null,
   popoutPinned: false,
   popoutHandoffDone: false,
   popoutParkedChannel: null,
@@ -936,6 +936,8 @@ async function init() {
           const cloned = JSON.parse(JSON.stringify(nextCfg));
           // NEVER overwrite this tab's independent live volume from another tab's persistConfig()!
           const prevChatPlacement = state.config?.chat?.placement;
+          const prevOverlayEnabled = Boolean(state.config?.chat?.overlay_enabled);
+          const prevOverlayAutoFs = Boolean(state.config?.chat?.overlay_auto_fullscreen);
           const localVol = state.config?.player?.volume_percent;
           const mergedPlayer = { ...(state.config?.player || {}), ...(cloned.player || {}) };
           if (typeof localVol === 'number' && Number.isFinite(localVol)) {
@@ -944,6 +946,16 @@ async function init() {
           state.config = { ...state.config, ...cloned, player: mergedPlayer };
           if (IS_TAB_WINDOW && cloned.chat?.placement && cloned.chat.placement !== prevChatPlacement) {
             state.popoutChatPlacement = cloned.chat.placement;
+          }
+          if (
+            IS_TAB_WINDOW &&
+            (Boolean(cloned.chat?.overlay_enabled) !== prevOverlayEnabled ||
+              Boolean(cloned.chat?.overlay_auto_fullscreen) !== prevOverlayAutoFs)
+          ) {
+            state.popoutChatOverlay = null;
+            if (cloned.chat?.overlay_enabled || cloned.chat?.overlay_auto_fullscreen) {
+              state.chatOverlayFsDismissed = false;
+            }
           }
           applyLanguageFromConfig();
           applyThemeFromConfig();
@@ -18498,6 +18510,7 @@ async function toggleChatOverlay(forceState = null) {
     if (IS_TAB_WINDOW && !next && isAppFullscreen() && cc.overlay_auto_fullscreen) {
       state.chatOverlayFsDismissed = true;
     }
+    if (!next) state.chatOverlayBarOpen = false;
     state.popoutChatOverlay = next;
     applyChatPlacement();
     return;
@@ -20438,16 +20451,6 @@ function renderChatSettingsDrawer(preserveScroll = true) {
           <button type="button" class="seg-btn ${curPos === 'Hidden' ? 'active' : ''}" data-cs-pos="Hidden" style="flex:1">${escapeHtml(t('pos_hidden'))}</button>
         </div>
       </div>
-      ${toggleRow(Icons.chatOverlay(13), 'overlay_enabled', escapeHtml(t('set_ch_overlay')), escapeHtml(t('set_ch_overlay_short')))}
-      ${toggleRow(Icons.maximize(13), 'overlay_auto_fullscreen', escapeHtml(t('set_ch_overlay_autofs')), '')}
-      ${toggleRow(Icons.lock(13), 'overlay_click_through', escapeHtml(t('set_ch_overlay_clickthrough')), '')}
-      <div class="cs-row">
-        <div class="cs-row-main">
-          <span class="cs-row-ico">${Icons.eye(13)}</span>
-          <div><div class="cs-lbl">${escapeHtml(t('cov_opacity'))}</div><div class="cs-sub" id="csCovOpacityVal">${Math.round((typeof cc.overlay_opacity === 'number' ? cc.overlay_opacity : 0.58) * 100)}%</div></div>
-        </div>
-        <input id="csCovOpacityRange" type="range" min="0" max="95" value="${Math.round((typeof cc.overlay_opacity === 'number' ? cc.overlay_opacity : 0.58) * 100)}" style="width:110px" />
-      </div>
       <div class="cs-row">
         <div class="cs-row-main">
           <span class="cs-row-ico">${Icons.fileText(13)}</span>
@@ -20703,19 +20706,6 @@ function renderChatSettingsDrawer(preserveScroll = true) {
   });
   $('csDelaySecRange')?.addEventListener('change', async (e) => {
     cc.delay_seconds = Number(e.target.value) || 5;
-    await persistConfig();
-  });
-  $('csCovOpacityRange')?.addEventListener('input', (e) => {
-    const pct = Math.max(0, Math.min(95, Number(e.target.value) || 0));
-    cc.overlay_opacity = pct / 100;
-    const lbl = $('csCovOpacityVal');
-    if (lbl) lbl.textContent = `${pct}%`;
-    syncChatOverlayVisuals();
-  });
-  $('csCovOpacityRange')?.addEventListener('change', async (e) => {
-    const pct = Math.max(0, Math.min(95, Number(e.target.value) || 0));
-    cc.overlay_opacity = pct / 100;
-    syncChatOverlayVisuals();
     await persistConfig();
   });
   drawer.querySelectorAll('[data-cs-toggle]').forEach((sw) => {
@@ -28558,6 +28548,9 @@ function syncFullscreenUi(isFs) {
   const btn = $('btnFullscreen');
   if (btn) btn.innerHTML = isFs ? Icons.minimize(20) : Icons.maximize(20);
   if (!isFs) {
+    if (IS_TAB_WINDOW && state.chatOverlayFsDismissed && state.popoutChatOverlay === false) {
+      state.popoutChatOverlay = null;
+    }
     state.chatOverlayFsDismissed = false;
   }
   applyChatPlacement();
