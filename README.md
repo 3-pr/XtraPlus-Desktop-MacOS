@@ -50,6 +50,33 @@ Grab the ready-to-use Windows installer from the **[Releases](https://github.com
 
 ---
 
+## Download (macOS — this fork)
+
+This fork adds **macOS (Apple Silicon)** support on top of upstream XtraPlus Desktop. Download the macOS zip (`XtraPlus-Desktop-<version>-mac-arm64.zip`) from this fork's **[Releases](../../releases)** page, unzip it, and move `XtraPlus-Desktop.app` to your **Applications** folder.
+
+The app is **not code-signed** with a paid Apple Developer certificate, so macOS Gatekeeper will warn on first launch. Either right-click the app and choose **Open**, or remove the quarantine flag in Terminal:
+
+```bash
+xattr -dr com.apple.quarantine /Applications/XtraPlus-Desktop.app
+```
+
+Notes for the macOS build:
+
+- Apple Silicon (arm64) only; the Windows auto-updater is disabled on macOS — grab new versions from Releases manually.
+- Windows-only extras do not apply on macOS: the NVIDIA DRS G-SYNC profile and Windows live notifications are not available.
+- To build from source on a Mac (Node.js 20+ and Rust stable required):
+
+```bash
+git clone https://github.com/3-pr/XtraPlus-Desktop-MacOS.git
+cd XtraPlus-Desktop-MacOS
+npm ci
+sips -z 1024 1024 electron/icons/icon.png --out electron/icons/icon-mac.png
+npm run build:backend
+npm run dist:mac   # unsigned zip in dist/
+```
+
+---
+
 ## Key Features
 
 ### Playback & Video Engine

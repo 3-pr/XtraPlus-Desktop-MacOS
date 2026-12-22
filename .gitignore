@@ -11,6 +11,9 @@ npm-debug.log*
 # Binaries, debug symbols & installer artifacts
 *.exe
 *.dll
+*.dmg
+# Generated at build time by sips (see .github/workflows/build-macos.yml)
+electron/icons/icon-mac.png
 *.pdb
 *.msi
 *.blockmap

@@ -111,7 +111,8 @@ protocol.registerSchemesAsPrivileged([
 // ---------------------------------------------------------------------------
 const ROOT_DIR = path.resolve(__dirname, '..');
 const UI_DIR = path.join(ROOT_DIR, 'ui');
-const ICON_PATH = path.join(__dirname, 'icons', 'icon.ico');
+const ICON_PATH = path.join(__dirname, 'icons', process.platform === 'win32' ? 'icon.ico' : 'icon.png');
+const BACKEND_BIN = process.platform === 'win32' ? 'xtra-backend.exe' : 'xtra-backend';
 const SMOKE_TEST = process.argv.includes('--smoke-test');
 
 const gotLock = SMOKE_TEST ? true : app.requestSingleInstanceLock();
@@ -485,13 +486,18 @@ const ALLOWED_UPDATE_DOWNLOAD_HOSTS = new Set([
 
 function resolveBackendBinary() {
   if (app.isPackaged) {
-    return path.join(process.resourcesPath, 'bin', 'xtra-backend.exe');
+    return path.join(process.resourcesPath, 'bin', BACKEND_BIN);
   }
-  const rel = path.join(ROOT_DIR, 'target', 'release', 'xtra-backend.exe');
-  if (fs.existsSync(rel)) return rel;
-  const dbg = path.join(ROOT_DIR, 'target', 'debug', 'xtra-backend.exe');
-  if (fs.existsSync(dbg)) return dbg;
-  return rel;
+  const candidates = [
+    path.join(ROOT_DIR, 'target', 'release', BACKEND_BIN),
+    path.join(ROOT_DIR, 'target', 'aarch64-apple-darwin', 'release', BACKEND_BIN),
+    path.join(ROOT_DIR, 'target', 'x86_64-apple-darwin', 'release', BACKEND_BIN),
+    path.join(ROOT_DIR, 'target', 'debug', BACKEND_BIN),
+  ];
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
+  return candidates[0];
 }
 
 function getCleanChromeUserAgent(win) {
@@ -532,7 +538,7 @@ function startBackend() {
     const timeout = setTimeout(() => {
       if (!settled) {
         settled = true;
-        reject(new Error('Timed out while starting xtra-backend.exe'));
+        reject(new Error(`Timed out while starting ${BACKEND_BIN}`));
       }
     }, 15000);
 
@@ -580,7 +586,7 @@ function startBackend() {
       if (!settled) {
         settled = true;
         clearTimeout(timeout);
-        reject(new Error(`xtra-backend.exe exited prematurely (code ${code})`));
+        reject(new Error(`${BACKEND_BIN} exited prematurely (code ${code})`));
       } else if (!shuttingDown) {
         console.error(`[electron] xtra-backend exited unexpectedly (code ${code})`);
       }
@@ -2084,6 +2090,17 @@ function httpsGetJson(rawUrl, headers = {}, timeoutMs = 10000, redirectsLeft = 4
 
 async function handleCheckAppUpdate(args = {}) {
   const currentVersion = app.getVersion();
+  if (process.platform !== 'win32') {
+    // The upstream auto-updater installs a Windows NSIS .exe; on macOS/Linux
+    // report no update instead of offering an installer that cannot run.
+    return {
+      has_update: false,
+      skipped: true,
+      current_version: currentVersion,
+      latest_version: currentVersion,
+      release_url: GITHUB_RELEASES_PAGE,
+    };
+  }
   if (SMOKE_TEST && !args?.manual) {
     return {
       has_update: false,
@@ -2474,6 +2491,9 @@ async function downloadAndVerifyUpdateInstaller(args = {}, { emitProgress = true
 }
 
 async function handleDownloadUpdateBackground(args = {}) {
+  if (process.platform !== 'win32') {
+    return { skipped: true, reason: 'unsupported_platform' };
+  }
   if (isPortableApp || SMOKE_TEST) {
     return { skipped: true, reason: 'portable' };
   }
@@ -2499,6 +2519,9 @@ async function handleDownloadUpdateBackground(args = {}) {
 }
 
 async function handleApplyStagedUpdate(args = {}) {
+  if (process.platform !== 'win32') {
+    throw new Error('Automatic updates are only available on Windows');
+  }
   if (isPortableApp) {
     throw new Error('Automatic updates are disabled in portable mode');
   }
@@ -2529,6 +2552,9 @@ async function handleApplyStagedUpdate(args = {}) {
 }
 
 async function handleDownloadAndInstallUpdate(args = {}) {
+  if (process.platform !== 'win32') {
+    throw new Error('Automatic updates are only available on Windows');
+  }
   const silent = Boolean(args.silent) && !isPortableApp;
   const res = await downloadAndVerifyUpdateInstaller(args, { emitProgress: true });
   // Mark any matching staged update as applied so before-quit won't spawn it a second time
@@ -2854,6 +2880,7 @@ app.on('before-quit', () => {
   stopBackend();
   // If a verified background update is staged and not yet applied, silently install on exit (no relaunch)
   if (
+    process.platform === 'win32' &&
     !SMOKE_TEST &&
     !isPortableApp &&
     !stagedUpdateApplied &&
@@ -2875,11 +2902,25 @@ app.on('before-quit', () => {
 });
 
 app.on('window-all-closed', () => {
+  // macOS convention: closing all windows keeps the app (and backend) running
+  // in the Dock until the user quits explicitly.
+  if (process.platform === 'darwin' && !quittingApp && !SMOKE_TEST) {
+    return;
+  }
   if (!minimizeToTray || quittingApp || SMOKE_TEST) {
     setPowerSaveBlock(false);
     destroyTray();
     stopBackend();
     app.quit();
+  }
+});
+
+app.on('activate', () => {
+  if (process.platform === 'darwin' && (!mainWindow || mainWindow.isDestroyed())) {
+    createMainWindow();
+  } else if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.show();
+    mainWindow.focus();
   }
 });
 

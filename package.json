@@ -19,7 +19,9 @@
     "build:backend": "node scripts/build-backend.js",
     "pack": "electron-builder --win dir",
     "dist": "electron-builder --win nsis portable",
-    "dist:installer": "electron-builder --win nsis --config.directories.output=dist-installer"
+    "dist:installer": "electron-builder --win nsis --config.directories.output=dist-installer",
+    "dist:mac": "electron-builder --mac zip --arm64",
+    "pack:mac": "electron-builder --mac dir --arm64"
   },
   "devDependencies": {
     "electron": "45.6.1",
@@ -38,20 +40,50 @@
       "ui/**/*",
       "package.json"
     ],
-    "extraResources": [
-      {
-        "from": "target/release/xtra-backend.exe",
-        "to": "bin/xtra-backend.exe"
-      }
-    ],
     "win": {
       "target": [
         {
           "target": "dir",
-          "arch": ["x64"]
+          "arch": [
+            "x64"
+          ]
         }
       ],
-      "icon": "electron/icons/icon.ico"
+      "icon": "electron/icons/icon.ico",
+      "extraResources": [
+        {
+          "from": "target/release/xtra-backend.exe",
+          "to": "bin/xtra-backend.exe"
+        }
+      ]
+    },
+    "mac": {
+      "target": [
+        {
+          "target": "zip",
+          "arch": [
+            "arm64"
+          ]
+        },
+        {
+          "target": "dmg",
+          "arch": [
+            "arm64"
+          ]
+        }
+      ],
+      "category": "public.app-category.entertainment",
+      "icon": "electron/icons/icon-mac.png",
+      "identity": null,
+      "hardenedRuntime": false,
+      "gatekeeperAssess": false,
+      "artifactName": "XtraPlus-Desktop-${version}-mac-${arch}.${ext}",
+      "extraResources": [
+        {
+          "from": "target/release/xtra-backend",
+          "to": "bin/xtra-backend"
+        }
+      ]
     },
     "nsis": {
       "oneClick": false,
