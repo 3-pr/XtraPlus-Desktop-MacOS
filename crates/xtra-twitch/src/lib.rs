@@ -4743,6 +4743,7 @@ impl TwitchClient {
         if clean.is_empty() || to_user_id.is_empty() {
             return Err(anyhow!("Empty message or recipient"));
         }
+        let mut helix_rejection: Option<String> = None;
         if let Some(code_tok) = self.code_token.as_deref().filter(|s| !s.is_empty()) {
             let url = format!(
                 "https://api.twitch.tv/helix/whispers?from_user_id={from_user_id}&to_user_id={to_user_id}"
@@ -4756,8 +4757,34 @@ impl TwitchClient {
                 .send()
                 .await;
             if let Ok(r) = resp {
-                if r.status().is_success() {
+                let status = r.status();
+                if status.is_success() {
                     return Ok(());
+                }
+                let status_code = status.as_u16();
+                let raw_body = r.text().await.unwrap_or_default();
+                let parsed_msg = serde_json::from_str::<serde_json::Value>(&raw_body)
+                    .ok()
+                    .and_then(|v| v["message"].as_str().map(|s| s.trim().to_string()))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| raw_body.trim().to_string());
+                if !parsed_msg.is_empty() {
+                    xtra_core::diag::warn(
+                        "APP",
+                        format!("[whispers] Helix send HTTP {status_code}: {parsed_msg}"),
+                    );
+                    let low = parsed_msg.to_ascii_lowercase();
+                    let is_auth_or_scope = status_code == 401
+                        || low.contains("missing scope")
+                        || low.contains("invalid oauth")
+                        || low.contains("client-id")
+                        || low.contains("unauthorized");
+                    if !is_auth_or_scope {
+                        if status_code == 400 || status_code == 429 {
+                            return Err(anyhow!("Whisper rejected ({status_code}): {parsed_msg}"));
+                        }
+                        helix_rejection = Some(format!("Whisper rejected ({status_code}): {parsed_msg}"));
+                    }
                 }
             }
         }
@@ -4775,12 +4802,30 @@ impl TwitchClient {
                 }
             }
         });
-        let data = self.gql_post(&body, use_android, Some(tok)).await?;
+        let data = match self.gql_post(&body, use_android, Some(tok)).await {
+            Ok(d) => d,
+            Err(e) => {
+                if let Some(rej) = helix_rejection {
+                    return Err(anyhow!("{rej}"));
+                }
+                return Err(e);
+            }
+        };
         if let Some(code) = data["data"]["sendWhisper"]["error"]["code"].as_str() {
+            xtra_core::diag::warn("APP", format!("[whispers] GQL sendWhisper rejected: {code}"));
             return Err(anyhow!("Whisper rejected: {code}"));
         }
         if let Some(err) = data["errors"][0]["message"].as_str() {
+            xtra_core::diag::warn("APP", format!("[whispers] GQL sendWhisper error: {err}"));
+            if let Some(rej) = helix_rejection {
+                return Err(anyhow!("{rej}"));
+            }
             return Err(anyhow!("{err}"));
+        }
+        if data["data"]["sendWhisper"]["message"]["id"].as_str().is_none() {
+            if let Some(rej) = helix_rejection {
+                return Err(anyhow!("{rej}"));
+            }
         }
         Ok(())
     }

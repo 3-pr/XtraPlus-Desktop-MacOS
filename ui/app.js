@@ -359,6 +359,7 @@ const state = {
   whisperThreads: [],
   activeWhisperThread: null,  // { id, peer_id, peer_login, peer_name, peer_avatar }
   whisperMessages: [],
+  whisperThreadNotices: {},
   viewerCardTarget: null,
   msPickerSelected: new Map(),
 
@@ -931,18 +932,27 @@ async function init() {
         },
         syncConfig: (nextCfg) => {
           if (!nextCfg || typeof nextCfg !== 'object') return;
+          // Deep-clone incoming config so sibling stream-tab iframes never share mutable nested objects!
+          const cloned = JSON.parse(JSON.stringify(nextCfg));
           // NEVER overwrite this tab's independent live volume from another tab's persistConfig()!
+          const prevChatPlacement = state.config?.chat?.placement;
           const localVol = state.config?.player?.volume_percent;
-          const mergedPlayer = { ...(state.config?.player || {}), ...(nextCfg.player || {}) };
+          const mergedPlayer = { ...(state.config?.player || {}), ...(cloned.player || {}) };
           if (typeof localVol === 'number' && Number.isFinite(localVol)) {
             mergedPlayer.volume_percent = localVol;
           }
-          state.config = { ...state.config, ...nextCfg, player: mergedPlayer };
+          state.config = { ...state.config, ...cloned, player: mergedPlayer };
+          if (IS_TAB_WINDOW && cloned.chat?.placement && cloned.chat.placement !== prevChatPlacement) {
+            state.popoutChatPlacement = cloned.chat.placement;
+          }
           applyLanguageFromConfig();
           applyThemeFromConfig();
           applyEnhancedSharpness();
           applyHudButtonVisibility();
           applyChatPlacement();
+          if ($('chatSettingsDrawer') && !$('chatSettingsDrawer').classList.contains('hidden')) {
+            renderChatSettingsDrawer(true);
+          }
         },
         onChatEvent: (payload) => {
           window.__xtraHandleChatEvent?.(payload);
@@ -17340,7 +17350,11 @@ async function refreshWhisperThreads() {
         if (marker && seen[tr.id] !== marker) {
           seen[tr.id] = marker;
           seenDirty = true;
-          if (!tr.last_message_from_me) activeThreadHasNewMsg = true;
+          if (!tr.last_message_from_me) {
+            activeThreadHasNewMsg = true;
+            const nk = getWhisperNoticeKey(tr);
+            if (nk && state.whisperThreadNotices) delete state.whisperThreadNotices[nk];
+          }
         }
         tr.unread_count = 0;
       } else if (tr.last_message_from_me) {
@@ -17432,6 +17446,37 @@ async function openWhisperWithUser(peer) {
   $('whisperComposeInput')?.focus();
 }
 
+function getWhisperNoticeKey(thread) {
+  if (!thread) return '';
+  return String(thread.peer_id || thread.peer_login || thread.id || '').toLowerCase();
+}
+
+function formatWhisperErrorNotice(rawErr) {
+  const raw = String(rawErr || '').trim();
+  const up = raw.toUpperCase();
+  if (
+    up.includes('RECIPIENT_WHISPERS_RESTRICTED') ||
+    up.includes('RECIPIENT_RESTRICTED') ||
+    up.includes('WHISPERS_RESTRICTED') ||
+    up.includes('RESTRICTED_RECIPIENT') ||
+    up.includes('SETTINGS PREVENT') ||
+    up.includes('STRANGERS')
+  ) {
+    return t('whisp_err_strangers');
+  }
+  if (up.includes('BLOCKED') || up.includes('BANNED') || up.includes('IGNORED')) {
+    return t('whisp_err_blocked');
+  }
+  if (up.includes('UNVERIFIED') || up.includes('PHONE') || up.includes('VERIFIED')) {
+    return t('whisp_err_unverified');
+  }
+  if (up.includes('RATE_LIMIT') || up.includes('TOO_MANY') || up.includes('MAX_WHISPERS') || up.includes('429')) {
+    return t('whisp_err_rate_limit');
+  }
+  const clean = raw.replace(/^Error:\s*/i, '').replace(/^Whisper rejected(?:\s*\(\d+\))?:\s*/i, '').trim();
+  return clean ? t('whisp_err_failed', { err: clean }) : t('whisp_err_generic');
+}
+
 function renderWhispersPopover() {
   const pop = $('whispersPopover');
   if (!pop) return;
@@ -17454,6 +17499,8 @@ function renderWhispersPopover() {
   const active = state.activeWhisperThread;
   if (active) {
     const msgs = state.whisperMessages || [];
+    const noticeKey = getWhisperNoticeKey(active);
+    const noticeText = noticeKey ? (state.whisperThreadNotices?.[noticeKey] || '') : '';
     pop.innerHTML = `
       <div class="pop-panel-head">
         <div class="pop-panel-title">
@@ -17476,8 +17523,9 @@ function renderWhispersPopover() {
                   </div>`;
                 })
                 .join('')
-            : `<div style="font-size:12px;color:#adadb8;text-align:center;padding:24px 6px">${escapeHtml(t('whisp_start_conv', { name: active.peer_name || active.peer_login }))}</div>`
+            : (!noticeText ? `<div style="font-size:12px;color:#adadb8;text-align:center;padding:24px 6px">${escapeHtml(t('whisp_start_conv', { name: active.peer_name || active.peer_login }))}</div>` : '')
         }
+        ${noticeText ? `<div class="whisper-notice" role="status">${escapeHtml(noticeText)}</div>` : ''}
       </div>
       <form id="whisperComposeForm" class="whisper-compose">
         <input id="whisperComposeInput" type="text" placeholder="${escapeHtml(t('whisp_compose_ph'))}" autocomplete="off" />
@@ -17497,7 +17545,8 @@ function renderWhispersPopover() {
       e.preventDefault();
       e.stopPropagation();
       const inp = $('whisperComposeInput');
-      const txt = inp.value.trim();
+      const draft = inp.value;
+      const txt = draft.trim();
       if (!txt) return;
       try {
         let targetId = active.peer_id;
@@ -17511,6 +17560,9 @@ function renderWhispersPopover() {
           return;
         }
         await invoke('send_whisper', { toUserId: targetId, message: txt });
+        const curKey = getWhisperNoticeKey(active);
+        if (curKey && state.whisperThreadNotices) delete state.whisperThreadNotices[curKey];
+        if (noticeKey && state.whisperThreadNotices) delete state.whisperThreadNotices[noticeKey];
         inp.value = '';
         state.whisperMessages.push({
           id: `local-${Date.now()}`,
@@ -17523,7 +17575,17 @@ function renderWhispersPopover() {
         renderWhispersPopover();
         $('whisperComposeInput')?.focus();
       } catch (err) {
-        showToast(`${err}`);
+        const curKey = getWhisperNoticeKey(active) || noticeKey;
+        if (curKey) {
+          if (!state.whisperThreadNotices) state.whisperThreadNotices = {};
+          state.whisperThreadNotices[curKey] = formatWhisperErrorNotice(err);
+        }
+        renderWhispersPopover();
+        const nextInp = $('whisperComposeInput');
+        if (nextInp) {
+          nextInp.value = draft;
+          nextInp.focus();
+        }
       }
     };
     return;
@@ -17888,8 +17950,13 @@ function applyChatVisualOptions() {
   if (!cc) return;
   const box = $('chatMessages');
   if (box) box.classList.toggle('reversed', Boolean(cc.reverse_order));
-  const fs = Math.max(11, Math.min(18, Number(cc.font_size) || 13));
-  const em = Number(cc.emote_size) >= 32 ? 34 : 26;
+  const fs = Math.max(11, Math.min(32, Math.round(Number(cc.font_size) || 13)));
+  const isLargeEm = Number(cc.emote_size) >= 32;
+  const baseEm = isLargeEm ? 34 : 26;
+  const em = Math.max(baseEm, Math.round(fs * (isLargeEm ? 1.75 : 1.5)));
+  const badgePx = Math.max(18, Math.round(fs * 1.15));
+  const chatW = Math.max(240, Math.min(720, Math.round(Number(cc.width_px) || 340)));
+  const chatH = Math.max(160, Math.min(1400, Math.round(Number(cc.height_px) || 320)));
   const chatFontKey = cc.font_family || 'system';
   const chatFontCss = chatFontKey === 'inherit'
     ? 'var(--app-font)'
@@ -17897,6 +17964,9 @@ function applyChatVisualOptions() {
   document.documentElement.style.setProperty('--chat-font', chatFontCss);
   document.documentElement.style.setProperty('--chat-font-size', `${fs}px`);
   document.documentElement.style.setProperty('--chat-emote-h', `${em}px`);
+  document.documentElement.style.setProperty('--chat-badge-h', `${badgePx}px`);
+  document.documentElement.style.setProperty('--chat-width', `${chatW}px`);
+  document.documentElement.style.setProperty('--chat-height', `${chatH}px`);
   document.documentElement.setAttribute('data-chat-density', cc.message_density || 'normal');
   const spVal = cc.spellcheck !== false ? 'true' : 'false';
   $('chatInput')?.setAttribute('spellcheck', spVal);
@@ -17948,19 +18018,27 @@ function flushHiddenChatRerenderIfNeeded() {
   rerenderChatMessagesInPlace();
 }
 
+function getRestoredChatPlacement() {
+  const last = state.chatLastVisiblePlacement;
+  if (last === 'Left' || last === 'Right' || last === 'Bottom') return last;
+  return 'Right';
+}
+
 function ensureChatVisibleIfHidden() {
   if (IS_POPOUT_WINDOW) {
     if (state.popoutChatPlacement === 'Hidden') {
-      state.popoutChatPlacement = state.chatLastVisiblePlacement === 'Left' ? 'Left' : 'Right';
+      const nextPos = IS_POPOUT_ONLY && state.chatLastVisiblePlacement === 'Bottom' ? 'Right' : getRestoredChatPlacement();
+      state.popoutChatPlacement = nextPos;
       applyChatPlacement();
-      if (IS_POPOUT_ONLY) {
-        invoke('popout_adjust_width', { id: POPOUT_ID, delta: 340 }).catch(() => {});
+      if (IS_POPOUT_ONLY && nextPos !== 'Bottom') {
+        const w = Math.max(240, Math.min(720, Math.round(Number(state.config?.chat?.width_px) || 340)));
+        invoke('popout_adjust_width', { id: POPOUT_ID, delta: w }).catch(() => {});
       }
     }
     return;
   }
   if (state.config?.chat?.placement === 'Hidden') {
-    state.config.chat.placement = state.chatLastVisiblePlacement === 'Left' ? 'Left' : 'Right';
+    state.config.chat.placement = getRestoredChatPlacement();
     applyChatPlacement();
     persistConfig().catch(() => {});
   }
@@ -18621,27 +18699,260 @@ function initChatOverlayDragAndResize() {
   });
 }
 
+function initChatPanelResize() {
+  const handle = $('chatResizeHandle');
+  const panel = $('chatPanel');
+  const layout = $('watchLayout');
+  if (!handle || !panel || !layout || handle.dataset.resizeBound) return;
+  handle.dataset.resizeBound = '1';
+
+  let drag = null;
+  let lastResetAt = 0;
+
+  const resetChatSizeToDefault = async () => {
+    const now = performance.now();
+    if (now - lastResetAt < 80) return;
+    lastResetAt = now;
+    const cc = state.config?.chat;
+    if (!cc) return;
+    panel.style.removeProperty('width');
+    panel.style.removeProperty('height');
+    $('videoStage')?.style.removeProperty('max-height');
+    if (layout.classList.contains('chat-bottom')) {
+      cc.height_px = 320;
+      document.documentElement.style.setProperty('--chat-height', '320px');
+    } else {
+      cc.width_px = 340;
+      document.documentElement.style.setProperty('--chat-width', '340px');
+    }
+    syncChannelBarLayout();
+    await persistConfig().catch(() => {});
+  };
+
+  const activateDragVisuals = (d) => {
+    if (d.active) return;
+    d.active = true;
+    state.isChatResizing = true;
+    if (d.parentWin) {
+      try {
+        const pDoc = d.parentWin.document;
+        if (pDoc?.body) {
+          d.parentShieldEl = pDoc.createElement('div');
+          d.parentShieldEl.className = `chat-resize-shield${d.isBottom ? ' is-row' : ''}`;
+          d.parentShieldEl.style.pointerEvents = 'none';
+          pDoc.body.appendChild(d.parentShieldEl);
+        }
+      } catch (_) {}
+    }
+    d.shieldEl = document.createElement('div');
+    d.shieldEl.className = `chat-resize-shield${d.isBottom ? ' is-row' : ''}`;
+    document.body.appendChild(d.shieldEl);
+    handle.classList.add('is-active');
+    document.documentElement.classList.add('is-chat-resizing');
+    if (d.isBottom) document.documentElement.classList.add('is-chat-resizing-row');
+  };
+
+  const commitDragFrame = () => {
+    if (!drag) return;
+    drag.rafId = 0;
+    const cc = state.config?.chat;
+    if (!cc) return;
+    const { curX, curY } = drag;
+    if (drag.isBottom) {
+      const maxH = Math.max(200, Math.min(1400, Math.floor(drag.layoutH - 180)));
+      const nextH = Math.max(160, Math.min(maxH, Math.round(drag.startH + (drag.startY - curY))));
+      if (nextH !== drag.lastVal) {
+        drag.lastVal = nextH;
+        cc.height_px = nextH;
+        drag.changed = true;
+        panel.style.setProperty('height', `${nextH}px`, 'important');
+        if (drag.stageEl && !isAppFullscreen() && !IS_POPOUT_ONLY && !state.msActive) {
+          drag.stageEl.style.setProperty('max-height', `max(200px, calc(100% - ${nextH}px))`, 'important');
+        }
+      }
+    } else {
+      const maxW = Math.max(280, Math.min(720, Math.floor(drag.layoutW - 320)));
+      const delta = drag.isLeft ? (curX - drag.startX) : (drag.startX - curX);
+      const nextW = Math.max(240, Math.min(maxW, Math.round(drag.startW + delta)));
+      if (nextW !== drag.lastVal) {
+        drag.lastVal = nextW;
+        cc.width_px = nextW;
+        drag.changed = true;
+        panel.style.setProperty('width', `${nextW}px`, 'important');
+      }
+    }
+  };
+
+  const scheduleDragAt = (clientX, clientY) => {
+    if (!drag) return;
+    if (!drag.active) {
+      if (Math.abs(clientX - drag.startX) < 2 && Math.abs(clientY - drag.startY) < 2) return;
+      activateDragVisuals(drag);
+    }
+    drag.curX = clientX;
+    drag.curY = clientY;
+    if (!drag.rafId) {
+      drag.rafId = requestAnimationFrame(commitDragFrame);
+    }
+  };
+
+  const onWinMove = (e) => {
+    if (!drag) return;
+    if (typeof e.buttons === 'number' && e.buttons === 0) {
+      finishDrag();
+      return;
+    }
+    scheduleDragAt(e.clientX, e.clientY);
+  };
+
+  const onParentMove = (e) => {
+    if (!drag) return;
+    if (typeof e.buttons === 'number' && e.buttons === 0) {
+      finishDrag();
+      return;
+    }
+    scheduleDragAt(e.clientX - drag.frameLeft, e.clientY - drag.frameTop);
+  };
+
+  const finishDrag = async () => {
+    if (!drag) return;
+    const d = drag;
+    if (d.rafId) {
+      cancelAnimationFrame(d.rafId);
+      d.rafId = 0;
+      commitDragFrame();
+    }
+    drag = null;
+    state.isChatResizing = false;
+    window.removeEventListener('mousemove', onWinMove, true);
+    window.removeEventListener('mouseup', finishDrag, true);
+    window.removeEventListener('blur', finishDrag);
+    if (d.parentWin) {
+      try {
+        d.parentWin.removeEventListener('mousemove', onParentMove, true);
+        d.parentWin.removeEventListener('mouseup', finishDrag, true);
+      } catch (_) {}
+    }
+    if (d.shieldEl) {
+      try { d.shieldEl.remove(); } catch (_) {}
+    }
+    if (d.parentShieldEl) {
+      try { d.parentShieldEl.remove(); } catch (_) {}
+    }
+    if (d.active) {
+      const cc = state.config?.chat;
+      if (cc) {
+        if (d.isBottom) {
+          const finalH = Math.max(160, Math.min(1400, Math.round(Number(cc.height_px) || 320)));
+          document.documentElement.style.setProperty('--chat-height', `${finalH}px`);
+        } else {
+          const finalW = Math.max(240, Math.min(720, Math.round(Number(cc.width_px) || 340)));
+          document.documentElement.style.setProperty('--chat-width', `${finalW}px`);
+        }
+      }
+      panel.style.removeProperty('width');
+      panel.style.removeProperty('height');
+      if (d.stageEl) d.stageEl.style.removeProperty('max-height');
+      handle.classList.remove('is-active');
+      document.documentElement.classList.remove('is-chat-resizing', 'is-chat-resizing-row');
+      syncChannelBarLayout();
+      flushChatQueue();
+      if (d.changed && cc) {
+        await persistConfig().catch(() => {});
+      }
+    }
+  };
+
+  handle.addEventListener('mousedown', (e) => {
+    if (e.button !== 0 || isChatOverlayEffective() || layout.classList.contains('chat-hidden')) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.detail >= 2) {
+      finishDrag();
+      resetChatSizeToDefault();
+      return;
+    }
+    const isBottom = layout.classList.contains('chat-bottom');
+    const isLeft = layout.classList.contains('chat-left');
+    const pRect = panel.getBoundingClientRect();
+    const lRect = layout.getBoundingClientRect();
+    let parentWin = null;
+    let frameLeft = 0;
+    let frameTop = 0;
+    if (IS_TAB_WINDOW) {
+      try {
+        if (window.parent && window.parent !== window && window.frameElement) {
+          const fr = window.frameElement.getBoundingClientRect();
+          parentWin = window.parent;
+          frameLeft = fr.left;
+          frameTop = fr.top;
+        }
+      } catch (_) {}
+    }
+    drag = {
+      active: false,
+      isBottom,
+      isLeft,
+      startX: e.clientX,
+      startY: e.clientY,
+      curX: e.clientX,
+      curY: e.clientY,
+      startW: pRect.width,
+      startH: pRect.height,
+      layoutW: lRect.width,
+      layoutH: lRect.height,
+      lastVal: Math.round(isBottom ? pRect.height : pRect.width),
+      changed: false,
+      rafId: 0,
+      stageEl: $('videoStage'),
+      shieldEl: null,
+      parentShieldEl: null,
+      parentWin,
+      frameLeft,
+      frameTop,
+    };
+    window.addEventListener('mousemove', onWinMove, true);
+    window.addEventListener('mouseup', finishDrag, true);
+    window.addEventListener('blur', finishDrag);
+    if (parentWin) {
+      try {
+        parentWin.addEventListener('mousemove', onParentMove, true);
+        parentWin.addEventListener('mouseup', finishDrag, true);
+      } catch (_) {}
+    }
+  });
+
+  handle.addEventListener('dblclick', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    resetChatSizeToDefault();
+  });
+}
+
 function applyChatPlacement() {
   const layout = $('watchLayout');
   const panel = $('chatPanel');
   const stage = $('videoStage');
   const hud = $('playerHud');
   const pos = IS_POPOUT_WINDOW ? state.popoutChatPlacement : state.config.chat.placement;
-  if (pos === 'Left' || pos === 'Right') {
+  if (pos === 'Left' || pos === 'Right' || pos === 'Bottom') {
     state.chatLastVisiblePlacement = pos;
   }
 
   const overlayActive = isChatOverlayEffective();
   layout.classList.toggle('chat-overlay-active', overlayActive);
-  layout.classList.remove('chat-left', 'chat-hidden');
+  layout.classList.remove('chat-left', 'chat-bottom', 'chat-hidden');
   if (!overlayActive) {
     if (pos === 'Left') layout.classList.add('chat-left');
+    if (pos === 'Bottom') layout.classList.add('chat-bottom');
     if (pos === 'Hidden') layout.classList.add('chat-hidden');
   }
 
   if (panel && stage && layout) {
     const box = $('chatMessages');
     const wasAtBottom = box ? box.scrollHeight - box.scrollTop - box.clientHeight < 48 : true;
+    const primary = layout.querySelector('.watch-primary');
+    const chBar = $('watchChannelBar');
     if (overlayActive) {
       if (panel.parentElement !== stage) {
         if (hud && hud.parentElement === stage) stage.insertBefore(panel, hud);
@@ -18654,7 +18965,11 @@ function applyChatPlacement() {
       panel.style.removeProperty('--cov-y');
       panel.style.removeProperty('--cov-w');
       panel.style.removeProperty('--cov-h');
-      if (panel.parentElement !== layout) {
+      if (pos === 'Bottom' && !IS_POPOUT_ONLY && !state.msActive && primary && chBar && chBar.parentElement === primary) {
+        if (panel.parentElement !== primary || panel.nextElementSibling !== chBar) {
+          primary.insertBefore(panel, chBar);
+        }
+      } else if (panel.parentElement !== layout) {
         layout.appendChild(panel);
       }
     }
@@ -18672,23 +18987,31 @@ function applyChatPlacement() {
   }
 
   const isLeft = pos === 'Left';
-  // In detached popout windows, opening chat EXPANDS the window outward (+340px) and closing SHRINKS it back (-340px),
+  const isBottom = pos === 'Bottom';
+  const lastPos = getRestoredChatPlacement();
+  const restoreLeft = lastPos === 'Left';
+  const restoreBottom = lastPos === 'Bottom';
+  // In detached popout windows, opening chat EXPANDS the window outward and closing SHRINKS it back,
   // so arrows point in the real physical expand/collapse direction (inverted vs main fixed-width window).
   $('btnChatCollapse').innerHTML = overlayActive
     ? Icons.x(14)
-    : IS_POPOUT_ONLY
-      ? (isLeft ? Icons.collapseRight(15) : Icons.collapseLeft(15))
-      : (isLeft ? Icons.collapseLeft(15) : Icons.collapseRight(15));
+    : isBottom
+      ? Icons.chevronDown(16, 2.0)
+      : IS_POPOUT_ONLY
+        ? (isLeft ? Icons.collapseRight(15) : Icons.collapseLeft(15))
+        : (isLeft ? Icons.collapseLeft(15) : Icons.collapseRight(15));
   const floatBtn = $('btnChatExpandFloat');
   if (floatBtn) {
     floatBtn.classList.toggle('hidden', overlayActive || pos !== 'Hidden');
-    floatBtn.innerHTML = IS_POPOUT_ONLY
-      ? (isLeft ? Icons.collapseLeft(22, 2.2) : Icons.collapseRight(22, 2.2))
-      : (isLeft ? Icons.collapseRight(25, 2.5) : Icons.collapseLeft(25, 2.5));
+    floatBtn.innerHTML = restoreBottom
+      ? Icons.chevronUp(22, 2.2)
+      : IS_POPOUT_ONLY
+        ? (restoreLeft ? Icons.collapseLeft(22, 2.2) : Icons.collapseRight(22, 2.2))
+        : (restoreLeft ? Icons.collapseRight(25, 2.5) : Icons.collapseLeft(25, 2.5));
   }
   if (stage) {
-    stage.classList.toggle('chat-collapsed-right', !overlayActive && pos === 'Hidden' && !isLeft);
-    stage.classList.toggle('chat-collapsed-left', !overlayActive && pos === 'Hidden' && isLeft);
+    stage.classList.toggle('chat-collapsed-right', !overlayActive && pos === 'Hidden' && !restoreLeft);
+    stage.classList.toggle('chat-collapsed-left', !overlayActive && pos === 'Hidden' && restoreLeft);
   }
   if (!overlayActive && pos === 'Hidden') {
     hideChatRowHoverBar();
@@ -20024,7 +20347,7 @@ function applyAllChatOptionsLive(changedKey = null) {
 }
 
 function flushChatQueue() {
-  if (state.inTray) return;
+  if (state.inTray || state.isChatResizing) return;
   if (!state.chatChannelLogin && !state.chatQueue.length && !(state.chatDelayedQueue && state.chatDelayedQueue.length) && !state.chatHoverPaused) {
     return;
   }
@@ -20100,6 +20423,7 @@ function renderChatSettingsDrawer(preserveScroll = true) {
       ? `Auto: +${(state.chatAutoDelayMs / 1000).toFixed(1)}s`
       : t('vs_synced_live');
 
+  const curPos = IS_POPOUT_WINDOW ? state.popoutChatPlacement : cc.placement;
   const displayBody = `
     <div class="cs-group">
       <div class="cs-row-col">
@@ -20108,9 +20432,10 @@ function renderChatSettingsDrawer(preserveScroll = true) {
           <div class="cs-lbl">${escapeHtml(t('set_ch_pos'))}</div>
         </div>
         <div class="segmented" style="width:100%">
-          <button type="button" class="seg-btn ${cc.placement === 'Right' ? 'active' : ''}" data-cs-pos="Right" style="flex:1">${escapeHtml(t('pos_right'))}</button>
-          <button type="button" class="seg-btn ${cc.placement === 'Left' ? 'active' : ''}" data-cs-pos="Left" style="flex:1">${escapeHtml(t('pos_left'))}</button>
-          <button type="button" class="seg-btn ${cc.placement === 'Hidden' ? 'active' : ''}" data-cs-pos="Hidden" style="flex:1">${escapeHtml(t('pos_hidden'))}</button>
+          <button type="button" class="seg-btn ${curPos === 'Right' ? 'active' : ''}" data-cs-pos="Right" style="flex:1">${escapeHtml(t('pos_right'))}</button>
+          <button type="button" class="seg-btn ${curPos === 'Left' ? 'active' : ''}" data-cs-pos="Left" style="flex:1">${escapeHtml(t('pos_left'))}</button>
+          <button type="button" class="seg-btn ${curPos === 'Bottom' ? 'active' : ''}" data-cs-pos="Bottom" style="flex:1">${escapeHtml(t('pos_bottom'))}</button>
+          <button type="button" class="seg-btn ${curPos === 'Hidden' ? 'active' : ''}" data-cs-pos="Hidden" style="flex:1">${escapeHtml(t('pos_hidden'))}</button>
         </div>
       </div>
       ${toggleRow(Icons.chatOverlay(13), 'overlay_enabled', escapeHtml(t('set_ch_overlay')), escapeHtml(t('set_ch_overlay_short')))}
@@ -20132,14 +20457,12 @@ function renderChatSettingsDrawer(preserveScroll = true) {
           ${buildFontSelectOptionsHtml(cc.font_family || 'system', true)}
         </select>
       </div>
-      <div class="cs-row-col">
+      <div class="cs-row">
         <div class="cs-row-main">
           <span class="cs-row-ico">${Icons.sliders(13)}</span>
-          <div class="cs-lbl">${escapeHtml(t('set_ch_font_size'))}</div>
+          <div><div class="cs-lbl">${escapeHtml(t('set_ch_font_size'))}</div><div class="cs-sub" id="csChatFontSizeVal">${Math.max(11, Math.min(32, Math.round(Number(cc.font_size) || 13)))}px</div></div>
         </div>
-        <div class="segmented" style="width:100%">
-          ${[12, 13, 14, 15, 16].map((sz) => `<button type="button" class="seg-btn ${Math.round(Number(cc.font_size) || 13) === sz ? 'active' : ''}" data-cs-fs="${sz}" style="flex:1">${sz}px</button>`).join('')}
-        </div>
+        <input id="csChatFontSizeRange" type="range" min="11" max="32" step="1" value="${Math.max(11, Math.min(32, Math.round(Number(cc.font_size) || 13)))}" style="width:120px;accent-color:var(--accent)" />
       </div>
       <div class="cs-row-col">
         <div class="cs-row-main">
@@ -20308,10 +20631,26 @@ function renderChatSettingsDrawer(preserveScroll = true) {
   drawer.querySelectorAll('[data-cs-pos]').forEach((b) => {
     b.onclick = async (e) => {
       e.stopPropagation();
-      cc.placement = b.dataset.csPos;
+      const nextPos = b.dataset.csPos;
+      const prevPos = IS_POPOUT_WINDOW ? state.popoutChatPlacement : cc.placement;
+      if (IS_POPOUT_WINDOW) {
+        state.popoutChatPlacement = nextPos;
+      }
+      if (!IS_POPOUT_ONLY) {
+        cc.placement = nextPos;
+      }
       drawer.querySelectorAll('[data-cs-pos]').forEach((x) => x.classList.toggle('active', x === b));
-      await persistConfig();
       applyChatPlacement();
+      if (IS_POPOUT_ONLY) {
+        const wasSide = prevPos === 'Left' || prevPos === 'Right';
+        const isSide = nextPos === 'Left' || nextPos === 'Right';
+        if (wasSide !== isSide) {
+          const w = Math.max(240, Math.min(720, Math.round(Number(cc.width_px) || 340)));
+          invoke('popout_adjust_width', { id: POPOUT_ID, delta: isSide ? w : -w }).catch(() => {});
+        }
+      } else {
+        await persistConfig();
+      }
     };
   });
   $('csChatFontSelect')?.addEventListener('change', async (e) => {
@@ -20320,14 +20659,20 @@ function renderChatSettingsDrawer(preserveScroll = true) {
     applyChatVisualOptions();
     await persistConfig();
   });
-  drawer.querySelectorAll('[data-cs-fs]').forEach((b) => {
-    b.onclick = async (e) => {
-      e.stopPropagation();
-      cc.font_size = Number(b.dataset.csFs) || 13;
-      drawer.querySelectorAll('[data-cs-fs]').forEach((x) => x.classList.toggle('active', x === b));
-      await persistConfig();
-      applyChatVisualOptions();
-    };
+  $('csChatFontSizeRange')?.addEventListener('input', (e) => {
+    e.stopPropagation();
+    const sz = Math.max(11, Math.min(32, Math.round(Number(e.target.value) || 13)));
+    cc.font_size = sz;
+    const lbl = $('csChatFontSizeVal');
+    if (lbl) lbl.textContent = `${sz}px`;
+    applyChatVisualOptions();
+  });
+  $('csChatFontSizeRange')?.addEventListener('change', async (e) => {
+    e.stopPropagation();
+    const sz = Math.max(11, Math.min(32, Math.round(Number(e.target.value) || 13)));
+    cc.font_size = sz;
+    applyChatVisualOptions();
+    await persistConfig();
   });
   drawer.querySelectorAll('[data-cs-em]').forEach((b) => {
     b.onclick = async (e) => {
@@ -23356,6 +23701,7 @@ function renderSettingsPane() {
           `<div class="segmented">
             <button class="seg-btn ${c.chat.placement === 'Right' ? 'active' : ''}" data-chat-pos="Right">${escapeHtml(t('pos_right'))}</button>
             <button class="seg-btn ${c.chat.placement === 'Left' ? 'active' : ''}" data-chat-pos="Left">${escapeHtml(t('pos_left'))}</button>
+            <button class="seg-btn ${c.chat.placement === 'Bottom' ? 'active' : ''}" data-chat-pos="Bottom">${escapeHtml(t('pos_bottom'))}</button>
             <button class="seg-btn ${c.chat.placement === 'Hidden' ? 'active' : ''}" data-chat-pos="Hidden">${escapeHtml(t('pos_hidden'))}</button>
           </div>`,
           'ch_pos'
@@ -23375,8 +23721,9 @@ function renderSettingsPane() {
           'tone-purple',
           escapeHtml(t('set_ch_font_size')),
           escapeHtml(t('set_ch_font_size_desc')),
-          `<div class="segmented">
-            ${[12, 13, 14, 15, 16].map((sz) => `<button class="seg-btn ${Math.round(Number(c.chat.font_size) || 13) === sz ? 'active' : ''}" data-chat-fs="${sz}">${sz}px</button>`).join('')}
+          `<div class="toolbar-group" style="gap:8px;align-items:center">
+            <input id="setChatFontSize" type="range" min="11" max="32" step="1" value="${Math.max(11, Math.min(32, Math.round(Number(c.chat.font_size) || 13)))}" style="width:140px;accent-color:var(--accent)" />
+            <span id="setChatFontSizeVal" style="min-width:36px;text-align:right;font-size:12px;font-weight:700;font-variant-numeric:tabular-nums">${Math.max(11, Math.min(32, Math.round(Number(c.chat.font_size) || 13)))}px</span>
           </div>`,
           'ch_font_size'
         )}
@@ -23587,8 +23934,18 @@ function renderSettingsPane() {
     pane.querySelectorAll('[data-chat-pos]').forEach((b) => {
       b.onclick = async () => { c.chat.placement = b.dataset.chatPos; await persistConfig(); applyChatPlacement(); renderSettingsPane(); };
     });
-    pane.querySelectorAll('[data-chat-fs]').forEach((b) => {
-      b.onclick = async () => { c.chat.font_size = Number(b.dataset.chatFs) || 13; await persistConfig(); applyChatVisualOptions(); renderSettingsPane(); };
+    $('setChatFontSize')?.addEventListener('input', (e) => {
+      const sz = Math.max(11, Math.min(32, Math.round(Number(e.target.value) || 13)));
+      c.chat.font_size = sz;
+      const lbl = $('setChatFontSizeVal');
+      if (lbl) lbl.textContent = `${sz}px`;
+      applyChatVisualOptions();
+    });
+    $('setChatFontSize')?.addEventListener('change', async (e) => {
+      const sz = Math.max(11, Math.min(32, Math.round(Number(e.target.value) || 13)));
+      c.chat.font_size = sz;
+      applyChatVisualOptions();
+      await persistConfig();
     });
     pane.querySelectorAll('[data-chat-em]').forEach((b) => {
       b.onclick = async () => { c.chat.emote_size = Number(b.dataset.chatEm) || 26; await persistConfig(); applyChatVisualOptions(); renderSettingsPane(); };
@@ -27948,6 +28305,7 @@ function bindTauriEvents() {
     state.coStreamMap = {};
     state.activeDrops = [];
     state.whisperThreads = [];
+    state.whisperThreadNotices = {};
     if (!getActiveAccount()) {
       state.dashboard = null;
     }
@@ -28422,6 +28780,7 @@ function initResponsiveLayoutObservers() {
   const bar = $('watchChannelBar');
   if (bar && typeof ResizeObserver !== 'undefined' && !state._chBarResizeObs) {
     state._chBarResizeObs = new ResizeObserver(() => {
+      if (state.isChatResizing) return;
       syncChannelBarLayout();
     });
     state._chBarResizeObs.observe(bar);
@@ -31019,10 +31378,12 @@ function bindEvents() {
     }
     if (IS_POPOUT_WINDOW) {
       if (state.popoutChatPlacement !== 'Hidden') {
+        const wasSide = state.popoutChatPlacement === 'Left' || state.popoutChatPlacement === 'Right';
         state.popoutChatPlacement = 'Hidden';
         applyChatPlacement();
-        if (IS_POPOUT_ONLY) {
-          invoke('popout_adjust_width', { id: POPOUT_ID, delta: -340 }).catch(() => {});
+        if (IS_POPOUT_ONLY && wasSide) {
+          const w = Math.max(240, Math.min(720, Math.round(Number(state.config?.chat?.width_px) || 340)));
+          invoke('popout_adjust_width', { id: POPOUT_ID, delta: -w }).catch(() => {});
         }
       }
       return;
@@ -31058,8 +31419,12 @@ function bindEvents() {
   });
   $('btnChatOverlayDock')?.addEventListener('click', async (e) => {
     e.stopPropagation();
-    if (!IS_POPOUT_WINDOW && state.config?.chat?.placement === 'Hidden') {
-      state.config.chat.placement = state.chatLastVisiblePlacement === 'Left' ? 'Left' : 'Right';
+    if (IS_POPOUT_WINDOW) {
+      if (state.popoutChatPlacement === 'Hidden') {
+        state.popoutChatPlacement = getRestoredChatPlacement();
+      }
+    } else if (state.config?.chat?.placement === 'Hidden') {
+      state.config.chat.placement = getRestoredChatPlacement();
     }
     await toggleChatOverlay(false);
   });
@@ -31110,7 +31475,7 @@ function bindEvents() {
     const cur = Number(cc.overlay_font_size) || 0;
     let next = cur < 10 ? Math.round(baseFs) + delta : Math.round(cur) + delta;
     if (next < 10) next = 0; // back to Auto
-    if (next > 22) next = 22;
+    if (next > 32) next = 32;
     cc.overlay_font_size = next;
     syncChatOverlayVisuals();
     await persistConfig();
@@ -31157,28 +31522,41 @@ function bindEvents() {
     resetChatOverlayPosition();
   });
   initChatOverlayDragAndResize();
+  initChatPanelResize();
   $('btnChatExpandFloat').onclick = async () => {
     if (IS_POPOUT_WINDOW) {
       if (state.popoutChatPlacement === 'Hidden') {
-        state.popoutChatPlacement = 'Right';
+        const nextPos = IS_POPOUT_ONLY && state.chatLastVisiblePlacement === 'Bottom' ? 'Right' : getRestoredChatPlacement();
+        state.popoutChatPlacement = nextPos;
         applyChatPlacement();
-        if (IS_POPOUT_ONLY) {
-          invoke('popout_adjust_width', { id: POPOUT_ID, delta: 340 }).catch(() => {});
+        if (IS_POPOUT_ONLY && nextPos !== 'Bottom') {
+          const w = Math.max(240, Math.min(720, Math.round(Number(state.config?.chat?.width_px) || 340)));
+          invoke('popout_adjust_width', { id: POPOUT_ID, delta: w }).catch(() => {});
         }
       }
       return;
     }
-    state.config.chat.placement = 'Right';
+    state.config.chat.placement = getRestoredChatPlacement();
     applyChatPlacement();
     await persistConfig();
   };
   $('btnChatSideSwap').onclick = async () => {
+    const cyclePlacement = (cur) => (cur === 'Right' ? 'Left' : cur === 'Left' ? 'Bottom' : 'Right');
     if (IS_POPOUT_WINDOW) {
-      state.popoutChatPlacement = state.popoutChatPlacement === 'Left' ? 'Right' : 'Left';
+      const nextPos = IS_POPOUT_ONLY
+        ? (state.popoutChatPlacement === 'Left' ? 'Right' : 'Left')
+        : cyclePlacement(state.popoutChatPlacement);
+      state.popoutChatPlacement = nextPos;
+      if (!IS_POPOUT_ONLY && state.config?.chat) {
+        state.config.chat.placement = nextPos;
+      }
       applyChatPlacement();
+      if (!IS_POPOUT_ONLY) {
+        await persistConfig();
+      }
       return;
     }
-    state.config.chat.placement = state.config.chat.placement === 'Left' ? 'Right' : 'Left';
+    state.config.chat.placement = cyclePlacement(state.config.chat.placement);
     applyChatPlacement();
     await persistConfig();
   };
@@ -34597,12 +34975,13 @@ function initStreamTabsController() {
     },
     syncConfigFromTab: (fromTabId, nextCfg) => {
       if (!nextCfg || typeof nextCfg !== 'object') return;
+      const cloned = JSON.parse(JSON.stringify(nextCfg));
       const mainVol = state.config?.player?.volume_percent;
-      const mergedPlayer = { ...(state.config?.player || {}), ...(nextCfg.player || {}) };
+      const mergedPlayer = { ...(state.config?.player || {}), ...(cloned.player || {}) };
       if (typeof mainVol === 'number' && Number.isFinite(mainVol)) {
         mergedPlayer.volume_percent = mainVol;
       }
-      state.config = { ...state.config, ...nextCfg, player: mergedPlayer };
+      state.config = { ...state.config, ...cloned, player: mergedPlayer };
       applyThemeFromConfig();
       for (const tb of state.streamTabs || []) {
         if (tb.id !== fromTabId) {

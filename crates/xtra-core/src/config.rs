@@ -209,6 +209,7 @@ impl AccentColor {
 pub enum ChatPlacement {
     Right,
     Left,
+    Bottom,
     Hidden,
 }
 
@@ -398,6 +399,8 @@ impl Default for PlayerConfig {
 pub struct ChatConfig {
     pub placement: ChatPlacement,
     pub width_px: f32,
+    #[serde(default = "default_chat_height_px")]
+    pub height_px: f32,
     pub font_size: f32,
     pub emote_size: f32,
     pub split_chat: bool,
@@ -557,6 +560,10 @@ fn default_hover_pause_mode() -> String {
     "leave".to_string()
 }
 
+fn default_chat_height_px() -> f32 {
+    320.0
+}
+
 fn default_split_chat_color() -> String {
     "#201c2e".to_string()
 }
@@ -570,6 +577,7 @@ impl Default for ChatConfig {
         Self {
             placement: ChatPlacement::Right,
             width_px: 340.0,
+            height_px: default_chat_height_px(),
             font_size: 13.5,
             emote_size: 28.0,
             split_chat: true,
@@ -1228,6 +1236,7 @@ mod tests {
         }
         if let Some(c) = val.get_mut("chat").and_then(|v| v.as_object_mut()) {
             c.remove("auto_claim_drops_enabled");
+            c.remove("height_px");
         }
         val.as_object_mut().expect("root obj").remove("discord_rpc");
         let parsed: AppConfig = serde_json::from_value(val).expect("deserialize");
@@ -1251,7 +1260,13 @@ mod tests {
         assert_eq!(parsed.player.multistream_quality_profile, "auto");
         assert_eq!(parsed.player.multistream_custom_caps, [0, 720, 720, 480, 480]);
         assert!(!parsed.chat.auto_claim_drops_enabled);
+        assert!((parsed.chat.height_px - 320.0).abs() < 1e-6);
         assert!(!parsed.discord_rpc.enabled);
+
+        let mut bottom_val = serde_json::to_value(AppConfig::default()).expect("serialize");
+        bottom_val["chat"]["placement"] = serde_json::Value::String("Bottom".to_string());
+        let parsed_bottom: AppConfig = serde_json::from_value(bottom_val).expect("deserialize Bottom");
+        assert_eq!(parsed_bottom.chat.placement, ChatPlacement::Bottom);
     }
 
     #[test]
