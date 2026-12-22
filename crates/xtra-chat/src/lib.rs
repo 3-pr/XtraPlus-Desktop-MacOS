@@ -27,6 +27,14 @@ pub struct TwitchEmoteRange {
     pub end: usize,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TwitchGifRange {
+    pub id: String,
+    pub url: String,
+    pub start: usize,
+    pub end: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BadgeAsset {
     pub image_url: String,
@@ -97,6 +105,9 @@ pub struct ChatMessage {
     pub sub_months: Option<u32>,
     pub text: String,
     pub twitch_emotes: Vec<TwitchEmoteRange>,
+    /// Native Twitch chat GIPHY GIFs (`gifs` IRCv3 tag), rendered inline in chat when enabled.
+    #[serde(default)]
+    pub twitch_gifs: Vec<TwitchGifRange>,
     /// Total Bits cheered in this message (`bits` IRCv3 tag), or `0` for regular messages.
     #[serde(default)]
     pub bits: u32,
@@ -384,6 +395,7 @@ pub fn spawn_chat_session(
                                         sub_months: None,
                                         text: "You are banned from this chat.".into(),
                                         twitch_emotes: Vec::new(),
+                                        twitch_gifs: Vec::new(),
                                         bits: 0,
                                         is_notice: true,
                                         notice_msg_id: Some("msg_banned".into()),
@@ -1938,6 +1950,13 @@ pub fn parse_irc_line(line: &str) -> Option<ChatMessage> {
     }
 
     let twitch_emotes = parse_twitch_emotes_tag(tags.get("emotes").copied().unwrap_or(""));
+    let twitch_gifs = parse_twitch_gifs_tag(
+        tags.get("gifs")
+            .copied()
+            .filter(|s| !s.is_empty())
+            .or_else(|| tags.get("source-gifs").copied())
+            .unwrap_or(""),
+    );
     let bits = tags
         .get("bits")
         .copied()
@@ -1979,6 +1998,7 @@ pub fn parse_irc_line(line: &str) -> Option<ChatMessage> {
         sub_months,
         text,
         twitch_emotes,
+        twitch_gifs,
         bits,
         is_notice,
         notice_msg_id: effective_notice_msg_id(&tags).map(String::from),
@@ -2206,6 +2226,95 @@ fn parse_twitch_emotes_tag(raw: &str) -> Vec<TwitchEmoteRange> {
                 }
             }
         }
+    }
+    out.sort_by_key(|r| r.start);
+    out
+}
+
+fn is_allowed_twitch_gif_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    if rest.is_empty()
+        || url
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '<' | '>'))
+    {
+        return false;
+    }
+    let Some((authority, path_and_query)) = rest.split_once('/') else {
+        return false;
+    };
+    if authority.is_empty()
+        || path_and_query.is_empty()
+        || authority.contains('@')
+        || authority.contains(':')
+        || !authority
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+    {
+        return false;
+    }
+    let host = authority.to_ascii_lowercase();
+    let is_giphy_media = host == "i.giphy.com"
+        || host == "media.giphy.com"
+        || host
+            .strip_prefix("media")
+            .and_then(|s| s.strip_suffix(".giphy.com"))
+            .is_some_and(|digits| !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()));
+    is_giphy_media || host.ends_with(".jtvnw.net")
+}
+
+fn parse_twitch_gifs_tag(raw: &str) -> Vec<TwitchGifRange> {
+    let mut out = Vec::new();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return out;
+    }
+    for entry in trimmed.split(',') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let mut parts = entry.splitn(3, '|');
+        let Some(pos_part) = parts.next().map(str::trim) else {
+            continue;
+        };
+        let Some(id_raw) = parts.next().map(str::trim) else {
+            continue;
+        };
+        let url_raw = parts.next().map(str::trim).unwrap_or("");
+        let Some((s, e)) = pos_part.split_once('-') else {
+            continue;
+        };
+        let (Ok(start), Ok(end)) = (s.parse::<usize>(), e.parse::<usize>()) else {
+            continue;
+        };
+        if end < start {
+            continue;
+        }
+        let id = unescape_irc_tag(id_raw);
+        let url_unescaped = unescape_irc_tag(url_raw);
+        let url = if !url_unescaped.is_empty() {
+            if !is_allowed_twitch_gif_url(&url_unescaped) {
+                continue;
+            }
+            url_unescaped
+        } else if !id.is_empty()
+            && id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            format!("https://media.giphy.com/media/{id}/giphy.gif")
+        } else {
+            continue;
+        };
+        out.push(TwitchGifRange {
+            id,
+            url,
+            start,
+            end,
+        });
     }
     out.sort_by_key(|r| r.start);
     out
@@ -2473,5 +2582,51 @@ mod tests {
             partner.tiers[1].image_url,
             "https://d3aqoihi2n8ty8.cloudfront.net/partner-actions/26301881/uuid-1/100/dark/animated/2.gif"
         );
+    }
+
+    #[test]
+    fn parses_irc_privmsg_twitch_gifs_tag_and_rejects_unsafe_urls() {
+        let gif_url = "https://media4.giphy.com/media/joSNxeswxuc74Juo8X/giphy.gif?cid=095d7a5d&ep=v1_gifs_trending&rid=giphy.gif&ct=g";
+        let raw = format!(
+            "@badges=subscriber/12;color=#1E90FF;display-name=scooter2780;gifs=0-29|joSNxeswxuc74Juo8X|{gif_url};id=gif-msg-1;tmi-sent-ts=1797953700000 :scooter2780!scooter2780@scooter2780.tmi.twitch.tv PRIVMSG #mewstelle :[Cat Relaxing GIF by The Dodo]"
+        );
+        let msg = parse_irc_line(&raw).expect("gif privmsg parses");
+        assert_eq!(msg.text, "[Cat Relaxing GIF by The Dodo]");
+        assert_eq!(msg.twitch_gifs.len(), 1);
+        assert_eq!(msg.twitch_gifs[0].id, "joSNxeswxuc74Juo8X");
+        assert_eq!(msg.twitch_gifs[0].url, gif_url);
+        assert_eq!(msg.twitch_gifs[0].start, 0);
+        assert_eq!(msg.twitch_gifs[0].end, 29);
+
+        // Fallback URL reconstruction when only an alphanumeric GIPHY ID is present + multiple entries sorted
+        let multi = parse_twitch_gifs_tag(
+            "15-24|secondId_2|,0-9|firstId-1|https://i.giphy.com/media/firstId-1/200.webp",
+        );
+        assert_eq!(multi.len(), 2);
+        assert_eq!(multi[0].start, 0);
+        assert_eq!(multi[0].url, "https://i.giphy.com/media/firstId-1/200.webp");
+        assert_eq!(multi[1].start, 15);
+        assert_eq!(
+            multi[1].url,
+            "https://media.giphy.com/media/secondId_2/giphy.gif"
+        );
+
+        // Shared Chat fallback (`source-gifs=`) when `gifs=` is empty
+        let shared = "@display-name=Viewer;gifs=;source-gifs=0-9|abc123|https://media.giphy.com/media/abc123/giphy.gif :viewer!viewer@viewer.tmi.twitch.tv PRIVMSG #ch :[Test GIF]";
+        let sm = parse_irc_line(shared).expect("shared gif privmsg parses");
+        assert_eq!(sm.twitch_gifs.len(), 1);
+        assert_eq!(sm.twitch_gifs[0].id, "abc123");
+
+        // Unsafe URLs and malformed ranges must be rejected
+        let bad = parse_twitch_gifs_tag(
+            "0-5|a|http://media.giphy.com/media/a/giphy.gif,\
+             0-5|b|https://evil.com/giphy.com/x.gif,\
+             0-5|c|https://giphy.com@evil.com/x.gif,\
+             0-5|d|https://notgiphy.com/x.gif,\
+             0-5|e|javascript:alert(1),\
+             10-5|f|https://media.giphy.com/media/f/giphy.gif,\
+             0-5|../bad|",
+        );
+        assert!(bad.is_empty());
     }
 }

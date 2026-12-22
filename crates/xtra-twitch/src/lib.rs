@@ -5707,6 +5707,423 @@ impl TwitchClient {
             viewers,
         })
     }
+
+    fn auth_candidates(&self) -> Vec<(String, bool)> {
+        let mut out = Vec::new();
+        if let Some(c) = self.code_token.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            out.push((c.to_string(), true));
+        }
+        if let Some(w) = self.web_token.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            out.push((w.to_string(), false));
+        }
+        out
+    }
+
+    /// Fetches Twitch Chat Identity (owned global badges, selected global/channel badge,
+    /// channel subscription status, display preview badges, and current chat color).
+    pub async fn fetch_chat_identity(
+        &self,
+        channel_login: &str,
+        channel_id: Option<&str>,
+    ) -> Result<ChatIdentityInfo> {
+        let candidates = self.auth_candidates();
+        if candidates.is_empty() {
+            return Err(anyhow!("Sign in required to customize Chat Identity"));
+        }
+        let clean_login = channel_login.trim().to_lowercase();
+        let mut resolved_channel_id = channel_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("")
+            .to_string();
+        if resolved_channel_id.is_empty() && !clean_login.is_empty() {
+            if let Ok((cid, _, _)) = self.fetch_user_profile(&clean_login).await {
+                resolved_channel_id = cid;
+            }
+        }
+        let has_channel = !clean_login.is_empty();
+        let has_channel_id = !resolved_channel_id.is_empty();
+
+        let query = r#"
+query XtraChatIdentity($login: String!, $hasChannel: Boolean!, $channelID: ID!, $hasChannelID: Boolean!) {
+  currentUser {
+    id
+    login
+    displayName
+    chatColor
+    hasPrime
+    hasTurbo
+    availableBadges { id setID version title description imageURL(size: DOUBLE) }
+    selectedBadge { id setID version title description imageURL(size: DOUBLE) }
+    displayBadges(channelID: $channelID) @include(if: $hasChannelID) {
+      id setID version title description imageURL(size: DOUBLE)
+    }
+  }
+  channel: user(login: $login) @include(if: $hasChannel) {
+    id
+    login
+    displayName
+    self {
+      subscriptionBenefit { id tier }
+      availableBadges { id setID version title description imageURL(size: DOUBLE) }
+      selectedBadge { id setID version title description imageURL(size: DOUBLE) }
+    }
+  }
+}
+"#;
+        let body = json!({
+            "query": query,
+            "variables": {
+                "login": clean_login,
+                "hasChannel": has_channel,
+                "channelID": resolved_channel_id,
+                "hasChannelID": has_channel_id,
+            }
+        });
+
+        let mut last_err = String::new();
+        for (tok, use_android) in candidates {
+            match self.gql_post(&body, use_android, Some(&tok)).await {
+                Ok(data) => {
+                    let cu = &data["data"]["currentUser"];
+                    if cu.is_null() {
+                        if let Some(msg) = data["errors"][0]["message"].as_str() {
+                            last_err = msg.to_string();
+                        }
+                        continue;
+                    }
+                    let ch = &data["data"]["channel"];
+                    let ch_self = &ch["self"];
+                    let final_ch_id = ch["id"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .unwrap_or_else(|| resolved_channel_id.clone());
+                    return Ok(ChatIdentityInfo {
+                        user_id: cu["id"].as_str().unwrap_or("").to_string(),
+                        login: cu["login"].as_str().unwrap_or("").to_string(),
+                        display_name: cu["displayName"]
+                            .as_str()
+                            .or_else(|| cu["login"].as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        chat_color: cu["chatColor"].as_str().unwrap_or("").to_string(),
+                        has_prime: cu["hasPrime"].as_bool().unwrap_or(false),
+                        has_turbo: cu["hasTurbo"].as_bool().unwrap_or(false),
+                        channel_id: final_ch_id,
+                        channel_login: ch["login"]
+                            .as_str()
+                            .unwrap_or(&clean_login)
+                            .to_string(),
+                        channel_display_name: ch["displayName"]
+                            .as_str()
+                            .or_else(|| ch["login"].as_str())
+                            .unwrap_or(&clean_login)
+                            .to_string(),
+                        is_subscribed: !ch_self["subscriptionBenefit"].is_null(),
+                        available_global_badges: parse_chat_identity_badges(&cu["availableBadges"]),
+                        selected_global_badge: parse_chat_identity_badge(&cu["selectedBadge"]),
+                        available_channel_badges: parse_chat_identity_badges(&ch_self["availableBadges"]),
+                        selected_channel_badge: parse_chat_identity_badge(&ch_self["selectedBadge"]),
+                        display_badges: parse_chat_identity_badges(&cu["displayBadges"]),
+                    });
+                }
+                Err(e) => last_err = e.to_string(),
+            }
+        }
+        Err(anyhow!(if last_err.is_empty() {
+            "Failed to load Chat Identity".to_string()
+        } else {
+            last_err
+        }))
+    }
+
+    /// Updates the user's global Twitch chat username color (official Helix `PUT /helix/chat/color`
+    /// with GQL `updateChatColor` fallback).
+    pub async fn update_chat_color(&self, user_id: &str, raw_color: &str) -> Result<String> {
+        let candidates = self.auth_candidates();
+        if candidates.is_empty() {
+            return Err(anyhow!("Sign in required to change chat color"));
+        }
+        let (hex_color, helix_param) = normalize_twitch_chat_color(raw_color)
+            .ok_or_else(|| anyhow!("Invalid chat color (expected #RRGGBB or Twitch preset)"))?;
+
+        let mut last_err = String::new();
+
+        // 1. Official Helix PUT /helix/chat/color
+        if !user_id.trim().is_empty() {
+            let encoded_color = if let Some(h) = helix_param.strip_prefix('#') {
+                format!("%23{h}")
+            } else {
+                helix_param.clone()
+            };
+            let url = format!(
+                "https://api.twitch.tv/helix/chat/color?user_id={}&color={encoded_color}",
+                user_id.trim()
+            );
+            for (tok, use_android) in &candidates {
+                let cid = if *use_android {
+                    &self.android_client_id
+                } else {
+                    &self.web_client_id
+                };
+                if let Ok(resp) = self
+                    .http
+                    .put(&url)
+                    .header("Client-Id", cid)
+                    .header("Authorization", format!("Bearer {tok}"))
+                    .send()
+                    .await
+                {
+                    let status = resp.status();
+                    if status.is_success() {
+                        return Ok(hex_color);
+                    }
+                    let txt = resp.text().await.unwrap_or_default();
+                    let msg = serde_json::from_str::<Value>(&txt)
+                        .ok()
+                        .and_then(|v| v["message"].as_str().map(String::from))
+                        .unwrap_or(txt);
+                    if !msg.trim().is_empty() {
+                        let low = msg.to_ascii_lowercase();
+                        if low.contains("turbo") || low.contains("prime") {
+                            return Err(anyhow!("Prime or Turbo required for custom hex colors"));
+                        }
+                        last_err = msg;
+                    }
+                }
+            }
+        }
+
+        // 2. Fallback: GQL updateChatColor
+        let body = json!({
+            "query": "mutation XtraUpdateChatColor($input: UpdateChatColorInput!) { updateChatColor(input: $input) { user { id chatColor } } }",
+            "variables": { "input": { "color": hex_color } }
+        });
+        for (tok, use_android) in candidates {
+            match self.gql_post(&body, use_android, Some(&tok)).await {
+                Ok(data) => {
+                    if let Some(err_msg) = data["errors"][0]["message"].as_str() {
+                        last_err = format_points_error_code(err_msg);
+                        continue;
+                    }
+                    if let Some(saved) = data["data"]["updateChatColor"]["user"]["chatColor"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                    {
+                        return Ok(saved.to_string());
+                    }
+                    return Ok(hex_color);
+                }
+                Err(e) => last_err = e.to_string(),
+            }
+        }
+        Err(anyhow!(if last_err.is_empty() {
+            "Failed to update chat color".to_string()
+        } else {
+            last_err
+        }))
+    }
+
+    /// Equips or clears the user's global Twitch chat badge (`set_id == ""` clears it).
+    pub async fn select_global_badge(&self, set_id: &str, version: &str) -> Result<()> {
+        let candidates = self.auth_candidates();
+        if candidates.is_empty() {
+            return Err(anyhow!("Sign in required to change chat badge"));
+        }
+        let sid = set_id.trim();
+        let ver = version.trim();
+        let body = if sid.is_empty() {
+            json!({
+                "query": "mutation XtraDeselectGlobalBadge { deselectGlobalBadge { user { id } } }"
+            })
+        } else {
+            json!({
+                "query": "mutation XtraSelectGlobalBadge($input: SelectGlobalBadgeInput!) { selectGlobalBadge(input: $input) { user { id selectedBadge { id setID version } } } }",
+                "variables": {
+                    "input": {
+                        "badgeSetID": sid,
+                        "badgeSetVersion": ver,
+                    }
+                }
+            })
+        };
+        let mut last_err = String::new();
+        for (tok, use_android) in candidates {
+            match self.gql_post(&body, use_android, Some(&tok)).await {
+                Ok(data) => {
+                    if let Some(err_msg) = data["errors"][0]["message"].as_str() {
+                        last_err = format_points_error_code(err_msg);
+                        continue;
+                    }
+                    return Ok(());
+                }
+                Err(e) => last_err = e.to_string(),
+            }
+        }
+        Err(anyhow!(if last_err.is_empty() {
+            "Failed to update global badge".to_string()
+        } else {
+            last_err
+        }))
+    }
+
+    /// Equips or clears a channel-specific Twitch chat badge override (`set_id == ""` resets to global badge).
+    pub async fn select_channel_badge(
+        &self,
+        channel_id: &str,
+        set_id: &str,
+        version: &str,
+    ) -> Result<()> {
+        let candidates = self.auth_candidates();
+        if candidates.is_empty() {
+            return Err(anyhow!("Sign in required to change channel badge"));
+        }
+        let cid = channel_id.trim();
+        if cid.is_empty() {
+            return Err(anyhow!("Missing channel ID"));
+        }
+        let sid = set_id.trim();
+        let ver = version.trim();
+        let body = if sid.is_empty() {
+            json!({
+                "query": "mutation XtraDeselectChannelBadge($input: DeselectChannelBadgeInput!) { deselectChannelBadge(input: $input) { user { id } } }",
+                "variables": { "input": { "channelID": cid } }
+            })
+        } else {
+            json!({
+                "query": "mutation XtraSelectChannelBadge($input: SelectChannelBadgeInput!) { selectChannelBadge(input: $input) { user { id } } }",
+                "variables": {
+                    "input": {
+                        "channelID": cid,
+                        "badgeSetID": sid,
+                        "badgeSetVersion": ver,
+                    }
+                }
+            })
+        };
+        let mut last_err = String::new();
+        for (tok, use_android) in candidates {
+            match self.gql_post(&body, use_android, Some(&tok)).await {
+                Ok(data) => {
+                    if let Some(err_msg) = data["errors"][0]["message"].as_str() {
+                        last_err = format_points_error_code(err_msg);
+                        continue;
+                    }
+                    return Ok(());
+                }
+                Err(e) => last_err = e.to_string(),
+            }
+        }
+        Err(anyhow!(if last_err.is_empty() {
+            "Failed to update channel badge".to_string()
+        } else {
+            last_err
+        }))
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatIdentityBadge {
+    pub id: String,
+    pub set_id: String,
+    pub version: String,
+    pub title: String,
+    pub description: String,
+    pub image_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatIdentityInfo {
+    pub user_id: String,
+    pub login: String,
+    pub display_name: String,
+    pub chat_color: String,
+    pub has_prime: bool,
+    pub has_turbo: bool,
+    pub channel_id: String,
+    pub channel_login: String,
+    pub channel_display_name: String,
+    pub is_subscribed: bool,
+    pub available_global_badges: Vec<ChatIdentityBadge>,
+    pub selected_global_badge: Option<ChatIdentityBadge>,
+    pub available_channel_badges: Vec<ChatIdentityBadge>,
+    pub selected_channel_badge: Option<ChatIdentityBadge>,
+    pub display_badges: Vec<ChatIdentityBadge>,
+}
+
+fn parse_chat_identity_badge(v: &Value) -> Option<ChatIdentityBadge> {
+    if v.is_null() {
+        return None;
+    }
+    let set_id = v["setID"].as_str()?.trim().to_string();
+    let version = v["version"].as_str().unwrap_or("").trim().to_string();
+    let image_url = v["imageURL"].as_str().unwrap_or("").trim().to_string();
+    if set_id.is_empty() || !image_url.starts_with("https://") {
+        return None;
+    }
+    Some(ChatIdentityBadge {
+        id: v["id"].as_str().unwrap_or("").to_string(),
+        set_id,
+        version,
+        title: v["title"].as_str().unwrap_or("").to_string(),
+        description: v["description"].as_str().unwrap_or("").to_string(),
+        image_url,
+    })
+}
+
+fn parse_chat_identity_badges(arr: &Value) -> Vec<ChatIdentityBadge> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    if let Some(items) = arr.as_array() {
+        for item in items {
+            if let Some(b) = parse_chat_identity_badge(item) {
+                if seen.insert((b.set_id.clone(), b.version.clone())) {
+                    out.push(b);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn normalize_twitch_chat_color(raw: &str) -> Option<(String, String)> {
+    const PRESETS: &[(&str, &str)] = &[
+        ("#FF0000", "red"),
+        ("#0000FF", "blue"),
+        ("#008000", "green"),
+        ("#B22222", "firebrick"),
+        ("#FF7F50", "coral"),
+        ("#9ACD32", "yellow_green"),
+        ("#FF4500", "orange_red"),
+        ("#2E8B57", "sea_green"),
+        ("#DAA520", "golden_rod"),
+        ("#D2691E", "chocolate"),
+        ("#5F9EA0", "cadet_blue"),
+        ("#1E90FF", "dodger_blue"),
+        ("#FF69B4", "hot_pink"),
+        ("#8A2BE2", "blue_violet"),
+        ("#00FF7F", "spring_green"),
+    ];
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let lower = s.to_ascii_lowercase();
+    for &(hex, name) in PRESETS {
+        if lower == name || lower == name.replace('_', "") {
+            return Some((hex.to_string(), name.to_string()));
+        }
+    }
+    let hex_body = s.strip_prefix('#').unwrap_or(s);
+    if hex_body.len() == 6 && hex_body.chars().all(|c| c.is_ascii_hexdigit()) {
+        let up = format!("#{}", hex_body.to_ascii_uppercase());
+        if let Some(&(_, name)) = PRESETS.iter().find(|&&(h, _)| h == up) {
+            return Some((up, name.to_string()));
+        }
+        return Some((up.clone(), up));
+    }
+    None
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -6419,5 +6836,32 @@ mod tests {
         assert!(uses_web_client_id_for_platform(""));
         assert!(!uses_web_client_id_for_platform("android"));
         assert!(!uses_web_client_id_for_platform("ANDROID"));
+    }
+
+    #[test]
+    fn normalizes_chat_colors_and_parses_chat_identity_badges() {
+        assert_eq!(
+            normalize_twitch_chat_color("#0000ff"),
+            Some(("#0000FF".to_string(), "blue".to_string()))
+        );
+        assert_eq!(
+            normalize_twitch_chat_color("goldenrod"),
+            Some(("#DAA520".to_string(), "golden_rod".to_string()))
+        );
+        assert_eq!(
+            normalize_twitch_chat_color("#9146ff"),
+            Some(("#9146FF".to_string(), "#9146FF".to_string()))
+        );
+        assert_eq!(normalize_twitch_chat_color("javascript:alert(1)"), None);
+        assert_eq!(normalize_twitch_chat_color("#12345"), None);
+
+        let raw = json!([
+            { "id": "1", "setID": "turbo", "version": "1", "title": "Turbo", "description": "Turbo", "imageURL": "https://static-cdn.jtvnw.net/badges/v1/bd444ec6/2" },
+            { "id": "1", "setID": "turbo", "version": "1", "title": "Turbo dup", "description": "", "imageURL": "https://static-cdn.jtvnw.net/badges/v1/bd444ec6/2" },
+            { "id": "2", "setID": "bad", "version": "1", "title": "Bad", "description": "", "imageURL": "javascript:alert(1)" }
+        ]);
+        let badges = parse_chat_identity_badges(&raw);
+        assert_eq!(badges.len(), 1);
+        assert_eq!(badges[0].set_id, "turbo");
     }
 }

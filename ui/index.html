@@ -3,6 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self' xtra:; script-src 'self'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob: https:; media-src 'self' blob: http://127.0.0.1:* https:; connect-src 'self' blob: http://127.0.0.1:* https:; frame-src 'self' xtra: about:; object-src 'none'; base-uri 'self'; form-action 'self'" />
   <title>XtraPlus Desktop</title>
   <link rel="stylesheet" href="fonts/fonts.css" />
   <link rel="stylesheet" href="styles.css" />
@@ -797,8 +798,11 @@
                   </div>
                   <div id="chatAutocomplete" class="chat-ac-popup hidden" role="listbox"></div>
                   <div id="chatRoomStateBar" class="chat-roomstate-bar hidden"></div>
+                  <!-- Twitch-Style Chat Identity Popover (Badges & Name Color) -->
+                  <div id="chatIdentityPopover" class="chat-identity-popover hidden"></div>
                   <div class="chat-input-box">
                     <div id="chatSlowProgress" class="chat-slow-progress hidden"></div>
+                    <button type="button" id="btnChatIdentity" class="chat-in-btn chat-id-btn" data-i18n-title="tt_chat_identity" title="Identité de discussion"></button>
                     <span id="chatReadonlyLock" class="chat-readonly-lock hidden" aria-hidden="true"></span>
                     <div id="chatInput" class="chat-rich-input is-empty" contenteditable="true" role="textbox" aria-multiline="false" spellcheck="true" data-i18n-placeholder="chat_input" placeholder="Envoyer un message"></div>
                     <button type="button" id="btnEmotePicker" class="chat-in-btn" data-i18n-title="tt_emotes" title="Emotes"></button>

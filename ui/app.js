@@ -751,7 +751,13 @@ async function init() {
     }
   });
 
-  applyLanguageFromConfig();
+  state.chatIdentity = null;
+  state.chatIdentityLoading = false;
+  state.chatIdentityError = '';
+  state.chatIdentityBusy = false;
+  state.chatIdentityCustomChannelToggle = false;
+  state.chatIdentityColorPickerOpen = false;
+  await applyLanguageFromConfig();
   applyThemeFromConfig();
   applyEnhancedSharpness();
   applyHudButtonVisibility();
@@ -957,7 +963,7 @@ async function init() {
               state.chatOverlayFsDismissed = false;
             }
           }
-          applyLanguageFromConfig();
+          applyLanguageFromConfig().catch(() => {});
           applyThemeFromConfig();
           applyEnhancedSharpness();
           applyHudButtonVisibility();
@@ -1258,6 +1264,7 @@ function mountStaticIcons() {
   $('btnChatCollapse').innerHTML = IS_POPOUT_ONLY ? Icons.collapseLeft(15) : Icons.collapseRight(16);
   $('btnChatExpandFloat').innerHTML = IS_POPOUT_ONLY ? Icons.collapseRight(22, 2.2) : Icons.collapseLeft(25, 2.5);
   $('btnCancelReply').innerHTML = Icons.x(13);
+  if ($('btnChatIdentity')) $('btnChatIdentity').innerHTML = Icons.star(14);
   $('btnEmotePicker').innerHTML = Icons.smile(17);
   if ($('epBrandMark')) $('epBrandMark').innerHTML = '<img src="icon.png" class="ep-brand-img" alt="XtraPlus" />';
   if ($('epSearchIcon')) $('epSearchIcon').innerHTML = Icons.search(14);
@@ -1292,8 +1299,8 @@ function mountStaticIcons() {
   $('btnDiagClear').innerHTML = `${Icons.trash(14)}<span>${t('logs_clear')}</span>`;
 }
 
-function applyLanguageFromConfig() {
-  setAppLanguage(state.config?.ui?.language || 'auto');
+async function applyLanguageFromConfig() {
+  await setAppLanguage(state.config?.ui?.language || 'auto');
   const sysCode = detectSystemLang().toUpperCase();
   ['homeLangSelect', 'browseLangSelect'].forEach((id) => {
     const sel = $(id);
@@ -1314,6 +1321,9 @@ function applyLanguageFromConfig() {
   if (state.view === 'channel' && typeof renderChannelProfileHeader === 'function') renderChannelProfileHeader();
   if ($('chatSettingsDrawer') && !$('chatSettingsDrawer').classList.contains('hidden') && typeof renderChatSettingsDrawer === 'function') {
     renderChatSettingsDrawer(true);
+  }
+  if ($('chatIdentityPopover') && !$('chatIdentityPopover').classList.contains('hidden') && typeof renderChatIdentityPopover === 'function') {
+    renderChatIdentityPopover();
   }
 }
 
@@ -2179,7 +2189,7 @@ function renderAccountDropdown() {
     <div style="font-weight:600;font-size:13px">${active ? escapeHtml(active.display_name) : escapeHtml(t('acc_guest_mode'))}</div>
     <div style="font-size:11.5px;color:var(--muted)">${
       active
-        ? escapeHtml(t('acc_tokens_status', { web: active.web_token ? t('active_lbl') : t('no_lbl'), code: active.code_token ? t('active_lbl') : t('no_lbl') }))
+        ? escapeHtml(t('acc_tokens_status', { web: (active.has_web_token || active.web_token) ? t('active_lbl') : t('no_lbl'), code: (active.has_code_token || active.code_token) ? t('active_lbl') : t('no_lbl') }))
         : escapeHtml(t('acc_guest_sub'))
     }</div>
   </div>`;
@@ -11328,6 +11338,32 @@ function fmtRelativeAgo(isoStr) {
   return t('ago_year', { n: years });
 }
 
+function safeHttpUrl(raw) {
+  try {
+    const u = new URL(String(raw || '').trim());
+    if (u.protocol !== 'https:' && u.protocol !== 'http:') return '';
+    return u.href;
+  } catch (_) {
+    return '';
+  }
+}
+
+function isAllowedTwitchGifUrl(raw) {
+  try {
+    const u = new URL(String(raw || '').trim());
+    if (u.protocol !== 'https:' || u.username || u.password || u.port) return false;
+    if (!u.pathname || u.pathname === '/') return false;
+    const h = u.hostname.toLowerCase();
+    const isGiphyMedia =
+      h === 'i.giphy.com' ||
+      h === 'media.giphy.com' ||
+      /^media\d+\.giphy\.com$/.test(h);
+    return isGiphyMedia || h.endsWith('.jtvnw.net');
+  } catch (_) {
+    return false;
+  }
+}
+
 function renderAboutMarkdownLite(raw) {
   let esc = escapeHtml(raw || '');
   // Basic Twitch panel Markdown: [label](url), **bold**, bare URLs, newlines
@@ -11448,12 +11484,14 @@ async function renderChannelAboutInto(aboutPanel, login) {
     const socialsHtml = (info.social_medias || []).length
       ? `<div class="about-socials-col">
           ${(info.social_medias || [])
-            .map(
-              (sm) => `<a class="about-social-link" href="${escapeHtml(sm.url)}" data-ext-url="${escapeHtml(sm.url)}">
-                <span class="about-social-ico">${socialIcon(sm.name, sm.url)}</span>
+            .map((sm) => {
+              const safeUrl = safeHttpUrl(sm.url);
+              if (!safeUrl) return '';
+              return `<a class="about-social-link" href="${escapeHtml(safeUrl)}" data-ext-url="${escapeHtml(safeUrl)}">
+                <span class="about-social-ico">${socialIcon(sm.name, safeUrl)}</span>
                 <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(sm.title)}</span>
-              </a>`
-            )
+              </a>`;
+            })
             .join('')}
         </div>`
       : '';
@@ -11489,8 +11527,10 @@ async function renderChannelAboutInto(aboutPanel, login) {
     const panelsHtml = (info.panels || [])
       .map((p) => {
         const isImgOnly = Boolean(p.image_url && !p.title && !p.description);
-        return `<div class="about-panel-card ${isImgOnly ? 'image-only' : ''} ${p.link_url ? 'clickable-panel' : ''}" ${p.link_url ? `data-ext-url="${escapeHtml(p.link_url)}"` : ''}>
-          ${p.image_url ? (p.link_url ? `<a href="${escapeHtml(p.link_url)}" data-ext-url="${escapeHtml(p.link_url)}"><img class="about-panel-img" src="${escapeHtml(p.image_url)}" loading="lazy" alt="" /></a>` : `<img class="about-panel-img" src="${escapeHtml(p.image_url)}" loading="lazy" alt="" />`) : ''}
+        const safeLink = safeHttpUrl(p.link_url);
+        const safeImg = safeHttpUrl(p.image_url);
+        return `<div class="about-panel-card ${isImgOnly ? 'image-only' : ''} ${safeLink ? 'clickable-panel' : ''}" ${safeLink ? `data-ext-url="${escapeHtml(safeLink)}"` : ''}>
+          ${safeImg ? (safeLink ? `<a href="${escapeHtml(safeLink)}" data-ext-url="${escapeHtml(safeLink)}"><img class="about-panel-img" src="${escapeHtml(safeImg)}" loading="lazy" alt="" /></a>` : `<img class="about-panel-img" src="${escapeHtml(safeImg)}" loading="lazy" alt="" />`) : ''}
           ${p.title ? `<div class="about-panel-title">${escapeHtml(p.title)}</div>` : ''}
           ${p.description ? `<div class="about-panel-desc">${renderAboutMarkdownLite(p.description)}</div>` : ''}
         </div>`;
@@ -14801,6 +14841,7 @@ function setChatReadOnlyMode(readOnly, kind = null) {
     $('chatSlowProgress')?.classList.add('hidden');
     closeChatAutocomplete?.();
     $('emotePicker')?.classList.add('hidden');
+    closeChatIdentityPopover();
     $('channelPointsPopover')?.classList.add('hidden');
     $('chatDropsPopover')?.classList.add('hidden');
     $('chatReplyBanner')?.classList.add('hidden');
@@ -15363,7 +15404,7 @@ function updateCodeTvHint() {
   if (!hint) return;
   const acc = getActiveAccount();
   // Show discrete reminder ONLY when signed in with Web token WITHOUT Code TV (and not dismissed this session)
-  if (!acc || acc.code_token || state.codeTvHintDismissed || state.isVod) {
+  if (!acc || acc.has_code_token || acc.code_token || state.codeTvHintDismissed || state.isVod) {
     hint.classList.add('hidden');
     return;
   }
@@ -17113,6 +17154,7 @@ function toggleChatDropsPopover() {
   $('dropsPopover')?.classList.add('hidden');
   $('channelPointsPopover')?.classList.add('hidden');
   $('emotePicker')?.classList.add('hidden');
+  closeChatIdentityPopover();
   if (willOpen) {
     renderDropsPopoverInto(pop);
     pop.classList.remove('hidden');
@@ -17243,7 +17285,7 @@ function renderDropsPopoverInto(pop) {
       ${visible.length ? visible.map(renderCard).join('') : `<div style="font-size:12px;color:#adadb8;text-align:center;padding:18px 6px">${escapeHtml(tab === 'claimed' ? t('drops_empty_claimed') : t('drops_empty_active'))}</div>`}
     </div>
     <div class="pop-panel-footer">
-      <span style="font-size:11px;color:#adadb8">${escapeHtml(acc.code_token ? t('drops_codetv_ok') : t('drops_codetv_req'))}</span>
+      <span style="font-size:11px;color:#adadb8">${escapeHtml((acc.has_code_token || acc.code_token) ? t('drops_codetv_ok') : t('drops_codetv_req'))}</span>
       <button type="button" class="btn secondary small btn-open-drops-inv" style="height:26px;font-size:11.5px">${escapeHtml(t('drops_inventory_btn'))} ${Icons.externalLink(11)}</button>
     </div>`;
 
@@ -19314,6 +19356,19 @@ function renderMessageTextWithEmotes(msg) {
   const twMap = new Map();
   for (const r of msg.twitch_emotes || []) twMap.set(r.start, r);
   const cc = state.config.chat;
+  const gifList = (cc.show_gifs !== false && Array.isArray(msg.twitch_gifs)) ? msg.twitch_gifs : [];
+  const gifMap = new Map();
+  for (let gi = 0; gi < gifList.length; gi++) {
+    const g = gifList[gi];
+    if (g && typeof g.url === 'string' && isAllowedTwitchGifUrl(g.url)) {
+      gifMap.set(g.start, { g, gi });
+    }
+  }
+  const renderedGifIndices = new Set();
+  const renderGifHtml = (g, altText) => {
+    const label = altText || '[GIF]';
+    return `<span class="chat-gif-wrap"><img class="chat-gif-img" src="${escapeHtml(g.url)}" alt="${escapeHtml(label)}" title="${escapeHtml(label)}" loading="lazy" decoding="async" referrerpolicy="no-referrer" /></span>`;
+  };
 
   let html = '';
   let buf = '';
@@ -19364,6 +19419,16 @@ function renderMessageTextWithEmotes(msg) {
   };
 
   while (i < chars.length) {
+    const gifHit = gifMap.get(i);
+    if (gifHit && gifHit.g.end >= i) {
+      flushBuf();
+      const endIdx = Math.min(gifHit.g.end, chars.length - 1);
+      const altText = chars.slice(i, endIdx + 1).join('');
+      html += renderGifHtml(gifHit.g, altText);
+      renderedGifIndices.add(gifHit.gi);
+      i = endIdx + 1;
+      continue;
+    }
     const tw = twMap.get(i);
     if (tw && tw.end >= i) {
       flushBuf();
@@ -19381,6 +19446,13 @@ function renderMessageTextWithEmotes(msg) {
     }
   }
   flushBuf();
+  for (let gi = 0; gi < gifList.length; gi++) {
+    if (renderedGifIndices.has(gi)) continue;
+    const g = gifList[gi];
+    if (g && typeof g.url === 'string' && isAllowedTwitchGifUrl(g.url)) {
+      html += renderGifHtml(g, rawText.trim() || '[GIF]');
+    }
+  }
   return html;
 }
 
@@ -19761,7 +19833,8 @@ function renderChatMessageBatch(batch, opts = {}) {
 
       // Anti-spam collapse (x2, x3 on repeated consecutive messages within 15s)
       if (cc.anti_spam_collapse) {
-        const norm = lowText.replace(/\s+/g, ' ').trim();
+        const gifKey = m.twitch_gifs?.length ? `|gif:${m.twitch_gifs.map((g) => g.id || g.url).join(',')}` : '';
+        const norm = `${lowText.replace(/\s+/g, ' ').trim()}${gifKey}`;
         const msgTs = Number(m.timestamp_ms) || Date.now();
         if (norm && norm === state.chatLastSpamNorm && state.chatLastSpamRow && (isRerender || state.chatLastSpamRow.isConnected) && Math.abs(msgTs - state.chatLastSpamAt) < 15000) {
           state.chatLastSpamCount++;
@@ -20402,6 +20475,334 @@ function flushChatQueue() {
   }
 }
 
+const TWITCH_CHAT_COLOR_PRESETS = [
+  { hex: '#FF0000', name: 'Red' },
+  { hex: '#0000FF', name: 'Blue' },
+  { hex: '#008000', name: 'Green' },
+  { hex: '#B22222', name: 'Firebrick' },
+  { hex: '#FF7F50', name: 'Coral' },
+  { hex: '#9ACD32', name: 'Yellow Green' },
+  { hex: '#FF4500', name: 'Orange Red' },
+  { hex: '#2E8B57', name: 'Sea Green' },
+  { hex: '#DAA520', name: 'Golden Rod' },
+  { hex: '#D2691E', name: 'Chocolate' },
+  { hex: '#5F9EA0', name: 'Cadet Blue' },
+  { hex: '#1E90FF', name: 'Dodger Blue' },
+  { hex: '#FF69B4', name: 'Hot Pink' },
+  { hex: '#8A2BE2', name: 'Blue Violet' },
+  { hex: '#00FF7F', name: 'Spring Green' },
+];
+
+function parseHexToRgbArray(hex) {
+  const m = String(hex || '').trim().match(/^#?([0-9a-f]{6})$/i);
+  if (!m) return null;
+  const n = parseInt(m[1], 16);
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+}
+
+function closeChatIdentityPopover() {
+  $('chatIdentityPopover')?.classList.add('hidden');
+  $('btnChatIdentity')?.classList.remove('active');
+}
+
+async function loadChatIdentity(force = false) {
+  const acc = getActiveAccount();
+  if (!acc) {
+    state.chatIdentity = null;
+    state.chatIdentityError = '';
+    state.chatIdentityLoading = false;
+    renderChatIdentityPopover();
+    return;
+  }
+  const chLogin = state.chatChannelLogin || state.activeStream?.channel_login || '';
+  const chId = state.chatChannelId || state.activeStream?.channel_id || '';
+  if (!force && state.chatIdentity && state.chatIdentity.channel_login === chLogin && state.chatIdentity.user_id === acc.user_id) {
+    renderChatIdentityPopover();
+    return;
+  }
+  state.chatIdentityLoading = true;
+  state.chatIdentityError = '';
+  renderChatIdentityPopover();
+  try {
+    const info = await invoke('fetch_chat_identity', {
+      channel_login: chLogin,
+      channel_id: chId,
+    });
+    state.chatIdentity = info;
+    state.chatIdentityCustomChannelToggle = Boolean(info?.selected_channel_badge);
+    if (info?.chat_color) {
+      const rgb = parseHexToRgbArray(info.chat_color);
+      if (rgb && state.userChatState) {
+        state.userChatState.raw_color_rgb = rgb;
+      }
+    }
+  } catch (err) {
+    state.chatIdentityError = String(err?.message || err || t('cid_err_load'));
+  } finally {
+    state.chatIdentityLoading = false;
+    renderChatIdentityPopover();
+  }
+}
+
+function renderChatIdentityPopover() {
+  const pop = $('chatIdentityPopover');
+  if (!pop) return;
+  const acc = getActiveAccount();
+  const headHtml = `
+    <div class="cid-head">
+      <div class="cid-head-title">${escapeHtml(t('cid_title'))}</div>
+      <div class="cid-head-actions">
+        ${acc ? `<button type="button" id="btnCidRefresh" class="icon-btn small" title="${escapeHtml(t('refresh'))}">${Icons.refresh(13)}</button>` : ''}
+        <button type="button" id="btnCidClose" class="icon-btn small" title="${escapeHtml(t('ps_close'))}">${Icons.x(14)}</button>
+      </div>
+    </div>`;
+
+  if (!acc) {
+    pop.innerHTML = `${headHtml}
+      <div class="cid-body cid-empty">
+        <div class="cid-empty-msg">${escapeHtml(t('cid_signin_req'))}</div>
+        <button type="button" id="btnCidSignIn" class="btn primary small">${escapeHtml(t('acc_sign_in'))}</button>
+      </div>`;
+    $('btnCidClose')?.addEventListener('click', (e) => { e.stopPropagation(); closeChatIdentityPopover(); });
+    $('btnCidSignIn')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      closeChatIdentityPopover();
+      openSettingsAt('accounts');
+    });
+    return;
+  }
+
+  if (state.chatIdentityLoading && !state.chatIdentity) {
+    pop.innerHTML = `${headHtml}<div class="cid-body cid-empty"><div class="cid-empty-msg">${escapeHtml(t('cid_loading'))}</div></div>`;
+    $('btnCidClose')?.addEventListener('click', (e) => { e.stopPropagation(); closeChatIdentityPopover(); });
+    return;
+  }
+
+  if (state.chatIdentityError && !state.chatIdentity) {
+    pop.innerHTML = `${headHtml}
+      <div class="cid-body cid-empty">
+        <div class="cid-empty-msg">${escapeHtml(state.chatIdentityError)}</div>
+        <button type="button" id="btnCidRetry" class="btn secondary small">${escapeHtml(t('refresh'))}</button>
+      </div>`;
+    $('btnCidClose')?.addEventListener('click', (e) => { e.stopPropagation(); closeChatIdentityPopover(); });
+    $('btnCidRetry')?.addEventListener('click', (e) => { e.stopPropagation(); loadChatIdentity(true); });
+    return;
+  }
+
+  const info = state.chatIdentity || {};
+  const chName = info.channel_display_name || state.activeStream?.channel_name || state.chatChannelLogin || 'Twitch';
+  const curColor = (info.chat_color || '#9146FF').toUpperCase();
+  const displayName = info.display_name || acc.display_name || acc.login || '';
+  const selGlobal = info.selected_global_badge || null;
+  const selChan = info.selected_channel_badge || null;
+  const globalBadges = Array.isArray(info.available_global_badges) ? info.available_global_badges : [];
+  const channelBadges = Array.isArray(info.available_channel_badges) ? info.available_channel_badges : [];
+  const previewBadges = Array.isArray(info.display_badges) ? info.display_badges : [];
+  const customOn = Boolean(state.chatIdentityCustomChannelToggle || selChan);
+  const busyCls = state.chatIdentityBusy ? ' is-busy' : '';
+  const hasChannel = Boolean(info.channel_id);
+  const canCustomHex = Boolean(info.has_prime || info.has_turbo);
+
+  const badgeKey = (b) => (b ? `${b.set_id}/${b.version}` : '');
+  const selGlobalKey = badgeKey(selGlobal);
+  const selChanKey = badgeKey(selChan);
+
+  const renderBadgeBtn = (b, isActive, attrName) => {
+    const tip = b.title ? (b.description && b.description !== b.title ? `${b.title} — ${b.description}` : b.title) : b.set_id;
+    return `<button type="button" class="cid-badge-btn${isActive ? ' active' : ''}" ${attrName}="${escapeHtml(b.set_id)}" data-ver="${escapeHtml(b.version)}" title="${escapeHtml(tip)}">
+      <img src="${escapeHtml(b.image_url)}" alt="${escapeHtml(b.title || b.set_id)}" loading="lazy" />
+    </button>`;
+  };
+
+  const noneSvg = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><line x1="5.6" y1="5.6" x2="18.4" y2="18.4"/></svg>';
+
+  const previewBadgesHtml = previewBadges
+    .map((b) => `<img class="cid-preview-badge" src="${escapeHtml(b.image_url)}" alt="${escapeHtml(b.title || b.set_id)}" title="${escapeHtml(b.title || b.set_id)}" />`)
+    .join('');
+
+  const globalGridHtml = `
+    <div class="cid-badge-grid">
+      ${globalBadges.map((b) => renderBadgeBtn(b, badgeKey(b) === selGlobalKey, 'data-cid-global')).join('')}
+      <button type="button" class="cid-badge-btn cid-badge-none${!selGlobal ? ' active' : ''}" data-cid-global="" data-ver="" title="${escapeHtml(t('cid_none'))}">${noneSvg}</button>
+    </div>`;
+
+  const overrideList = [];
+  const seenOverride = new Set();
+  for (const b of [...channelBadges, ...globalBadges]) {
+    const k = badgeKey(b);
+    if (!seenOverride.has(k)) {
+      seenOverride.add(k);
+      overrideList.push(b);
+    }
+  }
+
+  const subSectionHtml = channelBadges.length > 0
+    ? `<div class="cid-badge-grid">${channelBadges.map((b) => renderBadgeBtn(b, badgeKey(b) === selChanKey, 'data-cid-chan')).join('')}</div>`
+    : `<div class="cid-sub-empty">
+        <span class="cid-sub-star-box">${Icons.star(14)}</span>
+        <span class="cid-sub-empty-txt">${escapeHtml(t('cid_not_subbed'))}</span>
+      </div>`;
+
+  const channelSectionHtml = hasChannel
+    ? `<div class="cid-section">
+        <div class="cid-sec-title">${escapeHtml(t('cid_channel_title'))}</div>
+        <div class="cid-sec-sub">${escapeHtml(t('cid_channel_sub', { channel: chName }))}</div>
+        <div class="cid-sub-lbl">${escapeHtml(t('cid_sub_badge_title'))}</div>
+        ${subSectionHtml}
+        <div class="cid-toggle-row">
+          <div style="min-width:0">
+            <div class="cid-toggle-lbl">${escapeHtml(t('cid_custom_ch_toggle'))}</div>
+            <div class="cid-sec-sub" style="margin-top:2px">${escapeHtml(t('cid_custom_ch_sub', { channel: chName }))}</div>
+          </div>
+          <button type="button" id="btnCidCustomChToggle" class="switch ${customOn ? 'on' : ''}"></button>
+        </div>
+        ${customOn ? `<div class="cid-badge-grid" style="margin-top:8px">
+          ${overrideList.map((b) => renderBadgeBtn(b, badgeKey(b) === selChanKey, 'data-cid-chan')).join('')}
+          <button type="button" class="cid-badge-btn cid-badge-none${!selChan ? ' active' : ''}" data-cid-chan="" data-ver="" title="${escapeHtml(t('cid_none'))}">${noneSvg}</button>
+        </div>` : ''}
+      </div>`
+    : '';
+
+  const colorSwatchesHtml = TWITCH_CHAT_COLOR_PRESETS.map((c) => {
+    const active = curColor === c.hex.toUpperCase();
+    return `<button type="button" class="cid-color-dot${active ? ' active' : ''}" data-cid-color="${c.hex}" title="${escapeHtml(c.name)} (${c.hex})" style="background:${c.hex}"></button>`;
+  }).join('');
+
+  const hexVal = /^#[0-9A-F]{6}$/i.test(curColor) ? curColor : '#9146FF';
+  const customColorHtml = state.chatIdentityColorPickerOpen
+    ? `<div class="cid-custom-color-box">
+        <input type="color" id="cidColorNative" class="cid-color-native" value="${escapeHtml(hexVal)}" />
+        <input type="text" id="cidColorHexInput" class="cid-color-hex" value="${escapeHtml(hexVal)}" maxlength="7" spellcheck="false" />
+        <button type="button" id="btnCidApplyColor" class="btn primary small">${escapeHtml(t('cid_apply_color'))}</button>
+      </div>
+      ${!canCustomHex ? `<div class="cid-prime-note">${escapeHtml(t('cid_prime_note'))}</div>` : ''}`
+    : '';
+
+  pop.innerHTML = `${headHtml}
+    <div class="cid-preview-bar">
+      <div class="cid-sec-title">${escapeHtml(t('cid_preview_title'))}</div>
+      <div class="cid-sec-sub">${escapeHtml(t('cid_preview_sub', { channel: chName }))}</div>
+      <div class="cid-preview-line">
+        ${previewBadgesHtml}
+        <span class="cid-preview-name" style="color:${escapeHtml(hexVal)}">${escapeHtml(displayName)}</span>
+      </div>
+    </div>
+    <div class="cid-body${busyCls}">
+      <div class="cid-section">
+        <div class="cid-sec-title">${escapeHtml(t('cid_global_title'))}</div>
+        <div class="cid-sec-sub">${escapeHtml(t('cid_global_sub'))}</div>
+        ${globalGridHtml}
+      </div>
+      ${channelSectionHtml}
+      <div class="cid-section">
+        <div class="cid-sec-title">${escapeHtml(t('cid_color_title'))}</div>
+        <div class="cid-sec-sub">${escapeHtml(t('cid_color_sub'))}</div>
+        <div class="cid-color-grid">
+          ${colorSwatchesHtml}
+          <button type="button" id="btnCidMoreColors" class="cid-more-colors">${escapeHtml(t('cid_more_colors'))}</button>
+        </div>
+        ${customColorHtml}
+      </div>
+    </div>`;
+
+  $('btnCidClose')?.addEventListener('click', (e) => { e.stopPropagation(); closeChatIdentityPopover(); });
+  $('btnCidRefresh')?.addEventListener('click', (e) => { e.stopPropagation(); loadChatIdentity(true); });
+
+  const runIdentityMutation = async (fn, okToastKey) => {
+    if (state.chatIdentityBusy) return;
+    state.chatIdentityBusy = true;
+    renderChatIdentityPopover();
+    try {
+      await fn();
+      if (okToastKey) showToast(t(okToastKey));
+      await loadChatIdentity(true);
+    } catch (err) {
+      showToast(String(err?.message || err || t('cid_err_save')));
+    } finally {
+      state.chatIdentityBusy = false;
+      renderChatIdentityPopover();
+    }
+  };
+
+  pop.querySelectorAll('[data-cid-global]').forEach((btn) => {
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      const setId = btn.dataset.cidGlobal || '';
+      const ver = btn.dataset.ver || '';
+      runIdentityMutation(() => invoke('select_global_badge', { set_id: setId, version: ver }), 'cid_saved_badge');
+    };
+  });
+
+  pop.querySelectorAll('[data-cid-chan]').forEach((btn) => {
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      if (!info.channel_id) return;
+      const setId = btn.dataset.cidChan || '';
+      const ver = btn.dataset.ver || '';
+      runIdentityMutation(
+        () => invoke('select_channel_badge', { channel_id: info.channel_id, set_id: setId, version: ver }),
+        'cid_saved_badge'
+      );
+    };
+  });
+
+  $('btnCidCustomChToggle')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const next = !customOn;
+    state.chatIdentityCustomChannelToggle = next;
+    if (!next && selChan && info.channel_id) {
+      runIdentityMutation(
+        () => invoke('select_channel_badge', { channel_id: info.channel_id, set_id: '', version: '' }),
+        'cid_saved_badge'
+      );
+    } else {
+      renderChatIdentityPopover();
+    }
+  });
+
+  pop.querySelectorAll('[data-cid-color]').forEach((btn) => {
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      const color = btn.dataset.cidColor || '';
+      if (!color) return;
+      runIdentityMutation(async () => {
+        const res = await invoke('update_chat_color', { color });
+        if (state.chatIdentity && res?.color) state.chatIdentity.chat_color = res.color;
+      }, 'cid_saved_color');
+    };
+  });
+
+  $('btnCidMoreColors')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    state.chatIdentityColorPickerOpen = !state.chatIdentityColorPickerOpen;
+    renderChatIdentityPopover();
+  });
+
+  const nativePicker = $('cidColorNative');
+  const hexInput = $('cidColorHexInput');
+  if (nativePicker && hexInput) {
+    nativePicker.oninput = () => {
+      hexInput.value = nativePicker.value.toUpperCase();
+    };
+    hexInput.oninput = () => {
+      const v = hexInput.value.trim();
+      if (/^#[0-9a-f]{6}$/i.test(v)) nativePicker.value = v;
+    };
+  }
+  $('btnCidApplyColor')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const raw = ($('cidColorHexInput')?.value || $('cidColorNative')?.value || '').trim();
+    if (!/^#[0-9a-f]{6}$/i.test(raw)) {
+      showToast(t('cid_invalid_hex'));
+      return;
+    }
+    runIdentityMutation(async () => {
+      const res = await invoke('update_chat_color', { color: raw.toUpperCase() });
+      if (state.chatIdentity && res?.color) state.chatIdentity.chat_color = res.color;
+    }, 'cid_saved_color');
+  });
+}
+
 function renderChatSettingsDrawer(preserveScroll = true) {
   const drawer = $('chatSettingsDrawer');
   const cc = state.config.chat;
@@ -20555,6 +20956,7 @@ function renderChatSettingsDrawer(preserveScroll = true) {
       ${toggleRow(Icons.swap(13), 'allow_duplicate_messages', escapeHtml(t('set_ch_allow_dup')), escapeHtml(t('set_ch_allow_dup_desc')))}
     </div>
     <div class="cs-group">
+      ${toggleRow(Icons.film(13), 'show_gifs', escapeHtml(t('set_ch_gifs')), escapeHtml(t('set_ch_gifs_desc')), true)}
       ${toggleRow(Icons.smile(13), 'enable_7tv', escapeHtml(t('set_ch_7tv')), '', true)}
       ${toggleRow(Icons.smile(13), 'enable_bttv', escapeHtml(t('set_ch_bttv')), '', true)}
       ${toggleRow(Icons.smile(13), 'enable_ffz', escapeHtml(t('set_ch_ffz')), '', true)}
@@ -22066,6 +22468,7 @@ function buildSettingsSearchIndex() {
     { key: 'ch_ts', cat: 'chat', sub: 'display', title: t('set_ch_ts'), desc: t('set_ch_ts_desc'), crumb: crumb('chat', 'set_sub_chat_display') },
     { key: 'ch_roles', cat: 'chat', sub: 'display', title: t('set_ch_roles'), desc: t('set_ch_mentions'), crumb: crumb('chat', 'set_sub_chat_display') },
     { key: 'ch_mentions', cat: 'chat', sub: 'display', title: t('set_ch_mentions'), desc: t('set_ch_mentions_desc'), crumb: crumb('chat', 'set_sub_chat_display') },
+    { key: 'ch_gifs', cat: 'chat', sub: 'display', title: t('set_ch_gifs'), desc: t('set_ch_gifs_desc'), crumb: crumb('chat', 'set_sub_chat_display') },
     // Chat - Behavior
     { key: 'ch_delay', cat: 'chat', sub: 'behavior', title: t('set_ch_delay'), desc: t('set_ch_delay_desc'), crumb: crumb('chat', 'set_sub_chat_behavior') },
     { key: 'ch_hover_pause', cat: 'chat', sub: 'behavior', title: t('cs_hover_pause'), desc: t('cs_hover_pause_sub'), crumb: crumb('chat', 'set_sub_chat_behavior') },
@@ -22457,7 +22860,7 @@ function renderSettingsPane() {
     if ($('setAppLang')) $('setAppLang').onchange = async (e) => {
       c.ui.language = e.target.value;
       await persistConfig();
-      applyLanguageFromConfig();
+      await applyLanguageFromConfig();
       syncDesktopPrefs();
       renderMainNav();
       renderSettingsNav();
@@ -23748,6 +24151,7 @@ function renderSettingsPane() {
         ${settingRow(Icons.award(15), 'tone-amber', escapeHtml(t('set_ch_roles')), '', `<button class="switch ${c.chat.highlight_roles !== false ? 'on' : ''}" data-ct="highlight_roles"></button>`, 'ch_roles')}
         ${settingRow(Icons.bell(15), 'tone-pink', escapeHtml(t('set_ch_mentions')), escapeHtml(t('set_ch_mentions_desc')), `<button class="switch ${c.chat.highlight_mentions_red !== false ? 'on' : ''}" data-ct="highlight_mentions_red"></button>`, 'ch_mentions')}
         ${settingRow(Icons.terminal(15), '', escapeHtml(t('set_ch_bot_badge')), '', `<button class="switch ${c.chat.show_bot_badge !== false ? 'on' : ''}" data-ct="show_bot_badge"></button>`, 'ch_bot_badge')}
+        ${settingRow(Icons.film(15), 'tone-pink', escapeHtml(t('set_ch_gifs')), escapeHtml(t('set_ch_gifs_desc')), `<button class="switch ${c.chat.show_gifs !== false ? 'on' : ''}" data-ct="show_gifs"></button>`, 'ch_gifs')}
       </div>
       <div class="settings-group">
         ${settingsGroupHead(Icons.chatOverlay(14), escapeHtml(t('set_ch_sec_overlay')))}
@@ -23985,8 +24389,8 @@ function renderSettingsPane() {
     return;
   } else if (state.settingsCat === 'accounts') {
     const acc = getActiveAccount();
-    const hasWeb = !!(acc && acc.web_token);
-    const hasCode = !!(acc && acc.code_token);
+    const hasWeb = Boolean(acc && (acc.has_web_token || acc.web_token));
+    const hasCode = Boolean(acc && (acc.has_code_token || acc.code_token));
 
     pane.innerHTML = `
       ${settingsHero(Icons.user(20), escapeHtml(t('set_acc_hero_title')), escapeHtml(t('set_acc_hero_sub')))}
@@ -24060,7 +24464,7 @@ function renderSettingsPane() {
                 ${a.avatar_url ? `<img src="${escapeHtml(a.avatar_url)}" class="follow-avatar" alt="" />` : `<span class="avatar-dot">${escapeHtml((a.display_name || a.login)[0].toUpperCase())}</span>`}
                 <div>
                   <div class="setting-label">${escapeHtml(a.display_name)} ${isCur ? `<span class="status-chip ok" style="margin-left:6px">${escapeHtml(t('enabled'))}</span>` : ''}</div>
-                  <div class="setting-desc">Web: ${a.web_token ? '✓' : '—'} · Code: ${a.code_token ? '✓' : '—'}</div>
+                  <div class="setting-desc">Web: ${(a.has_web_token || a.web_token) ? '✓' : '—'} · Code: ${(a.has_code_token || a.code_token) ? '✓' : '—'}</div>
                 </div>
               </div>
               <div class="toolbar-group">
@@ -27100,9 +27504,9 @@ async function syncAdblockStatus(force = false) {
   const backupVideo = $('backupVideo');
   const activeVideo = state.swapBackupActive && backupVideo ? backupVideo : mainVideo;
 
-  // Real decoded live video quality indicator on HUD (reads active visible player!)
+  // Real decoded live video quality indicator on HUD (skip invisible DOM churn on hidden background tabs)
   const qBtn = $('btnHudQuality');
-  if (qBtn && !state.isChannelOffline) {
+  if (qBtn && !state.isChannelOffline && !state.tabVisualHidden) {
     if (state.audioOnlyMode) {
       if (qBtn.textContent !== 'Audio') qBtn.textContent = 'Audio';
       if (!qBtn.classList.contains('is-audio')) qBtn.classList.add('is-audio');
@@ -27146,9 +27550,11 @@ async function syncAdblockStatus(force = false) {
       ? state.showStatsNerds
         ? 950
         : 1800
-      : document.hidden
-        ? 1000
-        : 480;
+      : state.tabVisualHidden && !state.showStatsNerds
+        ? 1200
+        : document.hidden
+          ? 1000
+          : 480;
   if (!force && !forceStatsInit && nowMs - (state._adblockLastRpcAt || 0) < minGapMs) return;
 
   state._adblockSyncInFlight = true;
@@ -31799,16 +32205,31 @@ function bindEvents() {
       resumeChatScrollToEdge(true);
     }
   });
-  // Keep fast live chats pinned cleanly when lazy-loaded 7TV/BTTV/Twitch emotes finish decoding and wrap a line
+  // Keep fast live chats pinned cleanly when lazy-loaded emotes or GIFs finish decoding and expand a row
   chatBox.addEventListener(
     'load',
     (e) => {
       if (e.target?.tagName !== 'IMG') return;
       if (isChatScrollPaused()) return;
+      const maxSnap = e.target.classList.contains('chat-gif-img') ? 420 : 200;
       const dist = getChatDistFromEdge(chatBox);
-      if (dist > 1 && dist < 200) {
+      if (dist > 1 && dist < maxSnap) {
         scrollChatToEdge(chatBox);
       }
+    },
+    true
+  );
+  chatBox.addEventListener(
+    'error',
+    (e) => {
+      const img = e.target;
+      if (!img || img.tagName !== 'IMG' || !img.classList.contains('chat-gif-img')) return;
+      const wrap = img.closest('.chat-gif-wrap');
+      const fallback = document.createElement('span');
+      fallback.className = 'chat-gif-fallback';
+      fallback.textContent = img.alt || '[GIF]';
+      if (wrap) wrap.replaceWith(fallback);
+      else img.replaceWith(fallback);
     },
     true
   );
@@ -31999,10 +32420,31 @@ function bindEvents() {
   });
   resumePill.onclick = () => resumeChatScrollToEdge(true);
 
+  $('btnChatIdentity')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (state.chatReplay?.active) return;
+    closeChatAutocomplete();
+    $('emotePicker')?.classList.add('hidden');
+    $('chatSettingsDrawer')?.classList.add('hidden');
+    $('channelPointsPopover')?.classList.add('hidden');
+    $('chatDropsPopover')?.classList.add('hidden');
+    const pop = $('chatIdentityPopover');
+    if (!pop) return;
+    const willOpen = pop.classList.contains('hidden');
+    if (willOpen) {
+      pop.classList.remove('hidden');
+      $('btnChatIdentity')?.classList.add('active');
+      loadChatIdentity(true);
+    } else {
+      closeChatIdentityPopover();
+    }
+  });
+
   $('btnEmotePicker').onclick = (e) => {
     e.stopPropagation();
     if (state.chatReplay?.active) return;
     closeChatAutocomplete();
+    closeChatIdentityPopover();
     const p = $('emotePicker');
     p.classList.toggle('hidden');
     if (!p.classList.contains('hidden')) {
@@ -32459,6 +32901,9 @@ function bindEvents() {
     }
     if (!e.target.closest('#emotePicker') && !e.target.closest('#btnEmotePicker')) {
       $('emotePicker').classList.add('hidden');
+    }
+    if (!e.target.closest('#chatIdentityPopover') && !e.target.closest('#btnChatIdentity')) {
+      closeChatIdentityPopover();
     }
     if (!e.target.closest('#chatAutocomplete') && !e.target.closest('#chatInput')) {
       closeChatAutocomplete();

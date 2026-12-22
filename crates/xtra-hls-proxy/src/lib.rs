@@ -35,6 +35,67 @@ use crate::shadow::{
     PROXY_FAIL_COOLDOWN, PROXY_TRANSIENT_FAIL_COOLDOWN,
 };
 
+const XTRA_APP_ORIGIN: &str = "xtra://app";
+
+fn host_matches_suffix(host: &str, domain: &str) -> bool {
+    host == domain
+        || (host.len() > domain.len()
+            && host.ends_with(domain)
+            && host.as_bytes()[host.len() - domain.len() - 1] == b'.')
+}
+
+fn is_allowed_hls_upstream_url(raw: &str, cfg: &AppConfig) -> bool {
+    let Ok(parsed) = Url::parse(raw.trim()) else {
+        return false;
+    };
+    if parsed.scheme() != "https" {
+        return false;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() || parsed.port().is_some() {
+        return false;
+    }
+    let Some(url::Host::Domain(domain)) = parsed.host() else {
+        return false;
+    };
+    let host = domain.to_ascii_lowercase();
+    const STATIC_ALLOWED: &[&str] = &[
+        "ttvnw.net",
+        "jtvnw.net",
+        "twitchcdn.net",
+        "cloudfront.net",
+        "akamaized.net",
+        "fastly.net",
+        "live-video.net",
+        "amazonaws.com",
+        "luminous.dev",
+        "nadeko.net",
+        "cdn-perfprod.com",
+        "ttv.lol",
+    ];
+    if STATIC_ALLOWED.iter().any(|d| host_matches_suffix(&host, d)) {
+        return true;
+    }
+    for p in &cfg.proxies.hls_proxies {
+        let tpl = p.url_template.trim();
+        if tpl.is_empty() {
+            continue;
+        }
+        let with_scheme = if tpl.starts_with("http://") || tpl.starts_with("https://") {
+            tpl.to_string()
+        } else {
+            format!("https://{tpl}")
+        };
+        if let Ok(u) = Url::parse(&with_scheme.replace("$channel", "x").replace("{channel}", "x")) {
+            if let Some(url::Host::Domain(d)) = u.host() {
+                if host_matches_suffix(&host, &d.to_ascii_lowercase()) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1495,7 +1556,7 @@ async fn handle_swap_backup_master(
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, "application/vnd.apple.mpegurl; charset=utf-8")
                 .header(header::CACHE_CONTROL, "no-store")
-                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, XTRA_APP_ORIGIN)
                 .header(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, OPTIONS")
                 .header(header::ACCESS_CONTROL_ALLOW_HEADERS, "*")
                 .header(
@@ -2224,8 +2285,12 @@ async fn handle_live_raw_playlist(
     State(state): State<ProxyState>,
     Query(q): Query<RawUrlQuery>,
 ) -> Response {
-    if !q.u.starts_with("https://") {
-        return cors_error(StatusCode::BAD_REQUEST, "Only HTTPS playlists allowed".into());
+    let allowed = {
+        let cfg = state.config.read();
+        is_allowed_hls_upstream_url(&q.u, &cfg)
+    };
+    if !allowed {
+        return cors_error(StatusCode::FORBIDDEN, "Blocked upstream playlist host".into());
     }
     let twitch = state.twitch.read().clone();
     let resp = match twitch.stream_http().get(&q.u).send().await {
@@ -2293,7 +2358,7 @@ async fn handle_live_raw_playlist(
                 .collect();
             return Response::builder()
                 .status(StatusCode::GONE)
-                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, XTRA_APP_ORIGIN)
                 .header(header::ACCESS_CONTROL_EXPOSE_HEADERS, "X-Xtra-Swap-Idx, X-Xtra-Swap-Key")
                 .header("X-Xtra-Swap-Idx", idx.to_string())
                 .header("X-Xtra-Swap-Key", ascii_key)
@@ -2433,8 +2498,12 @@ async fn handle_raw_playlist(
     State(state): State<ProxyState>,
     Query(q): Query<RawUrlQuery>,
 ) -> Response {
-    if !q.u.starts_with("https://") {
-        return cors_error(StatusCode::BAD_REQUEST, "Only HTTPS playlists allowed".into());
+    let allowed = {
+        let cfg = state.config.read();
+        is_allowed_hls_upstream_url(&q.u, &cfg)
+    };
+    if !allowed {
+        return cors_error(StatusCode::FORBIDDEN, "Blocked upstream playlist host".into());
     }
     let twitch = state.twitch.read().clone();
     let resp = match twitch.http().get(&q.u).send().await {
@@ -2456,8 +2525,12 @@ async fn handle_segment_proxy(
     State(state): State<ProxyState>,
     Query(q): Query<RawUrlQuery>,
 ) -> Response {
-    if !q.u.starts_with("https://") {
-        return cors_error(StatusCode::BAD_REQUEST, "Only HTTPS segments allowed".into());
+    let allowed = {
+        let cfg = state.config.read();
+        is_allowed_hls_upstream_url(&q.u, &cfg)
+    };
+    if !allowed {
+        return cors_error(StatusCode::FORBIDDEN, "Blocked upstream segment host".into());
     }
     let twitch = state.twitch.read().clone();
     let resp = match twitch.http().get(&q.u).send().await {
@@ -2486,7 +2559,7 @@ async fn handle_segment_proxy(
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, content_type)
-        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, XTRA_APP_ORIGIN)
         .header(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, OPTIONS")
         .header(header::ACCESS_CONTROL_ALLOW_HEADERS, "*")
         .body(body)
@@ -2626,7 +2699,7 @@ fn m3u8_response(body: String) -> Response {
         [
             (header::CONTENT_TYPE, "application/vnd.apple.mpegurl; charset=utf-8"),
             (header::CACHE_CONTROL, "no-store"),
-            (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
+            (header::ACCESS_CONTROL_ALLOW_ORIGIN, XTRA_APP_ORIGIN),
             (header::ACCESS_CONTROL_ALLOW_METHODS, "GET, OPTIONS"),
             (header::ACCESS_CONTROL_ALLOW_HEADERS, "*"),
         ],
@@ -2639,11 +2712,58 @@ fn cors_error(status: StatusCode, msg: String) -> Response {
     (
         status,
         [
-            (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
+            (header::ACCESS_CONTROL_ALLOW_ORIGIN, XTRA_APP_ORIGIN),
             (header::ACCESS_CONTROL_ALLOW_METHODS, "GET, OPTIONS"),
             (header::ACCESS_CONTROL_ALLOW_HEADERS, "*"),
         ],
         msg,
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod upstream_allowlist_tests {
+    use super::is_allowed_hls_upstream_url;
+    use xtra_core::{AppConfig, HlsProxyEntry};
+
+    #[test]
+    fn hls_upstream_allowlist_blocks_arbitrary_hosts_and_allows_twitch_and_custom_proxies() {
+        let mut cfg = AppConfig::default();
+        assert!(is_allowed_hls_upstream_url(
+            "https://video-edge-c12345.cdg01.abs.hls.ttvnw.net/v1/playlist/abc.m3u8",
+            &cfg
+        ));
+        assert!(is_allowed_hls_upstream_url(
+            "https://d3stzm2eumvgb4.cloudfront.net/abc/chunked/index-dvr.m3u8",
+            &cfg
+        ));
+        assert!(is_allowed_hls_upstream_url(
+            "https://eu.luminous.dev/live/sample",
+            &cfg
+        ));
+        assert!(!is_allowed_hls_upstream_url("https://127.0.0.1/secret", &cfg));
+        assert!(!is_allowed_hls_upstream_url("https://169.254.169.254/latest/meta-data", &cfg));
+        assert!(!is_allowed_hls_upstream_url("https://evil.example.com/foo.m3u8", &cfg));
+        assert!(!is_allowed_hls_upstream_url("http://video-edge.hls.ttvnw.net/a.m3u8", &cfg));
+        assert!(!is_allowed_hls_upstream_url("https://ttvnw.net@evil.com/a.m3u8", &cfg));
+        assert!(!is_allowed_hls_upstream_url("https://notttvnw.net/a.m3u8", &cfg));
+        assert!(!is_allowed_hls_upstream_url("https://eu.luminous.dev:8443/a.m3u8", &cfg));
+
+        cfg.proxies.hls_proxies.push(HlsProxyEntry {
+            id: "p1".into(),
+            name: "My Proxy".into(),
+            region: "EU".into(),
+            url_template: "my-custom-relay.example.org/live/$channel".into(),
+            enabled: true,
+            builtin: false,
+        });
+        assert!(is_allowed_hls_upstream_url(
+            "https://my-custom-relay.example.org/live/abc.m3u8",
+            &cfg
+        ));
+        assert!(is_allowed_hls_upstream_url(
+            "https://edge1.my-custom-relay.example.org/seg.ts",
+            &cfg
+        ));
+    }
 }

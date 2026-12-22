@@ -1,21 +1,26 @@
 /* XtraPlus Desktop — 15-Language Internationalization (ported from XtraPlus Android locales)
  * Supported: en, fr, de, es, it, pt-BR, ru, pl, tr, ar (RTL), gl, id, ja, zh-CN, zh-TW + auto (OS)
+ * Locale packs are lazy-loaded on demand so startup & each stream tab only parse the active language!
  */
-import locEn from './locales/en.js';
-import locFr from './locales/fr.js';
-import locDe from './locales/de.js';
-import locEs from './locales/es.js';
-import locIt from './locales/it.js';
-import locPtBR from './locales/pt-BR.js';
-import locRu from './locales/ru.js';
-import locPl from './locales/pl.js';
-import locTr from './locales/tr.js';
-import locAr from './locales/ar.js';
-import locGl from './locales/gl.js';
-import locId from './locales/id.js';
-import locJa from './locales/ja.js';
-import locZhCN from './locales/zh-CN.js';
-import locZhTW from './locales/zh-TW.js';
+const LOCALE_LOADERS = {
+  en: () => import('./locales/en.js'),
+  fr: () => import('./locales/fr.js'),
+  de: () => import('./locales/de.js'),
+  es: () => import('./locales/es.js'),
+  it: () => import('./locales/it.js'),
+  'pt-BR': () => import('./locales/pt-BR.js'),
+  ru: () => import('./locales/ru.js'),
+  pl: () => import('./locales/pl.js'),
+  tr: () => import('./locales/tr.js'),
+  ar: () => import('./locales/ar.js'),
+  gl: () => import('./locales/gl.js'),
+  id: () => import('./locales/id.js'),
+  ja: () => import('./locales/ja.js'),
+  'zh-CN': () => import('./locales/zh-CN.js'),
+  'zh-TW': () => import('./locales/zh-TW.js'),
+};
+const loadedLocalePacks = new Set();
+const loadingLocalePromises = new Map();
 
 export const SUPPORTED_LANGS = [
   { code: 'auto', label: 'Auto (System)' },
@@ -1755,6 +1760,33 @@ const EXTRA_DICT = {
     set_ch_announce_desc: 'Hides announcement banners sent by bots or moderators.',
     set_ch_sys: 'Hide system notices (Subs, Gifts)',
     set_ch_bot_badge: '[BOT] badge on known bots',
+    set_ch_gifs: 'Show GIFs in chat',
+    set_ch_gifs_desc: 'Display animated Twitch GIFs directly in chat messages',
+    tt_chat_identity: 'Chat Identity',
+    cid_title: 'Chat Identity',
+    cid_signin_req: 'Sign in to Twitch to customize your badges and name color.',
+    cid_loading: 'Loading chat identity…',
+    cid_err_load: 'Unable to load chat identity.',
+    cid_err_save: 'Unable to save chat identity.',
+    cid_preview_title: 'Identity Preview',
+    cid_preview_sub: 'How your name will appear in {channel}\'s chat:',
+    cid_global_title: 'Global Badge',
+    cid_global_sub: 'This badge appears on all channels and in whispers.',
+    cid_none: 'None',
+    cid_channel_title: 'Channel Badges',
+    cid_channel_sub: 'These badges appear on {channel}\'s channel.',
+    cid_sub_badge_title: 'Subscriber Badge',
+    cid_not_subbed: 'You are not subscribed to this channel',
+    cid_custom_ch_toggle: 'Use custom badge for this channel',
+    cid_custom_ch_sub: 'Use a badge different from your default global badge on {channel}\'s channel.',
+    cid_color_title: 'Global Name Color',
+    cid_color_sub: 'Pick any color! Color changes may take a few minutes to appear in chat.',
+    cid_more_colors: 'More colors',
+    cid_apply_color: 'Apply',
+    cid_prime_note: 'Custom hex colors require Twitch Prime or Turbo.',
+    cid_saved_badge: 'Chat badge updated',
+    cid_saved_color: 'Chat name color updated',
+    cid_invalid_hex: 'Invalid hex color (e.g. #9146FF)',
     set_ch_hide_bots: 'Hide common bots',
     set_ch_hide_bots_desc: 'Filters Nightbot, StreamElements, Moobot, Fossabot, Wizebot, etc.',
     // Settings Accounts
@@ -2010,6 +2042,33 @@ const EXTRA_DICT = {
     set_ch_announce_desc: 'Masque les pavés d’annonces envoyés par les bots ou modérateurs.',
     set_ch_sys: 'Cacher les alertes système (Subs, Dons)',
     set_ch_bot_badge: 'Badge [BOT] sur les bots connus',
+    set_ch_gifs: 'Afficher les GIFs dans le chat',
+    set_ch_gifs_desc: 'Affiche directement les GIFs animés Twitch dans les messages du chat',
+    tt_chat_identity: 'Identité de discussion',
+    cid_title: 'Identité de discussion',
+    cid_signin_req: 'Connectez-vous à Twitch pour choisir vos badges et la couleur de votre pseudo.',
+    cid_loading: 'Chargement de l\'identité…',
+    cid_err_load: 'Impossible de charger l\'identité de discussion.',
+    cid_err_save: 'Impossible d\'enregistrer la modification.',
+    cid_preview_title: 'Aperçu de l\'identité',
+    cid_preview_sub: 'Comment votre nom apparaîtra dans le chat de la chaîne de {channel} :',
+    cid_global_title: 'Badge global',
+    cid_global_sub: 'Ce badge apparaît sur toutes les chaînes et dans les chuchotements.',
+    cid_none: 'Aucun',
+    cid_channel_title: 'Badges de chaîne',
+    cid_channel_sub: 'Ces badges apparaissent sur la chaîne de {channel}.',
+    cid_sub_badge_title: 'Badge d\'abonné',
+    cid_not_subbed: 'Vous n\'êtes pas abonné(e) à cette chaîne',
+    cid_custom_ch_toggle: 'Utiliser un badge personnalisé pour cette chaîne',
+    cid_custom_ch_sub: 'Utilisez un badge qui ne soit pas le même que votre badge global par défaut, pour la chaîne de {channel}.',
+    cid_color_title: 'Couleur globale du nom',
+    cid_color_sub: 'Choisissez une couleur, n\'importe laquelle ! Le changement de couleur peut prendre quelques minutes avant d\'apparaître dans l\'espace de discussion.',
+    cid_more_colors: 'Plus de couleurs',
+    cid_apply_color: 'Appliquer',
+    cid_prime_note: 'Les couleurs personnalisées nécessitent Twitch Prime ou Turbo.',
+    cid_saved_badge: 'Badge de chat mis à jour',
+    cid_saved_color: 'Couleur du pseudo mise à jour',
+    cid_invalid_hex: 'Code couleur invalide (ex. #9146FF)',
     set_ch_hide_bots: 'Masquer les bots courants',
     set_ch_hide_bots_desc: 'Filtre Nightbot, StreamElements, Moobot, Fossabot, Wizebot, etc.',
     set_acc_hero_title: 'Comptes Twitch',
@@ -2098,25 +2157,28 @@ const EXTRA_DICT = {
 for (const [lang, entries] of Object.entries(EXTRA_DICT)) {
   if (DICT[lang]) Object.assign(DICT[lang], entries);
 }
-const LOCALE_PACKS = {
-  en: locEn,
-  fr: locFr,
-  de: locDe,
-  es: locEs,
-  it: locIt,
-  'pt-BR': locPtBR,
-  ru: locRu,
-  pl: locPl,
-  tr: locTr,
-  ar: locAr,
-  gl: locGl,
-  id: locId,
-  ja: locJa,
-  'zh-CN': locZhCN,
-  'zh-TW': locZhTW,
-};
-for (const [lang, entries] of Object.entries(LOCALE_PACKS)) {
-  if (DICT[lang]) Object.assign(DICT[lang], entries);
+async function ensureLocaleLoaded(lang) {
+  if (!lang || loadedLocalePacks.has(lang)) return;
+  const loader = LOCALE_LOADERS[lang];
+  if (!loader) return;
+  let pending = loadingLocalePromises.get(lang);
+  if (!pending) {
+    pending = loader()
+      .then((mod) => {
+        const entries = mod?.default;
+        if (entries && typeof entries === 'object') {
+          if (!DICT[lang]) DICT[lang] = {};
+          Object.assign(DICT[lang], entries);
+        }
+        loadedLocalePacks.add(lang);
+      })
+      .catch(() => {})
+      .finally(() => {
+        loadingLocalePromises.delete(lang);
+      });
+    loadingLocalePromises.set(lang, pending);
+  }
+  await pending;
 }
 
 let currentLang = 'en';
@@ -2140,11 +2202,17 @@ export function resolveLang(pref) {
   return 'en';
 }
 
-export function setAppLanguage(pref) {
-  currentLang = resolveLang(pref);
+export async function setAppLanguage(pref) {
+  const next = resolveLang(pref);
+  currentLang = next;
   document.documentElement.lang = currentLang;
   document.documentElement.dir = currentLang === 'ar' ? 'rtl' : 'ltr';
-  applyI18nToDom();
+  const tasks = [ensureLocaleLoaded('en')];
+  if (next !== 'en') tasks.push(ensureLocaleLoaded(next));
+  await Promise.all(tasks);
+  if (currentLang === next) {
+    applyI18nToDom();
+  }
   return currentLang;
 }
 

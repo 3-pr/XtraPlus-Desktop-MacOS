@@ -14,6 +14,7 @@ const {
   net,
   nativeImage,
   nativeTheme,
+  Notification,
   powerSaveBlocker,
 } = require('electron');
 const path = require('path');
@@ -116,6 +117,9 @@ const SMOKE_TEST = process.argv.includes('--smoke-test');
 const gotLock = SMOKE_TEST ? true : app.requestSingleInstanceLock();
 if (!gotLock) {
   app.quit();
+}
+if (process.platform === 'win32' && typeof app.setAppUserModelId === 'function') {
+  try { app.setAppUserModelId('com.xtraplus.desktop.electron'); } catch (_) {}
 }
 
 // ---------------------------------------------------------------------------
@@ -403,10 +407,21 @@ function buildCircularIconBuffers(rawBuf) {
   }
 }
 
+function isAllowedTwitchAvatarUrl(rawUrl) {
+  try {
+    const u = new URL(String(rawUrl || '').trim());
+    if (u.protocol !== 'https:') return false;
+    const h = u.hostname.toLowerCase();
+    return h === 'jtvnw.net' || h.endsWith('.jtvnw.net');
+  } catch (_) {
+    return false;
+  }
+}
+
 async function applyPopoutStreamerIcon(win, login, channelName, avatarUrl) {
   if (!win || win.isDestroyed()) return;
   const url = String(avatarUrl || '').trim();
-  if (!url || !/^https?:\/\//i.test(url)) return;
+  if (!url || !isAllowedTwitchAvatarUrl(url)) return;
   const safeLogin = String(login || 'stream')
     .toLowerCase()
     .replace(/[^a-z0-9_-]/g, '_');
@@ -452,6 +467,7 @@ let backendToken = crypto.randomBytes(24).toString('hex');
 let eventsReq = null;
 let shuttingDown = false;
 let activeUpdateDownload = null;
+let lastVerifiedRelease = null;
 let stagedUpdate = null; // { version, installerPath, sha256 }
 let stagedUpdateApplied = false;
 let isPortableApp = fs.existsSync(path.join(path.dirname(process.execPath), 'portable.txt'));
@@ -1064,6 +1080,41 @@ function revealPipWindow(win) {
   win._pipSettleTimer = setTimeout(settleAndRevealOpacity, 20);
 }
 
+function attachAppNavigationGuard(win) {
+  if (!win || win.isDestroyed()) return;
+  const wc = win.webContents;
+  const guardNav = (e, url) => {
+    const u = String(url || '');
+    if (!u.startsWith('xtra://app/')) {
+      e.preventDefault();
+    }
+  };
+  wc.on('will-navigate', guardNav);
+  wc.on('will-redirect', guardNav);
+}
+
+function attachTwitchAuthWindowGuards(win) {
+  if (!win || win.isDestroyed()) return;
+  const wc = win.webContents;
+  wc.on('will-navigate', (e, url) => {
+    try {
+      const parsed = new URL(String(url || ''));
+      if (parsed.protocol !== 'https:') e.preventDefault();
+    } catch (_) {
+      e.preventDefault();
+    }
+  });
+  wc.setWindowOpenHandler(({ url }) => {
+    try {
+      const parsed = new URL(String(url || ''));
+      if (parsed.protocol === 'https:') {
+        shell.openExternal(parsed.href).catch(() => {});
+      }
+    } catch (_) {}
+    return { action: 'deny' };
+  });
+}
+
 function attachPipWindowHandlers(wc) {
   if (!wc || wc.isDestroyed()) return;
   wc.setWindowOpenHandler(({ url, frameName }) => {
@@ -1121,7 +1172,7 @@ function attachPipWindowHandlers(wc) {
             preload: path.join(__dirname, 'preload.js'),
             contextIsolation: true,
             nodeIntegration: false,
-            sandbox: false,
+            sandbox: true,
             backgroundThrottling: false,
             autoplayPolicy: 'no-user-gesture-required',
           },
@@ -1207,7 +1258,7 @@ function createMainWindow() {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false,
+      sandbox: true,
       backgroundThrottling: false,
       autoplayPolicy: 'no-user-gesture-required',
     },
@@ -1218,6 +1269,7 @@ function createMainWindow() {
   }
 
   mainWindow = new BrowserWindow(winOpts);
+  attachAppNavigationGuard(mainWindow);
   attachInputContextMenu(mainWindow);
   attachUiZoom(mainWindow);
   if (saved?.maximized && !SMOKE_TEST) {
@@ -1384,8 +1436,10 @@ async function handleOpenWebLogin(args = {}) {
       partition: 'persist:twitch-auth',
       contextIsolation: true,
       nodeIntegration: false,
+      sandbox: true,
     },
   });
+  attachTwitchAuthWindowGuards(loginWindow);
   attachInputContextMenu(loginWindow);
 
   const ua = getCleanChromeUserAgent(loginWindow);
@@ -1449,13 +1503,12 @@ async function handleStartCodeLogin() {
     // never silently links the wrong account after switching accounts.
     const authSession = session.fromPartition('persist:twitch-auth');
     try {
-      const boot = await callRustRpc('get_bootstrap', {});
-      const activeId = boot?.config?.active_account_id || null;
-      const activeAcc = activeId ? (boot?.accounts || []).find((a) => a.user_id === activeId) : null;
-      const expectedWebTok = activeAcc?.web_token ? String(activeAcc.web_token).trim() : '';
       const cookies = await authSession.cookies.get({ url: 'https://www.twitch.tv', name: 'auth-token' });
       const currentCookieTok = cookies.find((c) => c.name === 'auth-token' && c.value)?.value?.trim() || '';
-      if (!expectedWebTok || currentCookieTok !== expectedWebTok) {
+      const matches = currentCookieTok
+        ? Boolean(await callRustRpc('check_active_web_token_matches', { token: currentCookieTok }))
+        : false;
+      if (!matches) {
         await authSession.clearStorageData({ storages: ['cookies', 'localstorage', 'sessionstorage'] });
       }
     } catch (_) {}
@@ -1471,8 +1524,10 @@ async function handleStartCodeLogin() {
         partition: 'persist:twitch-auth',
         contextIsolation: true,
         nodeIntegration: false,
+        sandbox: true,
       },
     });
+    attachTwitchAuthWindowGuards(activateWindow);
     attachInputContextMenu(activateWindow);
     const ua = getCleanChromeUserAgent(activateWindow);
     activateWindow.on('closed', () => {
@@ -1550,12 +1605,13 @@ function handleOpenPipWindow(args) {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false,
+      sandbox: true,
       backgroundThrottling: false,
       autoplayPolicy: 'no-user-gesture-required',
     },
   });
 
+  attachAppNavigationGuard(pipWindow);
   pipWindow.setAlwaysOnTop(true, 'floating');
   pipWindow._aspectRatio = 16 / 9;
 
@@ -1712,12 +1768,13 @@ function handleOpenStreamPopout(args = {}) {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false,
+      sandbox: true,
       backgroundThrottling: false,
       autoplayPolicy: 'no-user-gesture-required',
     },
   });
   win.setMenuBarVisibility(false);
+  attachAppNavigationGuard(win);
   attachInputContextMenu(win);
   attachUiZoom(win);
 
@@ -2067,7 +2124,7 @@ async function handleCheckAppUpdate(args = {}) {
       isAllowedUpdateUrl(exeAsset.browser_download_url, true)
   );
 
-  return {
+  const payload = {
     has_update: hasUpdate,
     current_version: currentVersion,
     latest_version: latestVersion || currentVersion,
@@ -2081,6 +2138,16 @@ async function handleCheckAppUpdate(args = {}) {
     asset_size: exeAsset ? Number(exeAsset.size || 0) : 0,
     expected_sha256: extractSha256FromRelease(release, exeAsset),
   };
+  if (hasUpdate && payload.asset_url) {
+    lastVerifiedRelease = {
+      version: payload.latest_version,
+      asset_url: payload.asset_url,
+      asset_name: payload.asset_name,
+      asset_size: payload.asset_size,
+      expected_sha256: payload.expected_sha256,
+    };
+  }
+  return payload;
 }
 
 function handleCancelAppUpdateDownload() {
@@ -2304,15 +2371,29 @@ async function downloadAndVerifyUpdateInstaller(args = {}, { emitProgress = true
   if (activeUpdateDownload) {
     throw new Error('An update download is already in progress');
   }
-  const assetUrl = String(args.asset_url || args.assetUrl || '').trim();
+  // Always resolve update URL and SHA-256 directly from GitHub's latest release in main process
+  // rather than blindly trusting renderer-supplied download URL or checksum.
+  let verified = lastVerifiedRelease;
+  if (!verified || !verified.asset_url || !/^[a-f0-9]{64}$/.test(verified.expected_sha256 || '')) {
+    try {
+      const fresh = await handleCheckAppUpdate({ manual: true });
+      if (fresh && fresh.has_update && fresh.asset_url) {
+        verified = lastVerifiedRelease;
+      }
+    } catch (_) {}
+  }
+  const assetUrl = String(verified?.asset_url || args.asset_url || args.assetUrl || '').trim();
   if (!isAllowedUpdateUrl(assetUrl, true)) {
     throw new Error('Invalid update download URL');
   }
-  const rawName = path.basename(String(args.asset_name || args.assetName || 'XtraPlus-Desktop-Setup.exe'));
+  const rawName = path.basename(String(verified?.asset_name || args.asset_name || args.assetName || 'XtraPlus-Desktop-Setup.exe'));
   const safeName = /^[a-zA-Z0-9._-]+\.exe$/i.test(rawName) ? rawName : 'XtraPlus-Desktop-Setup.exe';
-  const expectedSize = Number(args.asset_size || args.assetSize || 0);
-  const expectedSha256 = String(args.expected_sha256 || args.expectedSha256 || '').trim().toLowerCase();
-  const targetVersion = String(args.latest_version || args.version || '').trim();
+  const expectedSize = Number(verified?.asset_size || args.asset_size || args.assetSize || 0);
+  const expectedSha256 = String(verified?.expected_sha256 || '').trim().toLowerCase();
+  const targetVersion = String(verified?.version || args.latest_version || args.version || '').trim();
+  if (!/^[a-f0-9]{64}$/.test(expectedSha256)) {
+    throw new Error('Missing verified SHA-256 checksum for update installer');
+  }
 
   // Reuse already-staged verified installer if exact match exists on disk
   if (
@@ -2371,7 +2452,7 @@ async function downloadAndVerifyUpdateInstaller(args = {}, { emitProgress = true
     if (expectedSize > 0 && result.downloaded !== expectedSize) {
       throw new Error(`Installer size mismatch (${result.downloaded} vs ${expectedSize} bytes)`);
     }
-    if (/^[a-f0-9]{64}$/.test(expectedSha256) && result.sha256 !== expectedSha256) {
+    if (result.sha256 !== expectedSha256) {
       throw new Error('Installer SHA-256 checksum verification failed');
     }
 
@@ -2718,6 +2799,28 @@ ipcMain.handle('xtra:invoke', async (ev, cmd, args = {}) => {
       app.exit(0);
       return true;
     }
+    case 'send_windows_notification': {
+      const title = String(args?.title || 'XtraPlus Desktop').trim().slice(0, 140);
+      const body = String(args?.body || '').trim().slice(0, 320);
+      if (Notification.isSupported()) {
+        try {
+          const n = new Notification({
+            title: title || 'XtraPlus Desktop',
+            body,
+            icon: fs.existsSync(ICON_PATH) ? ICON_PATH : undefined,
+          });
+          n.on('click', () => {
+            if (mainWindow && !mainWindow.isDestroyed()) {
+              if (mainWindow.isMinimized()) mainWindow.restore();
+              mainWindow.show();
+              mainWindow.focus();
+            }
+          });
+          n.show();
+        } catch (_) {}
+      }
+      return null;
+    }
     case 'copy_to_clipboard':
       if (typeof args.text === 'string') {
         clipboard.writeText(args.text);
@@ -2782,6 +2885,21 @@ app.on('window-all-closed', () => {
 
 app.whenReady().then(async () => {
   pruneStalePopoutIcons();
+
+  // Deny camera, microphone, geolocation, USB/HID/serial, etc. by default across app & auth sessions
+  const ALLOWED_APP_PERMISSIONS = new Set(['fullscreen', 'clipboard-sanitized-write', 'notifications']);
+  const applySessionPermissions = (sess, allowSet) => {
+    if (!sess) return;
+    sess.setPermissionRequestHandler((_wc, permission, callback) => {
+      callback(allowSet.has(permission));
+    });
+    if (typeof sess.setPermissionCheckHandler === 'function') {
+      sess.setPermissionCheckHandler((_wc, permission) => allowSet.has(permission));
+    }
+  };
+  applySessionPermissions(session.defaultSession, ALLOWED_APP_PERMISSIONS);
+  applySessionPermissions(session.fromPartition('persist:twitch-auth'), new Set());
+
   // Serve `ui/` safely over `xtra://app/...`
   protocol.handle('xtra', (request) => {
     const parsed = new URL(request.url);

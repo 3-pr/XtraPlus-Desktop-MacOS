@@ -7,6 +7,197 @@ use std::path::Path;
 use std::sync::Arc;
 use xtra_core::*;
 
+const DPAPI_PREFIX: &str = "dpapi:";
+
+fn bytes_to_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn hex_to_bytes(hex: &str) -> Option<Vec<u8>> {
+    if hex.len() % 2 != 0 {
+        return None;
+    }
+    let raw = hex.as_bytes();
+    let mut out = Vec::with_capacity(raw.len() / 2);
+    let val = |c: u8| -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
+        }
+    };
+    for pair in raw.chunks_exact(2) {
+        out.push((val(pair[0])? << 4) | val(pair[1])?);
+    }
+    Some(out)
+}
+
+#[cfg(target_os = "windows")]
+mod token_dpapi {
+    use std::ptr;
+
+    #[repr(C)]
+    struct DataBlob {
+        cb_data: u32,
+        pb_data: *mut u8,
+    }
+
+    const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
+    const ENTROPY: &[u8] = b"XtraPlusDesktop-Token-v1";
+
+    #[link(name = "crypt32")]
+    extern "system" {
+        fn CryptProtectData(
+            p_data_in: *const DataBlob,
+            sz_data_descr: *const u16,
+            p_optional_entropy: *const DataBlob,
+            pv_reserved: *mut core::ffi::c_void,
+            p_prompt_struct: *const core::ffi::c_void,
+            dw_flags: u32,
+            p_data_out: *mut DataBlob,
+        ) -> i32;
+
+        fn CryptUnprotectData(
+            p_data_in: *const DataBlob,
+            ppsz_data_descr: *mut *mut u16,
+            p_optional_entropy: *const DataBlob,
+            pv_reserved: *mut core::ffi::c_void,
+            p_prompt_struct: *const core::ffi::c_void,
+            dw_flags: u32,
+            p_data_out: *mut DataBlob,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LocalFree(h_mem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+    }
+
+    pub fn protect(plain: &[u8]) -> Option<Vec<u8>> {
+        if plain.is_empty() || plain.len() > u32::MAX as usize {
+            return None;
+        }
+        let in_blob = DataBlob {
+            cb_data: plain.len() as u32,
+            pb_data: plain.as_ptr() as *mut u8,
+        };
+        let entropy_blob = DataBlob {
+            cb_data: ENTROPY.len() as u32,
+            pb_data: ENTROPY.as_ptr() as *mut u8,
+        };
+        let mut out_blob = DataBlob {
+            cb_data: 0,
+            pb_data: ptr::null_mut(),
+        };
+        let ok = unsafe {
+            CryptProtectData(
+                &in_blob,
+                ptr::null(),
+                &entropy_blob,
+                ptr::null_mut(),
+                ptr::null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out_blob,
+            )
+        };
+        if ok == 0 || out_blob.pb_data.is_null() {
+            return None;
+        }
+        let res = unsafe {
+            let slice = std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize);
+            let v = slice.to_vec();
+            LocalFree(out_blob.pb_data as *mut core::ffi::c_void);
+            v
+        };
+        Some(res)
+    }
+
+    pub fn unprotect(cipher: &[u8]) -> Option<Vec<u8>> {
+        if cipher.is_empty() || cipher.len() > u32::MAX as usize {
+            return None;
+        }
+        let in_blob = DataBlob {
+            cb_data: cipher.len() as u32,
+            pb_data: cipher.as_ptr() as *mut u8,
+        };
+        let entropy_blob = DataBlob {
+            cb_data: ENTROPY.len() as u32,
+            pb_data: ENTROPY.as_ptr() as *mut u8,
+        };
+        let mut out_blob = DataBlob {
+            cb_data: 0,
+            pb_data: ptr::null_mut(),
+        };
+        let ok = unsafe {
+            CryptUnprotectData(
+                &in_blob,
+                ptr::null_mut(),
+                &entropy_blob,
+                ptr::null_mut(),
+                ptr::null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out_blob,
+            )
+        };
+        if ok == 0 || out_blob.pb_data.is_null() {
+            return None;
+        }
+        let res = unsafe {
+            let slice = std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize);
+            let v = slice.to_vec();
+            LocalFree(out_blob.pb_data as *mut core::ffi::c_void);
+            v
+        };
+        Some(res)
+    }
+}
+
+fn protect_stored_token(opt: &Option<String>) -> Option<String> {
+    let raw = opt.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
+    if raw.starts_with(DPAPI_PREFIX) {
+        return Some(raw.to_string());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(enc) = token_dpapi::protect(raw.as_bytes()) {
+            return Some(format!("{DPAPI_PREFIX}{}", bytes_to_hex(&enc)));
+        }
+    }
+    Some(raw.to_string())
+}
+
+fn unprotect_stored_token(opt: Option<String>) -> Option<String> {
+    let raw = opt?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(hex) = trimmed.strip_prefix(DPAPI_PREFIX) {
+        #[cfg(target_os = "windows")]
+        {
+            let bytes = hex_to_bytes(hex)?;
+            let plain = token_dpapi::unprotect(&bytes)?;
+            let s = String::from_utf8(plain).ok()?;
+            let s = s.trim();
+            return if s.is_empty() { None } else { Some(s.to_string()) };
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = hex;
+            return None;
+        }
+    }
+    // Legacy plaintext token (pre-0.3.8) — transparently readable and auto-migrated on startup
+    Some(trimmed.to_string())
+}
+
 #[derive(Clone)]
 pub struct Storage {
     conn: Arc<Mutex<Connection>>,
@@ -25,6 +216,7 @@ impl Storage {
             conn: Arc::new(Mutex::new(conn)),
         };
         storage.init_schema()?;
+        let _ = storage.migrate_plaintext_tokens();
         Ok(storage)
     }
 
@@ -34,6 +226,7 @@ impl Storage {
             conn: Arc::new(Mutex::new(conn)),
         };
         storage.init_schema()?;
+        let _ = storage.migrate_plaintext_tokens();
         Ok(storage)
     }
 
@@ -252,8 +445,38 @@ impl Storage {
     }
 
     // --- Accounts ---
+    fn migrate_plaintext_tokens(&self) -> Result<()> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare("SELECT user_id, code_token, web_token FROM accounts")?;
+        let rows: Vec<(String, Option<String>, Option<String>)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        drop(stmt);
+        for (uid, ct, wt) in rows {
+            let ct_needs = ct
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty() && !s.starts_with(DPAPI_PREFIX));
+            let wt_needs = wt
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty() && !s.starts_with(DPAPI_PREFIX));
+            if ct_needs || wt_needs {
+                let new_ct = if ct_needs { protect_stored_token(&ct) } else { ct };
+                let new_wt = if wt_needs { protect_stored_token(&wt) } else { wt };
+                let _ = conn.execute(
+                    "UPDATE accounts SET code_token = ?1, web_token = ?2 WHERE user_id = ?3",
+                    params![new_ct, new_wt, uid],
+                );
+            }
+        }
+        Ok(())
+    }
+
     pub fn upsert_account(&self, acc: &AccountInfo) -> Result<()> {
         let conn = self.conn.lock();
+        let protected_code = protect_stored_token(&acc.code_token);
+        let protected_web = protect_stored_token(&acc.web_token);
         conn.execute(
             "INSERT INTO accounts (user_id, login, display_name, avatar_url, code_token, web_token)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -268,8 +491,8 @@ impl Storage {
                 acc.login,
                 acc.display_name,
                 acc.avatar_url,
-                acc.code_token,
-                acc.web_token
+                protected_code,
+                protected_web
             ],
         )?;
         Ok(())
@@ -282,13 +505,15 @@ impl Storage {
         )?;
         let rows = stmt
             .query_map([], |r| {
+                let raw_code: Option<String> = r.get(4)?;
+                let raw_web: Option<String> = r.get(5)?;
                 Ok(AccountInfo {
                     user_id: r.get(0)?,
                     login: r.get(1)?,
                     display_name: r.get(2)?,
                     avatar_url: r.get(3)?,
-                    code_token: r.get(4)?,
-                    web_token: r.get(5)?,
+                    code_token: unprotect_stored_token(raw_code),
+                    web_token: unprotect_stored_token(raw_web),
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -1176,5 +1401,64 @@ mod tests {
         assert_eq!(msgs[1].message, "Deuxième message");
         assert_eq!(st.clear_sent_messages_for_channel("kamet0").unwrap(), 2);
         assert!(st.list_sent_messages_for_channel("kamet0", 100).unwrap().is_empty());
+    }
+
+    #[test]
+    fn dpapi_encrypts_tokens_at_rest_and_migrates_legacy_plaintext() {
+        let st = Storage::open_in_memory().unwrap();
+        st.upsert_account(&AccountInfo {
+            user_id: "42".into(),
+            login: "tester".into(),
+            display_name: "Tester".into(),
+            avatar_url: String::new(),
+            code_token: Some("secret_code_tok_123".into()),
+            web_token: Some("secret_web_tok_456".into()),
+        })
+        .unwrap();
+
+        #[cfg(target_os = "windows")]
+        {
+            let conn = st.conn.lock();
+            let (raw_code, raw_web): (Option<String>, Option<String>) = conn
+                .query_row(
+                    "SELECT code_token, web_token FROM accounts WHERE user_id = '42'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert!(raw_code.as_deref().unwrap().starts_with(DPAPI_PREFIX));
+            assert!(raw_web.as_deref().unwrap().starts_with(DPAPI_PREFIX));
+            assert!(!raw_code.as_deref().unwrap().contains("secret_code_tok_123"));
+            assert!(!raw_web.as_deref().unwrap().contains("secret_web_tok_456"));
+            // Simulate legacy plaintext row and verify seamless auto-migration
+            conn.execute(
+                "INSERT INTO accounts (user_id, login, display_name, avatar_url, code_token, web_token) VALUES ('99', 'legacy', 'Legacy', '', 'plain_code_legacy', 'plain_web_legacy')",
+                [],
+            )
+            .unwrap();
+            drop(conn);
+            st.migrate_plaintext_tokens().unwrap();
+            let conn = st.conn.lock();
+            let (mig_code, mig_web): (Option<String>, Option<String>) = conn
+                .query_row(
+                    "SELECT code_token, web_token FROM accounts WHERE user_id = '99'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert!(mig_code.as_deref().unwrap().starts_with(DPAPI_PREFIX));
+            assert!(mig_web.as_deref().unwrap().starts_with(DPAPI_PREFIX));
+        }
+
+        let accs = st.list_accounts().unwrap();
+        let a42 = accs.iter().find(|a| a.user_id == "42").unwrap();
+        assert_eq!(a42.code_token.as_deref(), Some("secret_code_tok_123"));
+        assert_eq!(a42.web_token.as_deref(), Some("secret_web_tok_456"));
+        #[cfg(target_os = "windows")]
+        {
+            let a99 = accs.iter().find(|a| a.user_id == "99").unwrap();
+            assert_eq!(a99.code_token.as_deref(), Some("plain_code_legacy"));
+            assert_eq!(a99.web_token.as_deref(), Some("plain_web_legacy"));
+        }
     }
 }

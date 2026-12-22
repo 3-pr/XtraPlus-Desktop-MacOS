@@ -526,6 +526,9 @@ pub struct ChatConfig {
     /// Automatically resume paused chat scrolling after copying text from chat messages
     #[serde(default)]
     pub resume_scroll_on_copy: bool,
+    /// Render native Twitch GIPHY GIFs inline in chat messages
+    #[serde(default = "default_true")]
+    pub show_gifs: bool,
 }
 
 fn default_chat_font_family() -> String {
@@ -645,6 +648,7 @@ impl Default for ChatConfig {
             spellcheck: true,
             allow_duplicate_messages: false,
             resume_scroll_on_copy: false,
+            show_gifs: true,
         }
     }
 }

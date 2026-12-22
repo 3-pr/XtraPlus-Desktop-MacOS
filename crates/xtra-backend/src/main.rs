@@ -75,11 +75,38 @@ impl AppState {
     }
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct PublicAccountInfo {
+    user_id: String,
+    login: String,
+    display_name: String,
+    avatar_url: String,
+    has_code_token: bool,
+    has_web_token: bool,
+}
+
+impl From<&AccountInfo> for PublicAccountInfo {
+    fn from(a: &AccountInfo) -> Self {
+        Self {
+            user_id: a.user_id.clone(),
+            login: a.login.clone(),
+            display_name: a.display_name.clone(),
+            avatar_url: a.avatar_url.clone(),
+            has_code_token: a.code_token.as_deref().is_some_and(|s| !s.trim().is_empty()),
+            has_web_token: a.web_token.as_deref().is_some_and(|s| !s.trim().is_empty()),
+        }
+    }
+}
+
+fn public_accounts(accounts: &[AccountInfo]) -> Vec<PublicAccountInfo> {
+    accounts.iter().map(PublicAccountInfo::from).collect()
+}
+
 #[derive(Serialize)]
 struct BootstrapPayload {
     config: AppConfig,
     proxy_port: u16,
-    accounts: Vec<AccountInfo>,
+    accounts: Vec<PublicAccountInfo>,
     local_follows: Vec<LocalFollowDto>,
     is_portable: bool,
     data_dir: String,
@@ -343,7 +370,7 @@ fn log_emotes_loaded_summary(channel_login: &str, emotes: &std::collections::Has
     );
 }
 
-fn apply_account_login(state: &Arc<AppState>, acc: AccountInfo) -> Vec<AccountInfo> {
+fn apply_account_login(state: &Arc<AppState>, acc: AccountInfo) -> Vec<PublicAccountInfo> {
     let _ = state.storage.upsert_account(&acc);
     let accounts = state.storage.list_accounts().unwrap_or_default();
     let merged = accounts
@@ -372,11 +399,12 @@ fn apply_account_login(state: &Arc<AppState>, acc: AccountInfo) -> Vec<AccountIn
         "Compte",
         &format!("Connexion réussie : {}", merged.display_name),
     );
-    state.emit("auth-updated", &accounts);
-    accounts
+    let pub_accs = public_accounts(&accounts);
+    state.emit("auth-updated", &pub_accs);
+    pub_accs
 }
 
-fn switch_account_inner(state: &Arc<AppState>, user_id: Option<String>) -> Vec<AccountInfo> {
+fn switch_account_inner(state: &Arc<AppState>, user_id: Option<String>) -> Vec<PublicAccountInfo> {
     let accounts = state.storage.list_accounts().unwrap_or_default();
     {
         let mut cfg = state.config.write();
@@ -397,8 +425,9 @@ fn switch_account_inner(state: &Arc<AppState>, user_id: Option<String>) -> Vec<A
     };
     *state.twitch.write() = new_client.clone();
     state.proxy.update_twitch(new_client);
-    state.emit("auth-updated", &accounts);
-    accounts
+    let pub_accs = public_accounts(&accounts);
+    state.emit("auth-updated", &pub_accs);
+    pub_accs
 }
 
 #[cfg(target_os = "windows")]
@@ -471,7 +500,7 @@ async fn dispatch_command(
             to_val(BootstrapPayload {
                 config,
                 proxy_port: state.proxy.port,
-                accounts,
+                accounts: public_accounts(&accounts),
                 local_follows,
                 is_portable: state.paths.is_portable,
                 data_dir: state.paths.data_dir.display().to_string(),
@@ -1094,31 +1123,7 @@ async fn dispatch_command(
         }
 
         "send_windows_notification" => {
-            let title = opt_str(&args, "title").unwrap_or_default();
-            let body = opt_str(&args, "body").unwrap_or_default();
-            #[cfg(target_os = "windows")]
-            {
-                use std::os::windows::process::CommandExt;
-                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                std::thread::spawn(move || {
-                    let ps_script = r#"
-[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
-[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null
-$t = [System.Security.SecurityElement]::Escape($env:XTRA_NOTIF_TITLE)
-$b = [System.Security.SecurityElement]::Escape($env:XTRA_NOTIF_BODY)
-$xml = New-Object Windows.Data.Xml.Dom.XmlDocument
-$xml.LoadXml("<toast><visual><binding template='ToastGeneric'><text>$t</text><text>$b</text></binding></visual></toast>")
-$toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
-[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Microsoft.Windows.Explorer').Show($toast)
-"#;
-                    let _ = std::process::Command::new("powershell.exe")
-                        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps_script])
-                        .env("XTRA_NOTIF_TITLE", &title)
-                        .env("XTRA_NOTIF_BODY", &body)
-                        .creation_flags(CREATE_NO_WINDOW)
-                        .output();
-                });
-            }
+            // Handled natively in Electron main process via Notification API (no PowerShell spawn).
             Ok(Value::Null)
         }
 
@@ -2050,6 +2055,68 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
             to_val(res)
         }
 
+        "check_active_web_token_matches" => {
+            let candidate = opt_str(&args, "token").unwrap_or_default();
+            let cand = candidate.trim();
+            if cand.is_empty() {
+                return to_val(false);
+            }
+            let active_id = state.config.read().active_account_id.clone();
+            let accounts = state.storage.list_accounts().unwrap_or_default();
+            let matches = active_id
+                .as_deref()
+                .and_then(|id| accounts.iter().find(|a| a.user_id == id))
+                .and_then(|a| a.web_token.as_deref())
+                .map(|w| w.trim() == cand)
+                .unwrap_or(false);
+            to_val(matches)
+        }
+
+        "fetch_chat_identity" => {
+            let channel_login = opt_str(&args, "channel_login").unwrap_or_default();
+            let channel_id = opt_str(&args, "channel_id");
+            let client = state.twitch.read().clone();
+            let info = client
+                .fetch_chat_identity(&channel_login, channel_id.as_deref())
+                .await
+                .map_err(|e| e.to_string())?;
+            to_val(info)
+        }
+
+        "update_chat_color" => {
+            let color = req_str(&args, "color")?;
+            let user_id = state.config.read().active_account_id.clone().unwrap_or_default();
+            let client = state.twitch.read().clone();
+            let saved = client
+                .update_chat_color(&user_id, &color)
+                .await
+                .map_err(|e| e.to_string())?;
+            to_val(json!({ "color": saved }))
+        }
+
+        "select_global_badge" => {
+            let set_id = opt_str(&args, "set_id").unwrap_or_default();
+            let version = opt_str(&args, "version").unwrap_or_default();
+            let client = state.twitch.read().clone();
+            client
+                .select_global_badge(&set_id, &version)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(Value::Null)
+        }
+
+        "select_channel_badge" => {
+            let channel_id = req_str(&args, "channel_id")?;
+            let set_id = opt_str(&args, "set_id").unwrap_or_default();
+            let version = opt_str(&args, "version").unwrap_or_default();
+            let client = state.twitch.read().clone();
+            client
+                .select_channel_badge(&channel_id, &set_id, &version)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(Value::Null)
+        }
+
         "win32_start_drag" => {
             let hwnd = opt_u64(&args, "hwnd").unwrap_or(0);
             win32_start_window_drag(hwnd)?;
@@ -2298,7 +2365,7 @@ async fn main() {
             }
             if updated {
                 if let Ok(accs) = st.storage.list_accounts() {
-                    st.emit("auth-updated", &accs);
+                    st.emit("auth-updated", &public_accounts(&accs));
                 }
             }
         });
