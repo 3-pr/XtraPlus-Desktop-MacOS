@@ -1,8 +1,10 @@
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::fs::{File, OpenOptions};
+#[cfg(windows)]
+use std::fs::OpenOptions;
 use std::io::{Read, Write};
+use std::path::PathBuf;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -259,17 +261,101 @@ pub fn decode_ipc_frame<R: Read>(reader: &mut R) -> std::io::Result<(u32, Value)
     Ok((opcode, val))
 }
 
+/// A connected Discord IPC transport: a named pipe on Windows, a Unix
+/// domain socket on macOS/Linux. Both are plain byte streams.
+trait ReadWrite: Read + Write + Send {}
+impl<T: Read + Write + Send> ReadWrite for T {}
+
 struct IpcConn {
-    pipe: File,
+    pipe: Box<dyn ReadWrite>,
     nonce: u64,
+}
+
+/// Candidate Discord IPC endpoints, in the order they should be tried.
+///
+/// Windows exposes `\\.\pipe\discord-ipc-{0..9}` named pipes. macOS and
+/// Linux expose Unix domain sockets named `discord-ipc-{0..9}` inside the
+/// temp/runtime directory (`$TMPDIR` on macOS, `$XDG_RUNTIME_DIR` on
+/// Linux), with `/tmp` as a fallback. Flatpak/Snap Discord builds place
+/// the socket in an app-specific subdirectory of the runtime dir.
+fn ipc_candidates() -> Vec<PathBuf> {
+    #[cfg(windows)]
+    {
+        (0..10)
+            .map(|idx| PathBuf::from(format!(r"\\.\pipe\discord-ipc-{idx}")))
+            .collect()
+    }
+    #[cfg(unix)]
+    {
+        unix_socket_candidates(
+            std::env::var("TMPDIR").ok().as_deref(),
+            std::env::var("XDG_RUNTIME_DIR").ok().as_deref(),
+        )
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        Vec::new()
+    }
+}
+
+#[cfg(unix)]
+fn unix_socket_candidates(tmpdir: Option<&str>, xdg_runtime_dir: Option<&str>) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for dir in [tmpdir, xdg_runtime_dir, Some("/tmp")] {
+        if let Some(dir) = dir.map(str::trim).filter(|d| !d.is_empty()) {
+            let path = PathBuf::from(dir);
+            if !dirs.contains(&path) {
+                dirs.push(path);
+            }
+        }
+    }
+    // Flatpak / Snap Discord socket locations, relative to the runtime dir.
+    if let Some(xdg) = xdg_runtime_dir.map(str::trim).filter(|d| !d.is_empty()) {
+        for sub in ["app/com.discordapp.Discord", "snap.discord"] {
+            let path = PathBuf::from(xdg).join(sub);
+            if !dirs.contains(&path) {
+                dirs.push(path);
+            }
+        }
+    }
+    let mut candidates = Vec::new();
+    for idx in 0..10 {
+        for dir in &dirs {
+            candidates.push(dir.join(format!("discord-ipc-{idx}")));
+        }
+    }
+    candidates
+}
+
+fn open_ipc(path: &PathBuf) -> std::io::Result<Box<dyn ReadWrite>> {
+    #[cfg(windows)]
+    {
+        let pipe = OpenOptions::new().read(true).write(true).open(path)?;
+        Ok(Box::new(pipe))
+    }
+    #[cfg(unix)]
+    {
+        let stream = std::os::unix::net::UnixStream::connect(path)?;
+        // Never block the worker forever on a stale socket.
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+        Ok(Box::new(stream))
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = path;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "Discord IPC is not supported on this platform",
+        ))
+    }
 }
 
 impl IpcConn {
     fn connect(client_id: &str) -> Result<(Self, Option<String>), String> {
         let mut last_err = "Discord desktop app not detected".to_string();
-        for idx in 0..10 {
-            let path = format!(r"\\.\pipe\discord-ipc-{idx}");
-            match OpenOptions::new().read(true).write(true).open(&path) {
+        for path in ipc_candidates() {
+            match open_ipc(&path) {
                 Ok(mut pipe) => {
                     let handshake = json!({ "v": 1, "client_id": client_id });
                     let frame = encode_ipc_frame(0, &handshake);
@@ -316,7 +402,7 @@ impl IpcConn {
                 }
                 Err(e) => {
                     if e.kind() != std::io::ErrorKind::NotFound {
-                        last_err = format!("Pipe open error: {e}");
+                        last_err = format!("IPC open error: {e}");
                     }
                 }
             }
@@ -721,6 +807,25 @@ mod tests {
         assert_eq!(btns.len(), 2);
         assert_eq!(btns[0]["label"], "Regarder sur Twitch");
         assert_eq!(btns[1]["label"], "XtraPlus Desktop");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_socket_candidates_cover_tmpdir_xdg_and_tmp() {
+        let candidates =
+            unix_socket_candidates(Some("/var/folders/xx/T/"), Some("/run/user/1000"));
+        // Index 0 is tried in every directory before index 1.
+        assert_eq!(candidates[0], PathBuf::from("/var/folders/xx/T/discord-ipc-0"));
+        assert_eq!(candidates[1], PathBuf::from("/run/user/1000/discord-ipc-0"));
+        assert_eq!(candidates[2], PathBuf::from("/tmp/discord-ipc-0"));
+        assert!(candidates.contains(&PathBuf::from(
+            "/run/user/1000/app/com.discordapp.Discord/discord-ipc-0"
+        )));
+        assert!(candidates.contains(&PathBuf::from("/var/folders/xx/T/discord-ipc-9")));
+        // Duplicate dirs (TMPDIR == /tmp) are collapsed.
+        let deduped = unix_socket_candidates(Some("/tmp"), None);
+        assert_eq!(deduped.len(), 10);
+        assert_eq!(deduped[0], PathBuf::from("/tmp/discord-ipc-0"));
     }
 
     #[test]
